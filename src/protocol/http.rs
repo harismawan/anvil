@@ -675,13 +675,7 @@ fn route_request(
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["health"]) => {
             let m = bank.metrics()?;
-            let mut w = JsonWriter::new();
-            w.push_char('{');
-            w.kv_str("status", "ok", false);
-            w.kv_u64("last_lsn", m.last_lsn, true);
-            w.kv_str("head_hash", &hex_encode(&m.head_hash), true);
-            w.push_char('}');
-            Ok((200, w.into_string()))
+            Ok(format_health_response(&m))
         }
         ("GET", ["metrics"]) => {
             let m = bank.metrics()?;
@@ -1454,4 +1448,60 @@ fn schedule_to_json(s: &LoanAmortizationSchedule) -> String {
     }
     w.push_raw("]}");
     w.into_string()
+}
+
+fn format_health_response(m: &EngineMetrics) -> (u16, String) {
+    let healthy = !m.wal_poisoned;
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_str("status", if healthy { "ok" } else { "unhealthy" }, false);
+    w.kv_bool("wal_poisoned", m.wal_poisoned, true);
+    w.kv_u64("last_lsn", m.last_lsn, true);
+    w.kv_str("head_hash", &hex_encode(&m.head_hash), true);
+    w.push_char('}');
+    (if healthy { 200 } else { 503 }, w.into_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_health_response_returns_503_when_wal_poisoned() {
+        let base = EngineMetrics {
+            role_is_primary: true,
+            term: 1,
+            last_lsn: 42,
+            head_hash: [0xAB; 32],
+            ledger_count: 1,
+            customer_count: 0,
+            product_count: 0,
+            account_count: 2,
+            transfer_count: 10,
+            hot_transfer_count: 10,
+            cold_transfer_count: 0,
+            cold_table_count: 0,
+            cold_index_memory_bytes: 0,
+            cdc_acked_lsn: 0,
+            evicted_through_lsn: 0,
+            evicted_transfer_count: 0,
+            open_pending_count: 0,
+            wal_batches_committed: 10,
+            group_commits_merged: 0,
+            snapshots_created: 0,
+            wal_poisoned: false,
+            min_sync_replicas: 1,
+        };
+        let (st_ok, body_ok) = format_health_response(&base);
+        assert_eq!(st_ok, 200);
+        assert!(body_ok.contains(r#""status":"ok""#));
+        assert!(body_ok.contains(r#""wal_poisoned":false"#));
+
+        let mut poisoned = base;
+        poisoned.wal_poisoned = true;
+        let (st_bad, body_bad) = format_health_response(&poisoned);
+        assert_eq!(st_bad, 503);
+        assert!(body_bad.contains(r#""status":"unhealthy""#));
+        assert!(body_bad.contains(r#""wal_poisoned":true"#));
+    }
 }

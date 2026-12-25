@@ -5,12 +5,13 @@ use anvil::storage::wal::{GENESIS_HASH, Wal};
 use anvil::{
     AccountFlags, AccountType, BinaryClient, CreateAccountInput, CreateCustomerInput,
     CreateProductInput, Currency, CustomerType, DayCountConvention, EodOptions, FixedStr, KycTier,
-    ProductCategory, TransferFlags, TransferInput, build_client_tls_config, hex_encode,
-    transfer_code,
+    NetEndpoint, ProductCategory, TransferFlags, TransferInput, build_client_tls_config,
+    hex_encode, transfer_code,
 };
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::Duration;
 
 fn print_help() {
     eprintln!(
@@ -122,20 +123,30 @@ fn main() {
         die::<_, ()>("--tls-ca is required when specifying --tls-cert or --tls-server-name");
     }
 
+    let endpoint = NetEndpoint::parse(&addr).unwrap_or_else(die);
     let mut client = if let Some(ca) = tls_ca.as_deref() {
         let tls_cfg = build_client_tls_config(Some(ca), client_id).unwrap_or_else(die);
-        let default_sni = addr
-            .rsplit_once(':')
-            .map(|(h, _)| h.trim_matches(['[', ']']))
-            .unwrap_or("localhost");
-        let sni = tls_sni.as_deref().unwrap_or(default_sni);
-        BinaryClient::connect_tls(&addr, sni, tls_cfg).unwrap_or_else(|e| {
-            eprintln!("error: failed to connect via TLS to {addr}: {e}");
+        BinaryClient::connect_tls_endpoint(
+            &endpoint,
+            tls_sni.as_deref(),
+            tls_cfg,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to connect via TLS to {endpoint}: {e}");
             process::exit(1);
         })
     } else {
-        BinaryClient::connect(&addr).unwrap_or_else(|e| {
-            eprintln!("error: failed to connect to {addr}: {e}");
+        BinaryClient::connect_endpoint(
+            &endpoint,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to connect to {endpoint}: {e}");
             process::exit(1);
         })
     };

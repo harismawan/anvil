@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: anvil-config
+  namespace: anvil
+data:
+  RETENTION_MODE: "hybrid-cdc"
+  MAX_HOT_TRANSFERS: "100000"
+  HOT_RETAIN: "25000"
+  MIN_SYNC_REPLICAS: "1"
+  VIRTUAL_BUCKETS: "1024"
+  HEALTH_INTERVAL_MS: "500"
+  RECOVERY_INTERVAL_MS: "2000"

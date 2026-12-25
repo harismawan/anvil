@@ -6,10 +6,11 @@ use anvil::cluster::shard::CoordinatorLog;
 use anvil::{
     AccountFlags, AccountType, BankService, BinaryServer, BinaryServerConfig, CoreBankEngine,
     CreateAccountInput, Currency, EngineConfig, ErrorCode, FixedStr, FollowerReplicator,
-    LocalRoutedRecord, LocalTxState, NodeRole, RemoteShardConfig, RemoteShardTemplate,
-    ReplicationHub, ReplicationPolicy, ShardEndpoint, ShardStrategy, ShardedCluster,
-    ShardedTransferResult, SyncPolicy, TransferFlags, TransferInput, TransferOutcome,
-    TransferStatus, bucket_of_account, transfer_code,
+    LocalRoutedRecord, LocalTxState, NetEndpoint, NodeRole, RemoteShardConfig,
+    RemoteShardTemplate, ReplicationHub, ReplicationPolicy, ShardEndpoint, ShardStrategy,
+    ShardedCluster, ShardedTransferResult, SyncPolicy, TransferFlags, TransferInput,
+    TransferOutcome, TransferStatus, bucket_of_account, load_persisted_leader_endpoint,
+    persist_leader_endpoint, transfer_code,
 };
 use common::{encode_coord_aloc_v1_frame, encode_coord_aloc_v2_frame, tmp_dir};
 use std::fs;
@@ -157,6 +158,7 @@ fn test_non_destructive_topology_term_failover_and_primary_demotion() {
             tls: None,
             server_name: None,
             auth_token: None,
+            allowed_ips: None,
         }),
     )
     .unwrap();
@@ -1157,4 +1159,373 @@ fn test_ha_failback_ring_continuity_u64_max_term_sync_quorum_ack_forgery_and_idl
 
     let _ = fs::remove_dir_all(&dir_p1);
     let _ = fs::remove_dir_all(&dir_p2);
+}
+
+#[test]
+fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliation() {
+    let dir0 = tmp_dir("rejoin_n0");
+    let dir1 = tmp_dir("rejoin_n1");
+    let dir2 = tmp_dir("rejoin_n2");
+    let coord_dir = tmp_dir("rejoin_coord");
+
+    // 3-replica HA shard (2-of-3 SyncQuorum RPO=0): n0 Primary (term 1), n1 & n2 Followers (term 1)
+    let mut cfg0 = EngineConfig::durable(&dir0);
+    cfg0.sync_policy = SyncPolicy::None;
+    cfg0.replication_policy = ReplicationPolicy {
+        min_sync_replicas: 1,
+        quorum_timeout: Duration::from_secs(3),
+    };
+    let svc0 = BankService::start(CoreBankEngine::open(cfg0).unwrap(), 256, 16).unwrap();
+    svc0.replication_hub().set_allowed_replicas(Some(vec![100, 101, 102]));
+
+    let mut cfg1 = EngineConfig::durable(&dir1);
+    cfg1.sync_policy = SyncPolicy::None;
+    cfg1.role = NodeRole::Follower { term: 1 };
+    cfg1.replication_policy = ReplicationPolicy {
+        min_sync_replicas: 1,
+        quorum_timeout: Duration::from_secs(3),
+    };
+    let svc1 = BankService::start(CoreBankEngine::open(cfg1).unwrap(), 256, 16).unwrap();
+    svc1.replication_hub().set_allowed_replicas(Some(vec![100, 101, 102]));
+
+    let mut cfg2 = EngineConfig::durable(&dir2);
+    cfg2.sync_policy = SyncPolicy::None;
+    cfg2.role = NodeRole::Follower { term: 1 };
+    cfg2.replication_policy = ReplicationPolicy {
+        min_sync_replicas: 1,
+        quorum_timeout: Duration::from_secs(3),
+    };
+    let svc2 = BankService::start(CoreBankEngine::open(cfg2).unwrap(), 256, 16).unwrap();
+    svc2.replication_hub().set_allowed_replicas(Some(vec![100, 101, 102]));
+
+    let stop0 = Arc::new(AtomicBool::new(false));
+    let stop12 = Arc::new(AtomicBool::new(false));
+
+    let repl0 = FollowerReplicator::start_managed_endpoint(
+        100,
+        None,
+        Some(dir0.clone()),
+        svc0.client(),
+        Arc::clone(&stop0),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut bcfg0 = BinaryServerConfig::default();
+    bcfg0.replicator = Some(repl0.handle());
+    let srv0 = BinaryServer::start_with_config("127.0.0.1:0", svc0.client(), Arc::clone(&stop0), bcfg0)
+        .unwrap();
+    let n0_port = srv0.local_addr().port();
+    let ep0 = NetEndpoint::parse(&format!("localhost:{n0_port}")).unwrap();
+
+    let repl1 = FollowerReplicator::start_managed_endpoint(
+        101,
+        Some(ep0.clone()),
+        Some(dir1.clone()),
+        svc1.client(),
+        Arc::clone(&stop12),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut bcfg1 = BinaryServerConfig::default();
+    bcfg1.replicator = Some(repl1.handle());
+    let srv1 = BinaryServer::start_with_config("127.0.0.1:0", svc1.client(), Arc::clone(&stop12), bcfg1)
+        .unwrap();
+    let ep1 = NetEndpoint::parse(&format!("localhost:{}", srv1.local_addr().port())).unwrap();
+
+    let repl2 = FollowerReplicator::start_managed_endpoint(
+        102,
+        Some(ep0.clone()),
+        Some(dir2.clone()),
+        svc2.client(),
+        Arc::clone(&stop12),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut bcfg2 = BinaryServerConfig::default();
+    bcfg2.replicator = Some(repl2.handle());
+    let srv2 = BinaryServer::start_with_config("127.0.0.1:0", svc2.client(), Arc::clone(&stop12), bcfg2)
+        .unwrap();
+    let ep2 = NetEndpoint::parse(&format!("localhost:{}", srv2.local_addr().port())).unwrap();
+
+    // Cluster configured with DNS NetEndpoints (`localhost:<port>`)
+    let cluster = ShardedCluster::new(
+        vec![ShardEndpoint::remote_with_config(RemoteShardConfig::ha_endpoints(vec![
+            ep0.clone(),
+            ep1.clone(),
+            ep2.clone(),
+        ]))
+        .unwrap()],
+        ShardStrategy::VirtualBuckets { num_buckets: 8 },
+        Some(coord_dir.clone()),
+        true,
+    )
+    .unwrap();
+
+    // Commit initial state on Primary n0 (2-of-3 SyncQuorum commits cleanly)
+    cluster.register_ledger(1, Currency::IDR).unwrap();
+    let acct = |id: u128, ty: AccountType| CreateAccountInput {
+        id,
+        customer_id: 0,
+        ledger_id: 1,
+        product_id: 0,
+        account_type: ty,
+        flags: AccountFlags::NONE,
+        overdraft_limit: None,
+        min_balance: None,
+        max_single_debit: None,
+        code: 0,
+        name: FixedStr::empty(),
+    };
+    cluster.create_account(&acct(1, AccountType::Asset)).unwrap();
+    cluster.create_account(&acct(2, AccountType::Liability)).unwrap();
+    cluster
+        .submit_transfer(TransferInput {
+            id: 1001,
+            debit_account_id: 1,
+            credit_account_id: 2,
+            ledger_id: 1,
+            amount: 50_000,
+            pending_id: 0,
+            timeout_secs: 0,
+            code: transfer_code::STANDARD,
+            flags: TransferFlags::NONE,
+            memo: FixedStr::empty(),
+        })
+        .unwrap();
+
+    let pre_lsn = svc0.client().metrics().unwrap().last_lsn;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl
+        && (svc1.client().metrics().unwrap().last_lsn < pre_lsn
+            || svc2.client().metrics().unwrap().last_lsn < pre_lsn)
+    {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(svc1.client().metrics().unwrap().last_lsn, pre_lsn);
+    assert_eq!(svc2.client().metrics().unwrap().last_lsn, pre_lsn);
+
+    // Crash n0 cleanly (leaves meta.bin = Primary { term: 1 } on dir0, simulating Pod crash!)
+    stop0.store(true, Ordering::SeqCst);
+    repl0.stop();
+    srv0.stop();
+    svc0.shutdown(false).unwrap();
+
+    // Failover promotes n1 (or n2) to Primary { term: 2 } and persists DNS leader.addr on survivor!
+    let evs = cluster.check_all_shards_health();
+    assert_eq!(evs.len(), 1);
+    let new_primary_idx = evs[0].new_primary_idx;
+    let new_term = evs[0].new_term;
+    assert_eq!(new_term, 2);
+    let (expected_leader_ep, survivor_dir, active_svc) = if new_primary_idx == 1 {
+        (&ep1, &dir2, &svc1)
+    } else {
+        (&ep2, &dir1, &svc2)
+    };
+    assert_eq!(
+        load_persisted_leader_endpoint(survivor_dir).unwrap().as_ref(),
+        Some(expected_leader_ep),
+        "FollowLeader must atomically persist DNS leader.addr on surviving follower"
+    );
+
+    // Writes CONTINUE with RPO=0 SyncQuorum (2-of-3 online) while n0 is dead!
+    cluster
+        .submit_transfer(TransferInput {
+            id: 1002,
+            debit_account_id: 1,
+            credit_account_id: 2,
+            ledger_id: 1,
+            amount: 25_000,
+            pending_id: 0,
+            timeout_secs: 0,
+            code: transfer_code::STANDARD,
+            flags: TransferFlags::NONE,
+            memo: FixedStr::empty(),
+        })
+        .unwrap();
+    let post_failover_lsn = active_svc.client().metrics().unwrap().last_lsn;
+    assert!(post_failover_lsn > pre_lsn);
+
+    // Restart n0 from dir0 on the SAME port (meta.bin still says Primary { term: 1 }, no --leader-addr!)
+    let mut cfg0_reboot = EngineConfig::durable(&dir0);
+    cfg0_reboot.sync_policy = SyncPolicy::None;
+    let svc0_reboot =
+        BankService::start(CoreBankEngine::open(cfg0_reboot).unwrap(), 256, 16).unwrap();
+    assert!(svc0_reboot.client().metrics().unwrap().role_is_primary);
+    assert_eq!(svc0_reboot.client().metrics().unwrap().term, 1);
+
+    let stop0_reboot = Arc::new(AtomicBool::new(false));
+    let repl0_reboot = FollowerReplicator::start_managed_endpoint(
+        100,
+        None,
+        Some(dir0.clone()),
+        svc0_reboot.client(),
+        Arc::clone(&stop0_reboot),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut bcfg0_reboot = BinaryServerConfig::default();
+    bcfg0_reboot.replicator = Some(repl0_reboot.handle());
+    let srv0_reboot = BinaryServer::start_with_config(
+        format!("127.0.0.1:{n0_port}"),
+        svc0_reboot.client(),
+        Arc::clone(&stop0_reboot),
+        bcfg0_reboot,
+    )
+    .unwrap();
+
+    // Health sweep MUST detect zombie Primary n0, fence it via FollowLeader(term=2, DNS ep),
+    // persist dir0/leader.addr, and bring n0 back into full sync!
+    let evs2 = cluster.check_all_shards_health();
+    assert!(evs2.is_empty(), "active primary is healthy; should reconcile standby without failover");
+
+    let dl_rejoin = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl_rejoin {
+        let m0 = svc0_reboot.client().metrics().unwrap();
+        if !m0.role_is_primary && m0.term == new_term && m0.last_lsn == post_failover_lsn {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let m0_final = svc0_reboot.client().metrics().unwrap();
+    let m_act_final = active_svc.client().metrics().unwrap();
+    assert!(!m0_final.role_is_primary, "zombie Primary n0 must be demoted to Follower");
+    assert_eq!(m0_final.term, new_term);
+    assert_eq!(m0_final.last_lsn, post_failover_lsn);
+    assert_eq!(m0_final.head_hash, m_act_final.head_hash);
+    assert_eq!(
+        load_persisted_leader_endpoint(&dir0).unwrap().as_ref(),
+        Some(expected_leader_ep),
+        "reconciled old Primary must persist DNS leader.addr for future restarts"
+    );
+
+    // Verify ReplicatorHandle::set_leader_addr ignores invalid 0.0.0.0 without clobbering active leader
+    let h0 = repl0_reboot.handle();
+    h0.set_leader_addr("0.0.0.0:7000".parse().unwrap());
+    assert_eq!(
+        h0.leader_endpoint().as_ref(),
+        Some(expected_leader_ep),
+        "invalid 0.0.0.0:7000 must not clobber active leader endpoint"
+    );
+
+    // Verify stale on-disk `leader.addr` is ALWAYS overwritten when `initial_leader == new_leader`
+    // (3-node failover rotation: RAM starts with `ep0` while disk still has stale `ep2`!)
+    let stale_dir = tmp_dir("rejoin_stale_leader_addr");
+    persist_leader_endpoint(&stale_dir, &ep2).unwrap();
+    assert_eq!(load_persisted_leader_endpoint(&stale_dir).unwrap().as_ref(), Some(&ep2));
+    let stale_stop = Arc::new(AtomicBool::new(false));
+    let stale_repl = FollowerReplicator::start_managed_endpoint(
+        199,
+        Some(ep0.clone()),
+        Some(stale_dir.clone()),
+        svc0_reboot.client(),
+        stale_stop,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    stale_repl.set_leader_endpoint(ep0.clone()).unwrap();
+    assert_eq!(
+        load_persisted_leader_endpoint(&stale_dir).unwrap().as_ref(),
+        Some(&ep0),
+        "set_leader_endpoint must overwrite stale on-disk leader.addr even when RAM initial_leader matches"
+    );
+    // Term-fenced FollowLeader guard:
+    // (a) valid current term succeeds on Follower and updates leader.addr
+    // (b) stale term < cur_term returns FencedTerm without clobbering RAM or disk
+    // (c) Primary role returns FencedTerm without clobbering RAM or disk
+    let stale_h = stale_repl.handle();
+    let cur_term = svc0_reboot.client().metrics().unwrap().term;
+    stale_h
+        .set_leader_endpoint_for_term(cur_term, ep1.clone(), &svc0_reboot.client())
+        .unwrap();
+    assert_eq!(
+        load_persisted_leader_endpoint(&stale_dir).unwrap().as_ref(),
+        Some(&ep1)
+    );
+    assert_eq!(
+        stale_h
+            .set_leader_endpoint_for_term(cur_term - 1, ep2.clone(), &svc0_reboot.client())
+            .unwrap_err()
+            .code,
+        ErrorCode::FencedTerm,
+        "stale term must fence FollowLeader endpoint update"
+    );
+    assert_eq!(
+        stale_h
+            .set_leader_endpoint_for_term(cur_term, ep2.clone(), &active_svc.client())
+            .unwrap_err()
+            .code,
+        ErrorCode::FencedTerm,
+        "Primary role must fence FollowLeader endpoint update"
+    );
+    assert_eq!(stale_h.leader_endpoint().as_ref(), Some(&ep1));
+    assert_eq!(
+        load_persisted_leader_endpoint(&stale_dir).unwrap().as_ref(),
+        Some(&ep1),
+        "fenced FollowLeader must NOT overwrite leader.addr"
+    );
+    stale_repl.stop();
+    let _ = fs::remove_dir_all(&stale_dir);
+
+    // Split-brain adoption while old Primary is STILL reachable:
+    // Externally promote `n0` to Primary at `term = new_term + 1` while `active_svc` is still
+    // healthy at `new_term` -> `check_all_shards_health()` MUST adopt `n0` and fence `active_svc`!
+    let split_term = new_term + 1;
+    svc0_reboot.client().promote_to_primary(split_term).unwrap();
+    let split_evs = cluster.check_all_shards_health();
+    assert_eq!(
+        split_evs.len(),
+        1,
+        "check_all_shards_health must adopt strictly higher-term Primary even while old Primary is reachable"
+    );
+    assert_eq!(split_evs[0].new_primary_idx, 0);
+    assert_eq!(split_evs[0].new_term, split_term);
+    assert!(
+        !active_svc.client().metrics().unwrap().role_is_primary,
+        "superseded Primary must be demoted to Follower upon higher-term adoption"
+    );
+    assert_eq!(active_svc.client().metrics().unwrap().term, split_term);
+
+    // Verify ReplicationHub::mark_wal_poisoned immediately fails streaming & quorum waits
+    let poison_hub = ReplicationHub::new(None, 1, 5);
+    poison_hub.mark_wal_poisoned();
+    assert_eq!(
+        poison_hub
+            .fetch_frames_blocking(1, 0, 0, 16, 4096, Duration::from_millis(20))
+            .unwrap_err()
+            .code,
+        ErrorCode::StorageIo
+    );
+    assert_eq!(
+        poison_hub
+            .wait_for_quorum(5, 1, Duration::from_millis(20))
+            .unwrap_err()
+            .code,
+        ErrorCode::StorageIo
+    );
+
+    stop0_reboot.store(true, Ordering::SeqCst);
+    stop12.store(true, Ordering::SeqCst);
+    repl0_reboot.stop();
+    repl1.stop();
+    repl2.stop();
+    srv0_reboot.stop();
+    srv1.stop();
+    srv2.stop();
+    svc0_reboot.shutdown(false).unwrap();
+    svc1.shutdown(false).unwrap();
+    svc2.shutdown(false).unwrap();
+    let _ = fs::remove_dir_all(&dir0);
+    let _ = fs::remove_dir_all(&dir1);
+    let _ = fs::remove_dir_all(&dir2);
+    let _ = fs::remove_dir_all(&coord_dir);
 }

@@ -38,6 +38,7 @@ use crate::domain::transfer::{Transfer, TransferFlags, TransferInput, TransferSt
 use crate::engine::{BankClient, EngineMetrics, ExecutionOrigin, TransferOutcome};
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::{FastMap, Sha256, crc32c, crc32c_update};
+use crate::protocol::{NetEndpoint, canonical_socket_addr};
 use crate::protocol::binary::BinaryClient;
 use crate::storage::codec::{BinReader, BinWriter};
 use crate::storage::wal::{acquire_dir_lock, fsync_dir};
@@ -48,7 +49,7 @@ use crate::types::{
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
@@ -148,28 +149,45 @@ impl ShardStrategy {
 
 #[derive(Clone)]
 pub struct RemoteShardConfig {
-    pub addrs: Vec<SocketAddr>,
+    pub addrs: Vec<NetEndpoint>,
     pub tls: Option<Arc<rustls::ClientConfig>>,
     pub server_name: Option<String>,
     pub auth_token: Option<String>,
+    /// Optional per-connect IP allowlist (defeats DNS-rebinding SSRF on dynamically added shards).
+    pub allowed_ips: Option<Vec<IpAddr>>,
 }
 
 impl RemoteShardConfig {
     pub fn single(addr: SocketAddr) -> Self {
-        Self {
-            addrs: vec![addr],
-            tls: None,
-            server_name: None,
-            auth_token: None,
-        }
+        Self::single_endpoint(NetEndpoint::from_socket_addr_raw(addr))
     }
 
     pub fn ha(addrs: Vec<SocketAddr>) -> Self {
+        Self::ha_endpoints(
+            addrs
+                .into_iter()
+                .map(NetEndpoint::from_socket_addr_raw)
+                .collect(),
+        )
+    }
+
+    pub fn single_endpoint(ep: NetEndpoint) -> Self {
         Self {
-            addrs,
+            addrs: vec![ep],
             tls: None,
             server_name: None,
             auth_token: None,
+            allowed_ips: None,
+        }
+    }
+
+    pub fn ha_endpoints(eps: Vec<NetEndpoint>) -> Self {
+        Self {
+            addrs: eps,
+            tls: None,
+            server_name: None,
+            auth_token: None,
+            allowed_ips: None,
         }
     }
 
@@ -197,6 +215,11 @@ impl RemoteShardConfig {
         self.auth_token = Some(token.into());
         self
     }
+
+    pub fn with_allowed_ips(mut self, allowed_ips: Option<Vec<IpAddr>>) -> Self {
+        self.allowed_ips = allowed_ips;
+        self
+    }
 }
 
 /// Template used by `ShardedCluster::open_with_remote_template` to reconstruct
@@ -206,6 +229,7 @@ pub struct RemoteShardTemplate {
     pub tls: Option<Arc<rustls::ClientConfig>>,
     pub server_name: Option<String>,
     pub auth_token: Option<String>,
+    pub allowed_ips: Option<Vec<IpAddr>>,
 }
 
 /// Generation-tagged connection pool state for remote shard endpoints (R2-P0-11).
@@ -263,6 +287,9 @@ impl ShardEndpoint {
                 "RemoteShardConfig requires at least 1 replica address",
             ));
         }
+        for ep in &config.addrs {
+            ep.validate()?;
+        }
         // Reject duplicate replica addresses within a single shard group (D-P2-03)
         for i in 0..config.addrs.len() {
             if config.addrs[i + 1..].contains(&config.addrs[i]) {
@@ -285,11 +312,23 @@ impl ShardEndpoint {
         })
     }
 
-    pub fn replica_socket_addr(&self, idx: usize) -> Option<SocketAddr> {
+    pub fn replica_endpoint(&self, idx: usize) -> Option<NetEndpoint> {
         match self {
-            Self::Remote { config, .. } => config.addrs.get(idx).copied(),
+            Self::Remote { config, .. } => config.addrs.get(idx).cloned(),
             Self::Local(_) | Self::LocalHa { .. } => None,
         }
+    }
+
+    pub fn replica_endpoints(&self) -> Vec<NetEndpoint> {
+        match self {
+            Self::Remote { config, .. } => config.addrs.clone(),
+            Self::Local(_) | Self::LocalHa { .. } => Vec::new(),
+        }
+    }
+
+    pub fn replica_socket_addr(&self, idx: usize) -> Option<SocketAddr> {
+        self.replica_endpoint(idx)
+            .and_then(|ep| ep.socket_addr_literal())
     }
 
     pub fn replica_count(&self) -> usize {
@@ -366,35 +405,42 @@ impl ShardEndpoint {
         connect_timeout: Duration,
         io_timeout: Duration,
     ) -> BankResult<BinaryClient> {
-        let addr = cfg.addrs[idx];
+        let ep = &cfg.addrs[idx];
         let mut client = if let Some(tls_cfg) = &cfg.tls {
-            let sni_owned;
-            let sni = match &cfg.server_name {
-                Some(name) => name.as_str(),
-                None => {
-                    sni_owned = addr.ip().to_string();
-                    sni_owned.as_str()
-                }
-            };
-            BinaryClient::connect_tls_with_timeout(
-                addr,
-                sni,
+            BinaryClient::connect_tls_endpoint(
+                ep,
+                cfg.server_name.as_deref(),
                 Arc::clone(tls_cfg),
                 connect_timeout,
                 io_timeout,
+                cfg.allowed_ips.as_deref(),
             )
             .map_err(|e| {
-                BankError::new(
-                    ErrorCode::ShardUnavailable,
-                    format!("TLS connect to shard {addr} failed: {e}"),
-                )
+                if e.code == ErrorCode::Forbidden {
+                    e
+                } else {
+                    BankError::new(
+                        ErrorCode::ShardUnavailable,
+                        format!("TLS connect to shard {ep} failed: {e}"),
+                    )
+                }
             })?
         } else {
-            BinaryClient::connect_with_timeout(addr, connect_timeout, io_timeout).map_err(|e| {
-                BankError::new(
-                    ErrorCode::ShardUnavailable,
-                    format!("connect to shard {addr} failed: {e}"),
-                )
+            BinaryClient::connect_endpoint(
+                ep,
+                connect_timeout,
+                io_timeout,
+                cfg.allowed_ips.as_deref(),
+            )
+            .map_err(|e| {
+                if e.code == ErrorCode::Forbidden {
+                    e
+                } else {
+                    BankError::new(
+                        ErrorCode::ShardUnavailable,
+                        format!("connect to shard {ep} failed: {e}"),
+                    )
+                }
             })?
         };
         if let Some(tok) = &cfg.auth_token {
@@ -577,6 +623,16 @@ impl ShardEndpoint {
         new_term: u64,
         leader_addr: SocketAddr,
     ) -> BankResult<()> {
+        let ep = NetEndpoint::from_socket_addr(leader_addr)?;
+        self.follow_leader_replica_endpoint(replica_idx, new_term, &ep)
+    }
+
+    pub fn follow_leader_replica_endpoint(
+        &self,
+        replica_idx: usize,
+        new_term: u64,
+        leader_ep: &NetEndpoint,
+    ) -> BankResult<()> {
         match self {
             Self::Local(_) | Self::LocalHa { .. } => self.demote_replica(replica_idx, new_term),
             Self::Remote { config, .. } => {
@@ -589,7 +645,7 @@ impl ShardEndpoint {
                     Duration::from_secs(2),
                     Duration::from_secs(5),
                 )?;
-                cli.follow_leader(new_term, leader_addr)
+                cli.follow_leader_endpoint(new_term, leader_ep)
             }
         }
     }
@@ -1734,17 +1790,18 @@ impl ShardedCluster {
                                 ),
                             ));
                         }
-                        let mut addrs = Vec::with_capacity(meta.replicas.len());
+                        let mut eps = Vec::with_capacity(meta.replicas.len());
                         for s in &meta.replicas {
-                            let addr: SocketAddr = s.parse().map_err(|_| {
+                            let ep = NetEndpoint::parse(s).map_err(|_| {
                                 BankError::new(
                                     ErrorCode::CorruptRecord,
                                     format!("invalid persisted replica addr '{s}'"),
                                 )
                             })?;
-                            addrs.push(addr);
+                            eps.push(ep);
                         }
-                        let mut rcfg = RemoteShardConfig::ha(addrs);
+                        let mut rcfg = RemoteShardConfig::ha_endpoints(eps)
+                            .with_allowed_ips(tmpl.allowed_ips.clone());
                         if let Some(tls) = &tmpl.tls {
                             rcfg = rcfg.with_tls_opt_sni(Arc::clone(tls), tmpl.server_name.clone());
                         }
@@ -1906,6 +1963,7 @@ impl ShardedCluster {
                             | ErrorCode::StorageIo
                             | ErrorCode::NotLeader
                             | ErrorCode::FencedTerm
+                            | ErrorCode::QuorumTimeout
                             | ErrorCode::EngineShuttingDown
                     ) =>
             {
@@ -1950,20 +2008,74 @@ impl ShardedCluster {
         // Serialize against concurrent `register_ledger` / `create_customer` / `create_product` (R2-P1-08)
         let _schema_guard = self.schema_lock.lock().unwrap();
 
-        // Reject duplicate replica addresses already belonging to an existing shard (R2-P1-04)
-        let new_addrs = endpoint.replica_addr_strings();
-        if !new_addrs.is_empty() {
-            let rt = self.runtime.read().unwrap();
-            for existing in &rt.topology.shards {
-                for a in &new_addrs {
-                    if existing.replicas.contains(a) {
+        // Reject duplicate replica endpoints (both intra-shard resolved aliases AND cross-shard
+        // canonical/resolved aliases, R2-P1-04). Perform ALL blocking DNS resolution OUTSIDE
+        // `self.runtime.read()` so lagging DNS never stalls concurrent routing or failovers!
+        let new_eps = endpoint.replica_endpoints();
+        if !new_eps.is_empty() {
+            let mut new_resolved: HashSet<SocketAddr> = HashSet::new();
+            for ep in &new_eps {
+                ep.validate()?;
+                if let Ok(resolved) = ep.resolve() {
+                    let mut ep_addrs: HashSet<SocketAddr> = HashSet::new();
+                    for sa in resolved {
+                        ep_addrs.insert(canonical_socket_addr(sa));
+                    }
+                    for canon in ep_addrs {
+                        if !new_resolved.insert(canon) {
+                            return Err(BankError::new(
+                                ErrorCode::InvalidInput,
+                                format!(
+                                    "shard replica list contains distinct endpoints aliasing the same target {canon}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            let existing_snapshot: Vec<(u32, Vec<String>, Vec<NetEndpoint>)> = {
+                let rt = self.runtime.read().unwrap();
+                rt.topology
+                    .shards
+                    .iter()
+                    .enumerate()
+                    .map(|(s_idx, existing)| {
+                        let eps = rt
+                            .shards
+                            .get(s_idx)
+                            .map(|sh| sh.replica_endpoints())
+                            .unwrap_or_default();
+                        (existing.shard_id, existing.replicas.clone(), eps)
+                    })
+                    .collect()
+            };
+            for (existing_shard_id, existing_replicas, existing_eps) in existing_snapshot {
+                for ep in &new_eps {
+                    if existing_replicas.iter().any(|r| r == ep.as_str()) {
                         return Err(BankError::new(
                             ErrorCode::AlreadyExists,
                             format!(
-                                "replica address '{a}' is already registered in shard #{}",
-                                existing.shard_id
+                                "replica address '{}' is already registered in shard #{existing_shard_id}",
+                                ep.as_str()
                             ),
                         ));
+                    }
+                }
+                if !new_resolved.is_empty() {
+                    for existing_ep in existing_eps {
+                        if let Ok(resolved) = existing_ep.resolve() {
+                            for sa in resolved {
+                                let canon = canonical_socket_addr(sa);
+                                if new_resolved.contains(&canon) {
+                                    return Err(BankError::new(
+                                        ErrorCode::AlreadyExists,
+                                        format!(
+                                            "replica endpoint resolves to {canon}, which is already registered in shard #{existing_shard_id}"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2080,7 +2192,7 @@ impl ShardedCluster {
             shard_id: new_idx as u32,
             term: new_metrics.term.max(1),
             active_primary_idx: endpoint.active_primary_idx() as u32,
-            replicas: new_addrs,
+            replicas: endpoint.replica_addr_strings(),
         });
         next_topo.epoch += 1;
         rt.persist_candidate(&next_topo)?;
@@ -2622,13 +2734,23 @@ impl ShardedCluster {
 
         let mut max_seen_term = current_topo_term;
         let old_probe = ep.probe_replica_metrics(old_idx);
-        if let Ok(ref m) = old_probe {
-            max_seen_term = max_seen_term.max(m.term);
-            // Active primary is healthy ONLY if still Primary, NOT WAL-poisoned, and term >= topo term!
-            if !force && m.role_is_primary && !m.wal_poisoned && m.term >= current_topo_term {
-                return Ok(None);
+        let (old_healthy, old_term) = match &old_probe {
+            Ok(m) => {
+                max_seen_term = max_seen_term.max(m.term);
+                // Active primary is healthy ONLY if still Primary, NOT WAL-poisoned, and term >= topo term!
+                let healthy = !force
+                    && m.role_is_primary
+                    && !m.wal_poisoned
+                    && m.term >= current_topo_term;
+                (healthy, m.term)
             }
-        }
+            Err(_) => (false, 0),
+        };
+        let effective_active_term = if old_healthy {
+            current_topo_term.max(old_term)
+        } else {
+            current_topo_term
+        };
 
         let mut best_newer_primary: Option<(usize, u64, Lsn)> = None;
         let mut best_follower: Option<(usize, Lsn, u64)> = None;
@@ -2648,7 +2770,7 @@ impl ShardedCluster {
             if m.role_is_primary {
                 // CRITICAL (R2-P0-10, DS-P1-04): ONLY consider an external Primary with strictly
                 // HIGHER term, and push ALL superseded Primaries onto `stale_primaries` so none survive!
-                if !force && m.term > current_topo_term {
+                if !force && m.term > effective_active_term {
                     let better = best_newer_primary
                         .map(|(_, t, l)| (m.term, m.last_lsn) > (t, l))
                         .unwrap_or(true);
@@ -2672,6 +2794,13 @@ impl ShardedCluster {
                     best_follower = Some((idx, m.last_lsn, m.term));
                 }
             }
+        }
+
+        // If the current active primary is healthy AND no standby observed a strictly higher term,
+        // no failover or higher-term adoption is needed. Otherwise (split-brain where an external
+        // higher-term Primary or higher-term Follower exists), fall through to adopt/fence!
+        if old_healthy && max_seen_term <= old_term {
+            return Ok(None);
         }
 
         // Case A: An external operator/orchestrator already promoted a strictly newer Primary.
@@ -2701,10 +2830,10 @@ impl ShardedCluster {
                     rt.topology.epoch
                 };
                 // Retarget surviving followers & demoted primaries to stream from `new_idx` (D-P1-01)
-                if let Some(new_primary_addr) = ep.replica_socket_addr(new_idx) {
+                if let Some(new_primary_ep) = ep.replica_endpoint(new_idx) {
                     for idx in 0..rep_count {
                         if idx != new_idx {
-                            let _ = ep.follow_leader_replica(idx, term, new_primary_addr);
+                            let _ = ep.follow_leader_replica_endpoint(idx, term, &new_primary_ep);
                         }
                     }
                 }
@@ -2770,10 +2899,10 @@ impl ShardedCluster {
         };
 
         // Retarget surviving followers & demoted primaries to stream from `new_idx` (D-P1-01)
-        if let Some(new_primary_addr) = ep.replica_socket_addr(new_idx) {
+        if let Some(new_primary_ep) = ep.replica_endpoint(new_idx) {
             for idx in 0..rep_count {
                 if idx != new_idx {
-                    let _ = ep.follow_leader_replica(idx, new_term, new_primary_addr);
+                    let _ = ep.follow_leader_replica_endpoint(idx, new_term, &new_primary_ep);
                 }
             }
         }
@@ -2788,12 +2917,94 @@ impl ShardedCluster {
         }))
     }
 
+    /// Reconcile recovered standbys on a shard whose active Primary is currently healthy:
+    /// - Fences any recovered crashed old Primary still claiming `Primary` with `term <= active_term`
+    /// - Retargets any lagging/stale/dormant Follower (`term < active_term` or `last_lsn < active_lsn`)
+    ///   to follow the active Primary via `WireOpcode::FollowLeader`.
+    /// Never demotes a strictly higher-term externally promoted Primary.
+    pub fn reconcile_shard_standbys(&self, shard_idx: usize) -> BankResult<usize> {
+        let (ep, per_shard_lock) = {
+            let rt = self.runtime.read().unwrap();
+            if shard_idx >= rt.shards.len() {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("shard {shard_idx} out of range"),
+                ));
+            }
+            (
+                Arc::clone(&rt.shards[shard_idx]),
+                Arc::clone(&rt.shard_failover_locks[shard_idx]),
+            )
+        };
+
+        let _guard = per_shard_lock.lock().unwrap();
+        let rep_count = ep.replica_count();
+        if rep_count <= 1 {
+            return Ok(0);
+        }
+
+        let active_idx = ep.active_primary_idx();
+        let current_topo_term = self.runtime.read().unwrap().topology.shards[shard_idx].term;
+        let Ok(active_m) = ep.probe_replica_metrics(active_idx) else {
+            return Ok(0);
+        };
+        if !active_m.role_is_primary || active_m.wal_poisoned || active_m.term < current_topo_term {
+            return Ok(0);
+        }
+        let active_term = active_m.term;
+        let active_ep = ep.replica_endpoint(active_idx);
+        let mut reconciled = 0usize;
+
+        for idx in 0..rep_count {
+            if idx == active_idx {
+                continue;
+            }
+            let Ok(m) = ep.probe_replica_metrics(idx) else {
+                continue;
+            };
+            // Never demote an externally promoted Primary with a strictly higher term.
+            if m.role_is_primary && m.term > active_term {
+                continue;
+            }
+            let is_zombie_primary = m.role_is_primary && m.term <= active_term;
+            let is_stale_or_lagging_follower = !m.role_is_primary
+                && !m.wal_poisoned
+                && (m.term < active_term || m.last_lsn < active_m.last_lsn);
+            if is_zombie_primary || is_stale_or_lagging_follower {
+                // Defensive guard: even if `--shards` was misconfigured with two aliases
+                // pointing to the same node, NEVER send FollowLeader to the active Primary itself.
+                if is_zombie_primary
+                    && let (Some(a_ep), Some(s_ep)) = (&active_ep, ep.replica_endpoint(idx))
+                    && let (Ok(a_addrs), Ok(s_addrs)) = (a_ep.resolve(), s_ep.resolve())
+                    && a_addrs.iter().any(|a| s_addrs.contains(a))
+                {
+                    continue;
+                }
+                let res = if let Some(ref target_ep) = active_ep {
+                    ep.follow_leader_replica_endpoint(idx, active_term, target_ep)
+                } else if is_zombie_primary || m.term < active_term {
+                    ep.demote_replica(idx, active_term)
+                } else {
+                    continue;
+                };
+                if res.is_ok() {
+                    reconciled += 1;
+                }
+            }
+        }
+        Ok(reconciled)
+    }
+
     pub fn check_all_shards_health(&self) -> Vec<FailoverEvent> {
         let count = self.shard_count();
         let mut events = Vec::new();
         for s in 0..count {
-            if let Ok(Some(ev)) = self.check_and_failover_shard(s) {
-                events.push(ev);
+            match self.check_and_failover_shard(s) {
+                Ok(Some(ev)) => events.push(ev),
+                Ok(None) => {
+                    let _ = self.reconcile_shard_standbys(s);
+                }
+                Err(_) => {}
             }
         }
         events

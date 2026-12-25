@@ -1,0 +1,32 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: anvil
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: anvil
+    includeSelectors: false
+
+images:
+  - name: anvil
+    newName: ghcr.io/harismawan/anvil
+    newTag: "0.1.0"
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - shard0-statefulset.yaml
+  - shard1-statefulset.yaml
+  - router-deployment.yaml
+  - ingress.yaml
+  - cdc-deployment.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+
+# Before applying:
+# 1. Deploy Axle Ingress controller (`harismawan/axle` v0.2.0+) into `axle-system`.
+# 2. Provision `anvil-secrets` out-of-band (ExternalSecrets / SealedSecrets / KMS;
+#    see `deploy/k8s/secret.example.yaml`) and `anvil-ingress-tls` TLS Secret in `anvil`.
+# 3. For private-CA / in-cluster PostgreSQL TLS, provision the `anvil-pg-ca` ConfigMap
+#    containing `ca.crt` (see `deploy/k8s/pg-ca.example.yaml`).

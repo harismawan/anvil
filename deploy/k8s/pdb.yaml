@@ -1,0 +1,23 @@
+# With 3 replicas and MIN_SYNC_REPLICAS=1 (2-of-3 quorum), minAvailable=2 ensures
+# voluntary evictions / node drains never drop a shard below write quorum.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: anvil-shard0-pdb
+  namespace: anvil
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: anvil-shard0
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: anvil-shard1-pdb
+  namespace: anvil
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: anvil-shard1

@@ -8,12 +8,11 @@
 //! - Persistent 2PC & bucket-migration crash recovery sweeper
 
 use anvil::{
-    AuthConfig, DEFAULT_VIRTUAL_BUCKETS, RemoteShardConfig, RemoteShardTemplate, RouterServer,
-    RouterServerConfig, ShardEndpoint, ShardStrategy, ShardedCluster, build_client_tls_config,
-    build_server_tls_config, signal,
+    AuthConfig, DEFAULT_VIRTUAL_BUCKETS, NetEndpoint, RemoteShardConfig, RemoteShardTemplate,
+    RouterServer, RouterServerConfig, ShardEndpoint, ShardStrategy, ShardedCluster,
+    build_client_tls_config, build_server_tls_config, signal,
 };
 use std::env;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
@@ -219,15 +218,13 @@ fn main() {
 
     let mut endpoints = Vec::new();
     for group in raw_shards.split(',') {
-        let mut addrs: Vec<SocketAddr> = Vec::new();
+        let mut group_eps: Vec<NetEndpoint> = Vec::new();
         for tok in group.split('+') {
-            let addr: SocketAddr = tok
-                .trim()
-                .parse()
-                .unwrap_or_else(|_| die(format!("invalid shard address '{tok}'")));
-            addrs.push(addr);
+            let ep = NetEndpoint::parse(tok.trim()).unwrap_or_else(die);
+            group_eps.push(ep);
         }
-        let mut rcfg = RemoteShardConfig::ha(addrs);
+        let mut rcfg = RemoteShardConfig::ha_endpoints(group_eps)
+            .with_allowed_ips(allowed_shard_ips.clone());
         if let Some(tls) = &shard_tls {
             rcfg = rcfg.with_tls_opt_sni(Arc::clone(tls), shard_tls_sni.clone());
         }
@@ -241,6 +238,7 @@ fn main() {
         tls: shard_tls.clone(),
         server_name: shard_tls_sni.clone(),
         auth_token: shard_auth_token.clone(),
+        allowed_ips: allowed_shard_ips.clone(),
     };
     let cluster = Arc::new(
         ShardedCluster::open_with_remote_template(

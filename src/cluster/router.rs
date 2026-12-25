@@ -23,8 +23,8 @@ use crate::engine::{ExecutionOrigin, TransferOutcome};
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::protocol::json::{JsonValue, JsonWriter, parse_json};
 use crate::protocol::{
-    AuthConfig, AuthScope, ConnectionGuard, NetStream, complete_server_tls_handshake,
-    is_valid_http_header_name, read_exact_incremental,
+    AuthConfig, AuthScope, ConnectionGuard, NetEndpoint, NetStream, canonical_ip,
+    complete_server_tls_handshake, is_valid_http_header_name, read_exact_incremental,
 };
 use crate::types::{Currency, FixedStr};
 use std::io::{self, BufRead, BufReader, Write};
@@ -978,7 +978,7 @@ fn route_request(
         // ==================== Cluster Admin Endpoints ====================
         ("POST", "/v1/admin/shards") => {
             let v = parse_body_json(body)?;
-            let mut addrs: Vec<SocketAddr> = Vec::new();
+            let mut endpoints: Vec<NetEndpoint> = Vec::new();
             if let Some(arr_val) = v.get("replicas") {
                 for item in arr_val.as_array()? {
                     let JsonValue::String(s) = item else {
@@ -987,16 +987,10 @@ fn route_request(
                             "replica address must be a string",
                         ));
                     };
-                    let addr: SocketAddr = s.parse().map_err(|_| {
-                        BankError::new(ErrorCode::InvalidInput, format!("invalid addr '{s}'"))
-                    })?;
-                    addrs.push(addr);
+                    endpoints.push(NetEndpoint::parse(s)?);
                 }
             } else if let Some(single) = v.get_opt_str("addr")? {
-                let addr: SocketAddr = single.parse().map_err(|_| {
-                    BankError::new(ErrorCode::InvalidInput, format!("invalid addr '{single}'"))
-                })?;
-                addrs.push(addr);
+                endpoints.push(NetEndpoint::parse(single)?);
             } else {
                 return Err(BankError::new(
                     ErrorCode::InvalidInput,
@@ -1010,16 +1004,38 @@ fn route_request(
                 ));
             }
             if let Some(allowed) = &cfg.allowed_shard_ips {
-                for a in &addrs {
-                    if !allowed.contains(&a.ip()) {
-                        return Err(BankError::new(
-                            ErrorCode::Forbidden,
-                            format!("shard IP {} is not in allowed_shard_ips allowlist", a.ip()),
-                        ));
+                for ep in &endpoints {
+                    if let Some(sa) = ep.socket_addr_literal() {
+                        let ip = canonical_ip(sa.ip());
+                        if !allowed.iter().any(|&a| canonical_ip(a) == ip) {
+                            return Err(BankError::new(
+                                ErrorCode::Forbidden,
+                                format!("shard IP {ip} is not in allowed_shard_ips allowlist"),
+                            ));
+                        }
+                    } else {
+                        let resolved = ep.resolve().map_err(|e| {
+                            BankError::new(
+                                ErrorCode::InvalidInput,
+                                format!("failed to resolve shard endpoint '{ep}': {e}"),
+                            )
+                        })?;
+                        for sa in resolved {
+                            let ip = canonical_ip(sa.ip());
+                            if !allowed.iter().any(|&a| canonical_ip(a) == ip) {
+                                return Err(BankError::new(
+                                    ErrorCode::Forbidden,
+                                    format!(
+                                        "shard endpoint '{ep}' resolved to IP {ip} not in allowed_shard_ips allowlist"
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 }
             }
-            let mut rcfg = RemoteShardConfig::ha(addrs);
+            let mut rcfg = RemoteShardConfig::ha_endpoints(endpoints)
+                .with_allowed_ips(cfg.allowed_shard_ips.clone());
             if let Some(tls) = &cfg.shard_tls {
                 // CRITICAL (R2-P1-04): Never permit untrusted request body to override TLS SNI!
                 rcfg = rcfg.with_tls_opt_sni(Arc::clone(tls), cfg.shard_server_name.clone());

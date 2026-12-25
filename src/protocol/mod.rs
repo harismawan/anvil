@@ -10,8 +10,10 @@ pub mod json;
 
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::ct_eq_token;
+use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -506,15 +508,363 @@ impl Drop for ConnectionGuard {
     }
 }
 
-/// Establish a TCP connection with a bounded connect timeout across all resolved
-/// socket addresses (prevents ~127s Linux SYN-retry stalls on blackholed hosts, R2-P1-12).
-pub(crate) fn connect_tcp_timeout(
+/// Canonicalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their canonical IPv4
+/// form so unspecified-address checks (`::ffff:0.0.0.0`), IP allowlists, and duplicate
+/// endpoint checks cannot be bypassed via dual-stack IPv4-mapped IPv6 literals.
+#[inline]
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+#[inline]
+pub(crate) fn canonical_socket_addr(sa: SocketAddr) -> SocketAddr {
+    SocketAddr::new(canonical_ip(sa.ip()), sa.port())
+}
+
+#[inline]
+fn is_c_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validated canonical `HOST:PORT` peer network endpoint supporting numeric IPv4/IPv6
+/// literals AND dynamic DNS hostnames (Docker Compose services, Kubernetes StatefulSet FQDNs).
+///
+/// Unlike a pre-resolved `SocketAddr`, `NetEndpoint` preserves the hostname across restarts,
+/// topology persistence (`cluster-topo.bin`), `FollowLeader` retargeting, TLS SNI/SAN
+/// verification, and dynamic per-connect DNS re-resolution whenever Pod/container IPs change.
+/// Strictly rejects port `0`, unspecified bind addresses (`0.0.0.0`, `::`), and malformed labels.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetEndpoint {
+    canonical: String,
+    host: String,
+    port: u16,
+}
+
+impl NetEndpoint {
+    /// Parse and strictly validate a `HOST:PORT`, `IPv4:PORT`, or `[IPv6]:PORT` endpoint.
+    pub fn parse(raw: &str) -> BankResult<Self> {
+        let s = raw.trim();
+        if s.is_empty() || s.len() > 260 {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid network endpoint '{raw}': empty or exceeds 260 bytes"),
+            ));
+        }
+        if s.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid network endpoint '{raw}': contains whitespace or non-ASCII control characters"),
+            ));
+        }
+        if let Ok(sa) = s.parse::<SocketAddr>() {
+            return Self::from_socket_addr(sa);
+        }
+        if s.starts_with('[') {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid bracketed IPv6 endpoint '{raw}'"),
+            ));
+        }
+        let Some((host_raw, port_str)) = s.rsplit_once(':') else {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid network endpoint '{raw}': expected HOST:PORT"),
+            ));
+        };
+        if host_raw.contains(':') {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid network endpoint '{raw}': IPv6 literals must be bracketed as [addr]:port"),
+            ));
+        }
+        let port: u16 = port_str.parse().map_err(|_| {
+            BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid port in endpoint '{raw}'"),
+            )
+        })?;
+        if port == 0 {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid network endpoint '{raw}': port 0 is forbidden"),
+            ));
+        }
+        let host_trimmed = host_raw.strip_suffix('.').unwrap_or(host_raw);
+        let host = host_trimmed.to_ascii_lowercase();
+        if host.is_empty() || host.len() > 253 {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid hostname in endpoint '{raw}'"),
+            ));
+        }
+        if host.starts_with('.') || host.ends_with('.') {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid hostname in endpoint '{raw}': empty DNS label"),
+            ));
+        }
+        let mut last_label = "";
+        let mut label_count = 0usize;
+        let mut all_c_numeric = true;
+        for label in host.split('.') {
+            label_count += 1;
+            if label.is_empty() || label.len() > 63 {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid DNS label length in endpoint '{raw}'"),
+                ));
+            }
+            if label.starts_with('-') || label.ends_with('-') {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("DNS label cannot start or end with '-' in endpoint '{raw}'"),
+                ));
+            }
+            if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid DNS label character in endpoint '{raw}'"),
+                ));
+            }
+            if !is_c_numeric_label(label) {
+                all_c_numeric = false;
+            }
+            last_label = label;
+        }
+        // RFC 1123 / anti-`inet_aton`-shorthand bypass: reject all-numeric or `0x` hex final
+        // labels AND 1..=4 all-numeric C-style literals (`0:7000`, `0x0:7000`, `0.0.0.0x0:7000`,
+        // `0x7f000001:7000`, `0177.0.0.0x1:7000`, `2130706433:7000`).
+        if is_c_numeric_label(last_label) || (label_count <= 4 && all_c_numeric) {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid numeric/hex shorthand hostname in endpoint '{raw}'"),
+            ));
+        }
+        let canonical = format!("{host}:{port}");
+        Ok(Self {
+            canonical,
+            host,
+            port,
+        })
+    }
+
+    /// Construct a strictly validated endpoint from a numeric [`SocketAddr`].
+    /// Canonicalizes IPv4-mapped IPv6 addresses (`[::ffff:a.b.c.d]`) to IPv4 and
+    /// rejects port `0` as well as unspecified targets (`0.0.0.0`, `::`, `::ffff:0.0.0.0`).
+    pub fn from_socket_addr(addr: SocketAddr) -> BankResult<Self> {
+        let canon = canonical_socket_addr(addr);
+        if canon.port() == 0 {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid socket address '{addr}': port 0 is forbidden"),
+            ));
+        }
+        if canon.ip().is_unspecified() {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("unspecified address '{addr}' cannot be used as a peer endpoint"),
+            ));
+        }
+        Ok(Self {
+            canonical: canon.to_string(),
+            host: canon.ip().to_string(),
+            port: canon.port(),
+        })
+    }
+
+    /// Internal lenient conversion for infallible legacy `SocketAddr` constructors;
+    /// callers (`ShardEndpoint::remote_with_config`, `connect_tcp_timeout_checked`) still validate.
+    pub(crate) fn from_socket_addr_raw(addr: SocketAddr) -> Self {
+        let canon = canonical_socket_addr(addr);
+        Self {
+            canonical: canon.to_string(),
+            host: canon.ip().to_string(),
+            port: canon.port(),
+        }
+    }
+
+    /// Re-validate endpoint invariants (port != 0, non-unspecified IP, valid DNS syntax).
+    pub fn validate(&self) -> BankResult<()> {
+        Self::parse(&self.canonical).map(|_| ())
+    }
+
+    /// Hostname (without IPv6 brackets) or IP literal suitable for TLS SNI/SAN verification.
+    #[inline]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    #[inline]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.canonical
+    }
+
+    /// Returns `Some(SocketAddr)` if this endpoint is a numeric IP literal, or `None` for DNS names.
+    pub fn socket_addr_literal(&self) -> Option<SocketAddr> {
+        self.canonical.parse::<SocketAddr>().ok()
+    }
+
+    /// Dynamically resolve this endpoint to current `SocketAddr` targets, rejecting
+    /// unspecified bind targets (`0.0.0.0`, `::`) or port `0`.
+    pub fn resolve(&self) -> io::Result<Vec<SocketAddr>> {
+        if self.port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to resolve endpoint '{}' with port 0", self.canonical),
+            ));
+        }
+        let raw_addrs: Vec<SocketAddr> = self.canonical.as_str().to_socket_addrs()?.collect();
+        if raw_addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("DNS lookup for '{}' returned no addresses", self.canonical),
+            ));
+        }
+        let mut addrs = Vec::with_capacity(raw_addrs.len());
+        for sa in raw_addrs {
+            let canon = canonical_socket_addr(sa);
+            if canon.port() == 0 || canon.ip().is_unspecified() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "endpoint '{}' resolved to forbidden unspecified/port-0 address {sa}",
+                        self.canonical
+                    ),
+                ));
+            }
+            if !addrs.contains(&canon) {
+                addrs.push(canon);
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+impl fmt::Display for NetEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.canonical)
+    }
+}
+
+impl FromStr for NetEndpoint {
+    type Err = BankError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Resolve a `HOST:PORT` endpoint string (supporting numeric IPv4/IPv6 literals and DNS
+/// hostnames) with upfront syntax validation and bounded retries for transient peer DNS lag.
+pub fn resolve_socket_addr(
+    spec: &str,
+    max_attempts: u32,
+    retry_delay: Duration,
+) -> BankResult<SocketAddr> {
+    // Fail fast on syntax errors, `0.0.0.0`, `::`, or port `0` (never spin on bad input).
+    let ep = NetEndpoint::parse(spec)?;
+    if let Some(addr) = ep.socket_addr_literal() {
+        return Ok(addr);
+    }
+    let attempts = max_attempts.max(1);
+    let mut last_err: Option<io::Error> = None;
+    for attempt in 1..=attempts {
+        match ep.resolve() {
+            Ok(addrs) => {
+                if let Some(first) = addrs.into_iter().next() {
+                    return Ok(first);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid socket address '{}': {e}", ep.as_str()),
+                ));
+            }
+            Err(e) => last_err = Some(e),
+        }
+        if attempt < attempts {
+            std::thread::sleep(retry_delay);
+        }
+    }
+    let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "resolution failed".to_string());
+    Err(BankError::new(
+        ErrorCode::InvalidInput,
+        format!("failed to resolve socket address '{}': {detail}", ep.as_str()),
+    ))
+}
+
+/// Establish a TCP connection with a single shared wall-clock connect deadline across
+/// all resolved addresses, rejecting unspecified/port-0 targets and optionally enforcing
+/// a per-connect IP allowlist (defeats DNS-rebinding SSRF and N*timeout amplification).
+pub(crate) fn connect_tcp_timeout_checked(
     addr: impl ToSocketAddrs,
     timeout: Duration,
+    allowed_ips: Option<&[IpAddr]>,
 ) -> io::Result<TcpStream> {
+    let raw_addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+    if raw_addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve socket address",
+        ));
+    }
+    let mut addrs = Vec::with_capacity(raw_addrs.len());
+    for sock_addr in raw_addrs {
+        let canon = canonical_socket_addr(sock_addr);
+        if canon.port() == 0 || canon.ip().is_unspecified() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to connect to unspecified address or port 0: {sock_addr}"),
+            ));
+        }
+        if let Some(allow) = allowed_ips
+            && !allow.iter().any(|&a| canonical_ip(a) == canon.ip())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "resolved peer IP {} is not in allowed_ips allowlist",
+                    canon.ip()
+                ),
+            ));
+        }
+        if !addrs.contains(&canon) {
+            addrs.push(canon);
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
     let mut last_err = None;
-    for sock_addr in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&sock_addr, timeout) {
+    for (idx, sock_addr) in addrs.iter().enumerate() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "TCP connect deadline exceeded")
+            }));
+        }
+        let rem = deadline - now;
+        let remaining_targets = (addrs.len() - idx) as u32;
+        let attempt_timeout = (rem / remaining_targets)
+            .max(Duration::from_millis(100))
+            .min(rem);
+        match TcpStream::connect_timeout(sock_addr, attempt_timeout) {
             Ok(s) => return Ok(s),
             Err(e) => last_err = Some(e),
         }
@@ -522,6 +872,15 @@ pub(crate) fn connect_tcp_timeout(
     Err(last_err.unwrap_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "could not resolve socket address")
     }))
+}
+
+/// Establish a TCP connection with a bounded connect timeout across all resolved
+/// socket addresses (prevents ~127s Linux SYN-retry stalls on blackholed hosts, R2-P1-12).
+pub(crate) fn connect_tcp_timeout(
+    addr: impl ToSocketAddrs,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    connect_tcp_timeout_checked(addr, timeout, None)
 }
 
 /// Drive a server-side `rustls` TLS 1.3 handshake to completion under a strict
@@ -613,4 +972,72 @@ pub(crate) fn read_exact_incremental<R: Read>(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_socket_addr_numeric_and_hostname() {
+        let ip = resolve_socket_addr("127.0.0.1:7000", 1, Duration::from_millis(1)).unwrap();
+        assert_eq!(ip.port(), 7000);
+        assert!(ip.is_ipv4());
+
+        let host = resolve_socket_addr("localhost:7000", 1, Duration::from_millis(1)).unwrap();
+        assert_eq!(host.port(), 7000);
+    }
+
+    #[test]
+    fn test_net_endpoint_validation_and_canonicalization() {
+        let ep = NetEndpoint::parse("Anvil-Shard0-0.Anvil-Shard0.anvil.svc.cluster.local.:7000")
+            .unwrap();
+        assert_eq!(
+            ep.as_str(),
+            "anvil-shard0-0.anvil-shard0.anvil.svc.cluster.local:7000"
+        );
+        assert_eq!(
+            ep.host(),
+            "anvil-shard0-0.anvil-shard0.anvil.svc.cluster.local"
+        );
+        assert_eq!(ep.port(), 7000);
+
+        let v6 = NetEndpoint::parse("[::1]:7000").unwrap();
+        assert_eq!(v6.as_str(), "[::1]:7000");
+        assert_eq!(v6.host(), "::1");
+        assert_eq!(v6.port(), 7000);
+
+        // IPv4-mapped IPv6 canonicalizes to IPv4 and rejects ::ffff:0.0.0.0
+        let mapped = NetEndpoint::parse("[::ffff:127.0.0.1]:7000").unwrap();
+        assert_eq!(mapped.as_str(), "127.0.0.1:7000");
+
+        // Reject unspecified bind targets (incl. IPv4-mapped IPv6), port 0, numeric/hex
+        // `inet_aton` shorthands, and bad syntax immediately
+        for bad in [
+            "0.0.0.0:7000",
+            "[::]:7000",
+            "[::ffff:0.0.0.0]:7000",
+            "[::ffff:0:0]:7000",
+            "[0:0:0:0:0:ffff:0:0]:7000",
+            "127.0.0.1:0",
+            "localhost:0",
+            "0:7000",
+            "0.0:7000",
+            "0x0:7000",
+            "0.0.0.0x0:7000",
+            "0x7f000001:7000",
+            "127.0.0.0x1:7000",
+            "0177.0.0.0x1:7000",
+            "2130706433:7000",
+            "-bad.local:7000",
+            "bad..host:7000",
+            "no-port",
+            "",
+        ] {
+            assert!(
+                NetEndpoint::parse(bad).is_err(),
+                "expected NetEndpoint::parse to reject '{bad}'"
+            );
+        }
+    }
 }

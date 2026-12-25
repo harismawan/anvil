@@ -1,0 +1,159 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: anvil-router-data
+  namespace: anvil
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+# Client-facing HTTP/1.1 Service (admin routes disabled on port 8080)
+apiVersion: v1
+kind: Service
+metadata:
+  name: anvil-router
+  namespace: anvil
+  labels:
+    app.kubernetes.io/name: anvil-router
+    app.kubernetes.io/component: router
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: anvil-router
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Isolated Cluster Admin Service (/v1/admin/*, /v1/cluster/topology)
+apiVersion: v1
+kind: Service
+metadata:
+  name: anvil-router-admin
+  namespace: anvil
+  labels:
+    app.kubernetes.io/name: anvil-router-admin
+    app.kubernetes.io/component: router
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: anvil-router
+  ports:
+    - name: admin
+      port: 9090
+      targetPort: admin
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: anvil-router
+  namespace: anvil
+  labels:
+    app.kubernetes.io/name: anvil-router
+    app.kubernetes.io/component: router
+spec:
+  # Single active coordinator owns exclusive `flock` over coord-2pc.log & cluster-topo.bin.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: anvil-router
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: anvil-router
+        app.kubernetes.io/component: router
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: anvil-router
+          image: anvil
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              exec /usr/local/bin/anvil-router \
+                --shards "anvil-shard0-0.anvil-shard0.anvil.svc.cluster.local:7000+anvil-shard0-1.anvil-shard0.anvil.svc.cluster.local:7000+anvil-shard0-2.anvil-shard0.anvil.svc.cluster.local:7000,anvil-shard1-0.anvil-shard1.anvil.svc.cluster.local:7000+anvil-shard1-1.anvil-shard1.anvil.svc.cluster.local:7000+anvil-shard1-2.anvil-shard1.anvil.svc.cluster.local:7000" \
+                --strategy virtual-buckets \
+                --virtual-buckets "${VIRTUAL_BUCKETS}" \
+                --health-interval-ms "${HEALTH_INTERVAL_MS}" \
+                --recovery-interval-ms "${RECOVERY_INTERVAL_MS}" \
+                --coord-dir /var/lib/anvil \
+                --http-addr 0.0.0.0:8080 \
+                --admin-http-addr 0.0.0.0:9090
+          envFrom:
+            - configMapRef:
+                name: anvil-config
+          env:
+            - name: ANVIL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_API_TOKEN
+            - name: ANVIL_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_ADMIN_TOKEN
+            - name: ANVIL_SHARD_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_SHARD_ADMIN_TOKEN
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: admin
+              containerPort: 9090
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            failureThreshold: 30
+            periodSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: coord-data
+              mountPath: /var/lib/anvil
+      volumes:
+        - name: coord-data
+          persistentVolumeClaim:
+            claimName: anvil-router-data

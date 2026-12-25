@@ -1,0 +1,179 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: anvil-shard0
+  namespace: anvil
+  labels:
+    app.kubernetes.io/name: anvil-shard0
+    app.kubernetes.io/component: shard
+spec:
+  clusterIP: None
+  # Publish StatefulSet DNS records immediately so peers & router resolve dynamically on boot.
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: anvil-shard0
+  ports:
+    - name: binary
+      port: 7000
+      targetPort: binary
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: admin
+      port: 9090
+      targetPort: admin
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: anvil-shard0
+  namespace: anvil
+  labels:
+    app.kubernetes.io/name: anvil-shard0
+    app.kubernetes.io/component: shard
+spec:
+  serviceName: anvil-shard0
+  # 3 replicas provide 2-of-3 SyncQuorum (MIN_SYNC_REPLICAS=1) with zero write outage
+  # during RollingUpdates, node drains (PDB minAvailable=2), or single-Pod failures.
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: anvil-shard0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: anvil-shard0
+        app.kubernetes.io/component: shard
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: anvil-shard0
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: anvil-server
+          image: anvil
+          imagePullPolicy: IfNotPresent
+          # Ordinal 0 bootstraps as Primary (term=1); ordinals 1..2 bootstrap as Followers.
+          # All replicas receive identical `--min-sync-replicas` and `--allowed-replicas` so
+          # RPO=0 SyncQuorum and anti-ACK-spoofing protections hold symmetrically after failover.
+          # Durable `meta.bin` & `leader.addr` preserve true role, term, and active leader across restarts.
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              ORDINAL="${HOSTNAME##*-}"
+              REPLICA_ID=$((100 + ORDINAL))
+              if [ "$ORDINAL" = "0" ]; then
+                exec /usr/local/bin/anvil-server \
+                  --data-dir /var/lib/anvil \
+                  --role primary \
+                  --term 1 \
+                  --replica-id "$REPLICA_ID" \
+                  --allowed-replicas "100,101,102" \
+                  --min-sync-replicas "${MIN_SYNC_REPLICAS}" \
+                  --retention-mode "${RETENTION_MODE}" \
+                  --max-hot-transfers "${MAX_HOT_TRANSFERS}" \
+                  --hot-retain "${HOT_RETAIN}" \
+                  --bin-addr 0.0.0.0:7000 \
+                  --http-addr 0.0.0.0:8080 \
+                  --admin-http-addr 0.0.0.0:9090
+              else
+                exec /usr/local/bin/anvil-server \
+                  --data-dir /var/lib/anvil \
+                  --role follower \
+                  --term 1 \
+                  --replica-id "$REPLICA_ID" \
+                  --allowed-replicas "100,101,102" \
+                  --min-sync-replicas "${MIN_SYNC_REPLICAS}" \
+                  --leader-addr anvil-shard0-0.anvil-shard0.anvil.svc.cluster.local:7000 \
+                  --retention-mode "${RETENTION_MODE}" \
+                  --max-hot-transfers "${MAX_HOT_TRANSFERS}" \
+                  --hot-retain "${HOT_RETAIN}" \
+                  --bin-addr 0.0.0.0:7000 \
+                  --http-addr 0.0.0.0:8080 \
+                  --admin-http-addr 0.0.0.0:9090
+              fi
+          envFrom:
+            - configMapRef:
+                name: anvil-config
+          # Strict token-plane separation: backend shards NEVER receive external ANVIL_API_TOKEN.
+          env:
+            - name: ANVIL_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_SHARD_ADMIN_TOKEN
+            - name: ANVIL_REPLICATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_REPLICATION_TOKEN
+          ports:
+            - name: binary
+              containerPort: 7000
+              protocol: TCP
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: admin
+              containerPort: 9090
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            failureThreshold: 30
+            periodSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/anvil
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi

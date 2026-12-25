@@ -9,10 +9,11 @@ use anvil::{
     AccountFlags, AccountType, AuthConfig, BankService, BinaryClient, BinaryServer,
     BinaryServerConfig, ColdStore, CoreBankEngine, CreateAccountInput, CreateCustomerInput,
     CreateProductInput, Currency, CustomerType, DayCountConvention, EngineConfig, ErrorCode,
-    FastMap, FixedStr, HttpServer, HttpServerConfig, KycTier, ProductCategory, RouterServer,
-    RouterServerConfig, ShardEndpoint, ShardStrategy, ShardedCluster, SyncPolicy, TransferFlags,
-    TransferInput, build_client_tls_config, build_server_tls_config, ct_eq_token, transfer_code,
-    transit_gl_account_id,
+    FastMap, FixedStr, HttpServer, HttpServerConfig, KycTier, NetEndpoint, ProductCategory,
+    RemoteShardConfig, RemoteShardTemplate, RouterServer, RouterServerConfig, ShardEndpoint,
+    ShardStrategy, ShardedCluster, SyncPolicy, TransferFlags, TransferInput,
+    build_client_tls_config, build_server_tls_config, ct_eq_token, resolve_socket_addr,
+    transfer_code, transit_gl_account_id,
 };
 use common::{
     encode_wire_header_only, send_http, send_raw_http_full, send_raw_http_status,
@@ -1327,6 +1328,321 @@ fn test_tls_slowloris_preauth_payload_caps_prebody_rbac_and_router_tchar_headers
     http_srv.stop();
     bin_srv.stop();
     svc.shutdown(false).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
+    let dir = tmp_dir("dns_ssrf_sni");
+    let coord_dir = dir.join("coord");
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // 1. Fail-fast syntax/unspecified/port-0 validation in resolve_socket_addr (ZERO 10s spin!)
+    let t_bad = Instant::now();
+    for bad in ["0.0.0.0:7000", "[::]:7000", "127.0.0.1:0", "localhost:0", "0:7000", "not-an-endpoint"] {
+        assert_eq!(
+            resolve_socket_addr(bad, 20, Duration::from_millis(500)).unwrap_err().code,
+            ErrorCode::InvalidInput,
+            "expected fast InvalidInput for '{bad}'"
+        );
+    }
+    assert!(
+        t_bad.elapsed() < Duration::from_millis(250),
+        "invalid syntax must fail fast without retrying; took {:?}",
+        t_bad.elapsed()
+    );
+
+    // 2. Start 2 remote shard servers + HTTP server to verify /health, per-connect SSRF allowlist,
+    //    DNS SAN TLS SNI preservation, and POST /v1/admin/shards DNS + alias deduplication!
+    let svc0 = BankService::start(CoreBankEngine::open(EngineConfig::in_memory()).unwrap(), 256, 16).unwrap();
+    let svc1 = BankService::start(CoreBankEngine::open(EngineConfig::in_memory()).unwrap(), 256, 16).unwrap();
+    let srv0 = BinaryServer::start_with_config(
+        "127.0.0.1:0",
+        svc0.client(),
+        Arc::clone(&stop),
+        BinaryServerConfig::default(),
+    )
+    .unwrap();
+    let srv1 = BinaryServer::start_with_config(
+        "127.0.0.1:0",
+        svc1.client(),
+        Arc::clone(&stop),
+        BinaryServerConfig::default(),
+    )
+    .unwrap();
+    let http0 = HttpServer::start_with_config(
+        "127.0.0.1:0",
+        svc0.client(),
+        Arc::clone(&stop),
+        HttpServerConfig::default(),
+    )
+    .unwrap();
+
+    // GET /health reports healthy JSON with wal_poisoned:false
+    let (h_st, h_body) = send_http(http0.local_addr(), "GET", "/health", None, None);
+    assert_eq!(h_st, 200);
+    assert!(h_body.contains(r#""status":"ok""#), "body={h_body}");
+    assert!(h_body.contains(r#""wal_poisoned":false"#), "body={h_body}");
+
+    // Per-connect anti-SSRF IP allowlist blocks `localhost:<port>` when loopback isn't allowlisted!
+    let localhost_ep0 = NetEndpoint::parse(&format!("localhost:{}", srv0.local_addr().port())).unwrap();
+    let deny_allowlist = [IpAddr::from([10, 20, 30, 40])];
+    let ssrf_err = BinaryClient::connect_endpoint(
+        &localhost_ep0,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Some(&deny_allowlist),
+    )
+    .err()
+    .expect("must reject resolved IP outside allowlist");
+    assert_eq!(ssrf_err.code, ErrorCode::Forbidden);
+
+    // DNS-only SAN certificate (NO IP SAN!) succeeds with `server_name = None` via `ep.host()`!
+    let ca_key = dir.join("ca.key");
+    let ca_cert = dir.join("ca.crt");
+    let srv_key = dir.join("dns.key");
+    let srv_csr = dir.join("dns.csr");
+    let srv_cert = dir.join("dns.crt");
+    let ext_cfg = dir.join("dns.ext");
+    fs::write(
+        &ext_cfg,
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n",
+    )
+    .unwrap();
+    if let Ok(ca_out) = std::process::Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-keyout", ca_key.to_str().unwrap(), "-out", ca_cert.to_str().unwrap(),
+            "-days", "1", "-nodes", "-subj", "/CN=AnvilDnsSniCA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        ])
+        .output()
+        && ca_out.status.success()
+    {
+        assert!(
+            std::process::Command::new("openssl")
+                .args([
+                    "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-keyout", srv_key.to_str().unwrap(), "-out", srv_csr.to_str().unwrap(),
+                    "-nodes", "-subj", "/CN=localhost",
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            std::process::Command::new("openssl")
+                .args([
+                    "x509", "-req", "-in", srv_csr.to_str().unwrap(),
+                    "-CA", ca_cert.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(),
+                    "-CAcreateserial", "-out", srv_cert.to_str().unwrap(),
+                    "-days", "1", "-extfile", ext_cfg.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let srv_tls = build_server_tls_config(&srv_cert, &srv_key, None).unwrap();
+        let cli_tls = build_client_tls_config(Some(&ca_cert), None).unwrap();
+        let mut tls_bcfg = BinaryServerConfig::default();
+        tls_bcfg.tls = Some(srv_tls);
+        let tls_stop = Arc::new(AtomicBool::new(false));
+        let tls_srv = BinaryServer::start_with_config(
+            "127.0.0.1:0",
+            svc0.client(),
+            Arc::clone(&tls_stop),
+            tls_bcfg,
+        )
+        .unwrap();
+        let dns_tls_ep =
+            NetEndpoint::parse(&format!("localhost:{}", tls_srv.local_addr().port())).unwrap();
+        let mut tls_cli = BinaryClient::connect_tls_endpoint(
+            &dns_tls_ep,
+            None, // Must derive SNI = "localhost" from NetEndpoint::host(), NOT resolved IP!
+            Arc::clone(&cli_tls),
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("TLS 1.3 handshake must succeed against DNS-only SAN cert using endpoint.host()");
+        tls_cli.ping().unwrap();
+        tls_srv.stop();
+    }
+
+    // 3. Router POST /v1/admin/shards:
+    //    - Rejects 0.0.0.0:<shard0_port> (400)
+    //    - Rejects localhost:<shard0_port> as resolved-IP duplicate of Shard 0 (409)
+    //    - Accepts localhost:<shard1_port> (DNS hostname!) and reloads cleanly from cluster-topo.bin!
+    let cluster = Arc::new(
+        ShardedCluster::new(
+            vec![ShardEndpoint::remote_with_config(
+                RemoteShardConfig::single(srv0.local_addr()),
+            )
+            .unwrap()],
+            ShardStrategy::VirtualBuckets { num_buckets: 16 },
+            Some(coord_dir.clone()),
+            true,
+        )
+        .unwrap(),
+    );
+    cluster.register_ledger(1, Currency::IDR).unwrap();
+
+    // First test with restrictive allowlist rejecting loopback
+    let mut rcfg_deny = RouterServerConfig::default();
+    rcfg_deny.allowed_shard_ips = Some(vec![IpAddr::from([10, 0, 0, 1])]);
+    rcfg_deny.health_check_interval = None;
+    rcfg_deny.recovery_interval = None;
+    let router_deny_stop = Arc::new(AtomicBool::new(false));
+    let router_deny = RouterServer::start(
+        "127.0.0.1:0",
+        Arc::clone(&cluster),
+        router_deny_stop,
+        rcfg_deny,
+    )
+    .unwrap();
+    let (st_forbid, _) = send_http(
+        router_deny.local_addr(),
+        "POST",
+        "/v1/admin/shards",
+        None,
+        Some(&format!(r#"{{"addr":"localhost:{}"}}"#, srv1.local_addr().port())),
+    );
+    assert_eq!(st_forbid, 403, "DNS resolving outside allowed_shard_ips must return 403");
+    router_deny.stop();
+
+    // Now start router allowing loopback IPs (both v4 & v6)
+    let mut rcfg_ok = RouterServerConfig::default();
+    rcfg_ok.allowed_shard_ips = Some(vec![
+        IpAddr::from([127, 0, 0, 1]),
+        "::1".parse::<IpAddr>().unwrap(),
+    ]);
+    rcfg_ok.health_check_interval = None;
+    rcfg_ok.recovery_interval = None;
+    let router_ok_stop = Arc::new(AtomicBool::new(false));
+    let router_ok = RouterServer::start(
+        "127.0.0.1:0",
+        Arc::clone(&cluster),
+        router_ok_stop,
+        rcfg_ok,
+    )
+    .unwrap();
+
+    let (st_unspec, _) = send_http(
+        router_ok.local_addr(),
+        "POST",
+        "/v1/admin/shards",
+        None,
+        Some(&format!(r#"{{"addr":"0.0.0.0:{}"}}"#, srv0.local_addr().port())),
+    );
+    assert_eq!(st_unspec, 400, "0.0.0.0:<port> must be rejected as InvalidInput (400)");
+
+    for bad_addr in [
+        format!("[::ffff:0.0.0.0]:{}", srv0.local_addr().port()),
+        format!("0x0:{}", srv0.local_addr().port()),
+        format!("0x7f000001:{}", srv0.local_addr().port()),
+    ] {
+        let (st_bad, _) = send_http(
+            router_ok.local_addr(),
+            "POST",
+            "/v1/admin/shards",
+            None,
+            Some(&format!(r#"{{"addr":"{bad_addr}"}}"#)),
+        );
+        assert_eq!(st_bad, 400, "bypass endpoint '{bad_addr}' must be rejected (400)");
+    }
+
+    let (st_mapped_dup, _) = send_http(
+        router_ok.local_addr(),
+        "POST",
+        "/v1/admin/shards",
+        None,
+        Some(&format!(r#"{{"addr":"[::ffff:127.0.0.1]:{}"}}"#, srv0.local_addr().port())),
+    );
+    assert_eq!(
+        st_mapped_dup, 409,
+        "IPv4-mapped IPv6 alias of Shard 0 must be rejected as duplicate (409)"
+    );
+
+    let (st_intra_alias, _) = send_http(
+        router_ok.local_addr(),
+        "POST",
+        "/v1/admin/shards",
+        None,
+        Some(&format!(
+            r#"{{"replicas":["127.0.0.1:{}","localhost:{}"]}}"#,
+            srv1.local_addr().port(),
+            srv1.local_addr().port()
+        )),
+    );
+    assert_eq!(
+        st_intra_alias, 400,
+        "intra-shard duplicate alias replicas must be rejected (400)"
+    );
+
+    let (st_dup_alias, _) = send_http(
+        router_ok.local_addr(),
+        "POST",
+        "/v1/admin/shards",
+        None,
+        Some(&format!(r#"{{"addr":"localhost:{}"}}"#, srv0.local_addr().port())),
+    );
+    assert_eq!(
+        st_dup_alias, 409,
+        "localhost:<shard0_port> must be rejected as duplicate of 127.0.0.1:<shard0_port> (409)"
+    );
+
+    let (st_added, body_added) = send_http(
+        router_ok.local_addr(),
+        "POST",
+        "/v1/admin/shards",
+        None,
+        Some(&format!(r#"{{"addr":"localhost:{}"}}"#, srv1.local_addr().port())),
+    );
+    assert_eq!(st_added, 201, "DNS shard add failed: {body_added}");
+    assert_eq!(cluster.shard_count(), 2);
+    let topo = cluster.topology_snapshot();
+    assert_eq!(
+        topo.shards[1].replicas,
+        vec![format!("localhost:{}", srv1.local_addr().port())],
+        "cluster-topo.bin must persist DNS hostname, NOT ephemeral IP"
+    );
+
+    router_ok.stop();
+    drop(cluster);
+
+    // Reopen cluster from `coord_dir` with RemoteShardTemplate: must reconstruct DNS shard cleanly!
+    let reopened = ShardedCluster::open_with_remote_template(
+        vec![ShardEndpoint::remote_with_config(
+            RemoteShardConfig::single(srv0.local_addr()),
+        )
+        .unwrap()],
+        ShardStrategy::VirtualBuckets { num_buckets: 16 },
+        Some(coord_dir.clone()),
+        true,
+        Some(RemoteShardTemplate {
+            tls: None,
+            server_name: None,
+            auth_token: None,
+            allowed_ips: Some(vec![
+                IpAddr::from([127, 0, 0, 1]),
+                "::1".parse::<IpAddr>().unwrap(),
+            ]),
+        }),
+    )
+    .expect("reopen must reconstruct persisted DNS shard from cluster-topo.bin");
+    assert_eq!(reopened.shard_count(), 2);
+    assert!(reopened.consolidated_trial_balance().unwrap().all_globally_balanced);
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    http0.stop();
+    srv0.stop();
+    srv1.stop();
+    svc0.shutdown(false).unwrap();
+    svc1.shutdown(false).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
 

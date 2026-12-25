@@ -1,0 +1,203 @@
+# Default-deny ALL ingress and egress inside the `anvil` namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: anvil
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Allow cluster DNS resolution (UDP/TCP 53 & non-root CoreDNS 5353 -> kube-system) for all Anvil pods
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: anvil
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+---
+# Shards accept Binary TCP (7000) ONLY from router, CDC workers, peer shard replicas,
+# and designated ops pods; ops pods may also reach shard health/metrics (8080) and admin (9090).
+# Shards may ONLY egress to peer shard replicas on Binary TCP (7000) for WAL replication.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shard-network-policy
+  namespace: anvil
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: shard
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: router
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: cdc
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: shard
+        - podSelector:
+            matchLabels:
+              anvil.io/role: ops
+      ports:
+        - protocol: TCP
+          port: 7000
+    - from:
+        - podSelector:
+            matchLabels:
+              anvil.io/role: ops
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9090
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: shard
+      ports:
+        - protocol: TCP
+          port: 7000
+---
+# Router accepts client HTTP (8080) ONLY from Axle Ingress controller (`axle-system`)
+# and designated ops pods (`anvil.io/role: ops`), and admin HTTP (9090) ONLY from ops pods.
+# Router egress is strictly confined to backend shard Binary TCP (7000), defeating SSRF / metadata exfil.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: router-network-policy
+  namespace: anvil
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: router
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: axle-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: axle-controller
+        - podSelector:
+            matchLabels:
+              anvil.io/role: ops
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - podSelector:
+            matchLabels:
+              anvil.io/role: ops
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: shard
+      ports:
+        - protocol: TCP
+          port: 7000
+---
+# CDC workers accept no ingress and may ONLY egress to shard Binary TCP (7000)
+# and PostgreSQL (5432 in the `database` namespace).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cdc-network-policy
+  namespace: anvil
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: cdc
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: shard
+      ports:
+        - protocol: TCP
+          port: 7000
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: database
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Designated ops pods (`anvil.io/role: ops`) inside the `anvil` namespace may egress
+# strictly to router client/admin HTTP (8080, 9090), shard binary/HTTP/admin (7000, 8080, 9090),
+# and PostgreSQL (5432 in `database` namespace for `anvil-cdc --reconcile-once`).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ops-network-policy
+  namespace: anvil
+spec:
+  podSelector:
+    matchLabels:
+      anvil.io/role: ops
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: router
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9090
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: shard
+      ports:
+        - protocol: TCP
+          port: 7000
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9090
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: database
+      ports:
+        - protocol: TCP
+          port: 5432

@@ -8,11 +8,10 @@
 
 use anvil::signal::{install_shutdown_handlers, is_shutdown_requested};
 use anvil::{
-    BinaryClient, CdcSink, CdcWorker, PG_SCHEMA_SQL, PgConfig, PostgresSink,
+    BinaryClient, CdcSink, CdcWorker, NetEndpoint, PG_SCHEMA_SQL, PgConfig, PostgresSink,
     build_client_tls_config, reconcile_anvil_with_postgres,
 };
 use std::env;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
@@ -27,11 +26,11 @@ fn print_help() {
          Usage: anvil-cdc [OPTIONS]\n\
          \n\
          Options:\n\
-           --anvil-addr <HOST:PORT>         Anvil Binary TCP endpoint (default: 127.0.0.1:7000)\n\
+           --anvil-addr <H:P[+H2:P2,...]>   Anvil Binary TCP endpoint(s) (HA failover list; default: 127.0.0.1:7000)\n\
            --anvil-tls-ca <PEM>             Enable TLS 1.3 to Anvil Core with trusted CA bundle\n\
            --anvil-tls-cert <PEM>           Optional mTLS client certificate for Anvil Core\n\
            --anvil-tls-key <PEM>            Optional mTLS client private key for Anvil Core\n\
-           --anvil-tls-server-name <NAME>   Optional TLS SNI / SAN server name (defaults to IP)\n\
+           --anvil-tls-server-name <NAME>   Optional TLS SNI / SAN server name (defaults to endpoint host)\n\
            --pg-dsn <DSN>                   PostgreSQL DSN (prefer ANVIL_PG_DSN env or --pg-dsn-file)\n\
            --pg-dsn-file <PATH>             Read PostgreSQL DSN from secret file (avoids /proc/cmdline)\n\
            --shard-id <N>                   Shard identifier stored in PostgreSQL tables (default: 0)\n\
@@ -58,7 +57,7 @@ fn main() {
         return;
     }
 
-    let mut anvil_addr: SocketAddr = "127.0.0.1:7000".parse().unwrap();
+    let mut anvil_addr_raw = String::from("127.0.0.1:7000");
     let mut anvil_tls_ca: Option<PathBuf> = None;
     let mut anvil_tls_cert: Option<PathBuf> = None;
     let mut anvil_tls_key: Option<PathBuf> = None;
@@ -87,9 +86,9 @@ fn main() {
             }
             "--anvil-addr" => {
                 i += 1;
-                anvil_addr = args
+                anvil_addr_raw = args
                     .get(i)
-                    .and_then(|s| s.parse().ok())
+                    .cloned()
                     .unwrap_or_else(|| die("--anvil-addr requires HOST:PORT"));
                 i += 1;
             }
@@ -188,6 +187,17 @@ fn main() {
     };
 
     let env_non_empty = |k: &str| env::var(k).ok().filter(|s| !s.is_empty());
+    let mut anvil_endpoints: Vec<NetEndpoint> = Vec::new();
+    for tok in anvil_addr_raw.split(['+', ',']) {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        anvil_endpoints.push(NetEndpoint::parse(trimmed).unwrap_or_else(die));
+    }
+    if anvil_endpoints.is_empty() {
+        die::<_, ()>("--anvil-addr must specify at least one valid HOST:PORT endpoint");
+    }
     let dsn = pg_dsn
         .or_else(|| env_non_empty("ANVIL_PG_DSN"))
         .unwrap_or_else(|| die("PostgreSQL DSN required via ANVIL_PG_DSN, --pg-dsn-file, or --pg-dsn"));
@@ -205,35 +215,20 @@ fn main() {
             .or_else(|| env_non_empty("ANVIL_ADMIN_TOKEN"))
     };
 
+    install_shutdown_handlers();
+
     if reconcile_once {
-        let mut pg = PostgresSink::connect(pg_cfg).unwrap_or_else(die);
+        let mut pg = connect_pg_with_retry(&pg_cfg, 10, Duration::from_millis(500)).unwrap_or_else(die);
         if init_schema {
             pg.init_schema().unwrap_or_else(die);
         }
-        let mut anvil = match &anvil_tls {
-            Some(tls_cfg) => {
-                let sni = anvil_tls_server_name
-                    .clone()
-                    .unwrap_or_else(|| anvil_addr.ip().to_string());
-                BinaryClient::connect_tls_with_timeout(
-                    anvil_addr,
-                    &sni,
-                    Arc::clone(tls_cfg),
-                    Duration::from_secs(10),
-                    Duration::from_secs(30),
-                )
-                .unwrap_or_else(die)
-            }
-            None => BinaryClient::connect_with_timeout(
-                anvil_addr,
-                Duration::from_secs(10),
-                Duration::from_secs(30),
-            )
-            .unwrap_or_else(die),
-        };
-        if let Some(ref tok) = auth_token {
-            anvil.authenticate(tok).unwrap_or_else(die);
-        }
+        let mut anvil = discover_reconcile_primary(
+            &anvil_endpoints,
+            anvil_tls.as_ref(),
+            anvil_tls_server_name.as_deref(),
+            auth_token.as_deref(),
+        )
+        .unwrap_or_else(die);
         let rep = reconcile_anvil_with_postgres(shard_id, &mut anvil, &mut pg).unwrap_or_else(die);
         println!("=== Cross-System Reconciliation (Shard {}) ===", rep.shard_id);
         println!(
@@ -254,9 +249,11 @@ fn main() {
         return;
     }
 
+    let ep_list: Vec<&str> = anvil_endpoints.iter().map(|e| e.as_str()).collect();
     println!("=== Anvil PostgreSQL CDC Worker ===");
     println!(
-        "Anvil Core: {anvil_addr} (shard={shard_id}, consumer_id={consumer_id}, tls={}, auth={})",
+        "Anvil Core: [{}] (shard={shard_id}, consumer_id={consumer_id}, tls={}, auth={})",
+        ep_list.join(", "),
         anvil_tls.is_some(),
         auth_token.is_some()
     );
@@ -265,13 +262,12 @@ fn main() {
         pg_cfg.host, pg_cfg.port, pg_cfg.database, pg_cfg.user
     );
 
-    let sink = PostgresSink::connect(pg_cfg).unwrap_or_else(die);
-    install_shutdown_handlers();
+    let sink = connect_pg_with_retry(&pg_cfg, 30, Duration::from_secs(1)).unwrap_or_else(die);
     let stop = Arc::new(AtomicBool::new(false));
-    let worker = CdcWorker::start_with_auth(
+    let worker = CdcWorker::start_ha_with_auth(
         shard_id,
         consumer_id,
-        anvil_addr,
+        anvil_endpoints,
         sink,
         init_schema,
         batch_frames,
@@ -301,6 +297,110 @@ fn main() {
     stop.store(true, Ordering::SeqCst);
     worker.stop();
     println!("Stopped at LSN {last_logged}.");
+}
+
+fn connect_pg_with_retry(
+    cfg: &PgConfig,
+    max_attempts: u32,
+    delay: Duration,
+) -> anvil::BankResult<PostgresSink> {
+    let mut last_err = None;
+    for attempt in 1..=max_attempts.max(1) {
+        if is_shutdown_requested() {
+            return Err(anvil::BankError::new(
+                anvil::ErrorCode::EngineShuttingDown,
+                "shutdown requested while connecting to PostgreSQL",
+            ));
+        }
+        match PostgresSink::connect(cfg.clone()) {
+            Ok(sink) => return Ok(sink),
+            Err(e) => {
+                if attempt < max_attempts {
+                    eprintln!(
+                        "[anvil-cdc] PostgreSQL connect attempt {attempt}/{max_attempts} failed: {e}; retrying..."
+                    );
+                    thread::sleep(delay);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        anvil::BankError::new(anvil::ErrorCode::StorageIo, "failed to connect to PostgreSQL")
+    }))
+}
+
+fn discover_reconcile_primary(
+    endpoints: &[NetEndpoint],
+    tls: Option<&Arc<rustls::ClientConfig>>,
+    server_name: Option<&str>,
+    auth_token: Option<&str>,
+) -> anvil::BankResult<BinaryClient> {
+    let mut best: Option<(u64, u64, BinaryClient)> = None;
+    let mut last_err = None;
+
+    for ep in endpoints {
+        let conn = match tls {
+            Some(tls_cfg) => BinaryClient::connect_tls_endpoint(
+                ep,
+                server_name,
+                Arc::clone(tls_cfg),
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+                None,
+            ),
+            None => BinaryClient::connect_endpoint(
+                ep,
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+                None,
+            ),
+        };
+        let mut client = match conn {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if let Some(tok) = auth_token
+            && let Err(e) = client.authenticate(tok)
+        {
+            last_err = Some(e);
+            continue;
+        }
+        match client.metrics() {
+            Ok(m) if m.role_is_primary && !m.wal_poisoned => {
+                let rank = (m.term, m.last_lsn);
+                let better = best
+                    .as_ref()
+                    .map(|(bt, bl, _)| rank > (*bt, *bl))
+                    .unwrap_or(true);
+                if better {
+                    best = Some((m.term, m.last_lsn, client));
+                }
+            }
+            Ok(m) => {
+                last_err = Some(anvil::BankError::new(
+                    anvil::ErrorCode::NotLeader,
+                    format!(
+                        "endpoint {ep} is not a healthy Primary (role_is_primary={}, wal_poisoned={})",
+                        m.role_is_primary, m.wal_poisoned
+                    ),
+                ));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    best.map(|(_, _, c)| c).ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            anvil::BankError::new(
+                anvil::ErrorCode::ShardUnavailable,
+                "no healthy Primary found among configured --anvil-addr endpoints",
+            )
+        })
+    })
 }
 
 fn die<T: std::fmt::Display, R>(msg: T) -> R {

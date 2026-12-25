@@ -7,11 +7,10 @@
 
 use anvil::{
     AccountFlags, AccountType, CreateAccountInput, Currency, DEFAULT_VIRTUAL_BUCKETS, FixedStr,
-    RemoteShardConfig, RemoteShardTemplate, ShardEndpoint, ShardStrategy, ShardedCluster,
-    TransferFlags, TransferInput, build_client_tls_config, transfer_code,
+    NetEndpoint, RemoteShardConfig, RemoteShardTemplate, ShardEndpoint, ShardStrategy,
+    ShardedCluster, TransferFlags, TransferInput, build_client_tls_config, transfer_code,
 };
 use std::env;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
@@ -55,15 +54,12 @@ fn parse_shard_group(
     sni: &Option<String>,
     token: &Option<String>,
 ) -> ShardEndpoint {
-    let mut addrs: Vec<SocketAddr> = Vec::new();
+    let mut eps: Vec<NetEndpoint> = Vec::new();
     for tok in raw.split('+') {
-        let addr: SocketAddr = tok
-            .trim()
-            .parse()
-            .unwrap_or_else(|_| die(format!("invalid shard addr '{tok}'")));
-        addrs.push(addr);
+        let ep = NetEndpoint::parse(tok.trim()).unwrap_or_else(die);
+        eps.push(ep);
     }
-    let mut cfg = RemoteShardConfig::ha(addrs);
+    let mut cfg = RemoteShardConfig::ha_endpoints(eps);
     if let Some(t) = tls {
         cfg = cfg.with_tls_opt_sni(Arc::clone(t), sni.clone());
     }
@@ -204,6 +200,7 @@ fn main() {
         tls: tls_cfg.clone(),
         server_name: tls_sni.clone(),
         auth_token: auth_token.clone(),
+        allowed_ips: None,
     };
     let cluster =
         ShardedCluster::open_with_remote_template(endpoints, strategy, coord_dir, true, Some(tmpl))

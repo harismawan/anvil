@@ -550,6 +550,9 @@ impl CoreBankEngine {
             ));
         }
         let next_role = NodeRole::Follower { term: new_term };
+        if self.role == next_role {
+            return Ok(());
+        }
         if let Some(dir) = &self.config.data_dir {
             persist_node_meta(dir, next_role)?;
         }
@@ -605,7 +608,15 @@ impl CoreBankEngine {
                 "replication requires durable WAL mode (data_dir must be set)",
             )
         })?;
-        let decoded = wal.append_raw_verified_frames(raw_frames)?;
+        let decoded = match wal.append_raw_verified_frames(raw_frames) {
+            Ok(d) => d,
+            Err(e) => {
+                if wal.is_poisoned() {
+                    self.repl_hub.mark_wal_poisoned();
+                }
+                return Err(e);
+            }
+        };
         let new_lsn = wal.last_lsn();
         let new_hash = wal.head_hash();
 
@@ -2114,6 +2125,8 @@ impl CoreBankEngine {
                     self.group_commits_merged += wal_payloads.len().saturating_sub(1) as u64;
                     let frames = wal.latest_frames_since(prev_lsn);
                     self.repl_hub.publish_frames(self.role.term(), frames);
+                } else if wal.is_poisoned() {
+                    self.repl_hub.mark_wal_poisoned();
                 }
                 r
             } else {
@@ -3095,7 +3108,12 @@ impl CoreBankEngine {
             )
         })?;
         if let Some(wal) = &mut self.wal {
-            wal.sync_all()?;
+            if let Err(e) = wal.sync_all() {
+                if wal.is_poisoned() {
+                    self.repl_hub.mark_wal_poisoned();
+                }
+                return Err(e);
+            }
         }
 
         let cold_table_ids = self
@@ -4728,7 +4746,15 @@ impl CoreBankEngine {
     ) -> BankResult<Lsn> {
         if let Some(wal) = &mut self.wal {
             let prev_lsn = self.last_lsn;
-            let lsn = wal.append(record_type, timestamp_ns, self.wal_encoder.as_slice())?;
+            let lsn = match wal.append(record_type, timestamp_ns, self.wal_encoder.as_slice()) {
+                Ok(lsn) => lsn,
+                Err(e) => {
+                    if wal.is_poisoned() {
+                        self.repl_hub.mark_wal_poisoned();
+                    }
+                    return Err(e);
+                }
+            };
             self.last_lsn = lsn;
             self.head_hash = wal.head_hash();
             self.wal_batches_committed += 1;

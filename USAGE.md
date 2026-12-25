@@ -132,10 +132,59 @@ Credentials are read from environment variables (or `--pg-dsn-file`) so secrets 
 | **Client** | `POST /v1/customers`, `POST /v1/accounts`, `GET /v1/accounts/{id}`, `POST /v1/transfers`, `GET /v1/trial-balance` |
 | **Admin** (`--admin-http-addr`) | `GET /v1/cluster/topology`, `POST /v1/ledgers`, `POST /v1/products`, `POST /v1/admin/{shards,rebalance,migrate-bucket,failover,recover-2pc}` |
 
+## Container & Kubernetes Deployment
+
+### Docker Image
+
+```bash
+# Build minimal multi-stage non-root image containing all Anvil binaries
+docker build -t anvil:local .
+
+# Run a single durable node
+docker run --rm -p 7000:7000 -p 8080:8080 -v anvil-data:/var/lib/anvil anvil:local
+```
+
+### Local Full-Stack Cluster (`docker-compose.yml`)
+
+Launches PostgreSQL 16 (SCRAM-SHA-256) + 2 HA Shard Groups (3 replicas each, 2-of-3 SyncQuorum RPO=0 with strict `--allowed-replicas` & token-plane separation) + `anvil-router` (`:8080` client, `:9090` admin) + 2 HA-aware `anvil-cdc` workers:
+
+```bash
+docker compose up --build -d
+
+# Check gateway health & cluster topology
+curl http://127.0.0.1:8080/health
+curl -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:9090/v1/cluster/topology
+
+# Tear down (add -v to wipe local volumes)
+docker compose down
+```
+
+### Kubernetes (`deploy/k8s/`)
+
+Production Kustomize bundle enforcing Pod Security `restricted` (non-root UID 10001, `readOnlyRootFilesystem`, dropped capabilities), 3-replica `Parallel` headless `StatefulSet` HA shards (`PodDisruptionBudget` `minAvailable: 2`, symmetric `--min-sync-replicas` & `--allowed-replicas`), HA failover-capable `anvil-cdc`, isolated admin `Service`, **[Axle](https://github.com/harismawan/axle)** HTTPS `Ingress` (`ingressClassName: axle`), and default-deny Ingress + Egress `NetworkPolicy` restricting router `:8080` strictly to `axle-controller` in `axle-system`:
+
+```bash
+# 1. Install Gateway API CRDs (required by Axle's `classes.yaml`) and deploy Axle controller into `axle-system`
+kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml
+kubectl apply -k 'https://github.com/harismawan/axle//deploy/k8s/controller?ref=v0.2.0'
+
+# 2. Create namespace, Secrets (`anvil-secrets`, `anvil-ingress-tls`), and optional `anvil-pg-ca`
+kubectl apply -f deploy/k8s/namespace.yaml
+kubectl apply -f deploy/k8s/secret.example.yaml  # replace placeholders first or use ExternalSecrets
+kubectl -n anvil create secret tls anvil-ingress-tls --cert=/path/to/tls.crt --key=/path/to/tls.key
+kubectl -n anvil create configmap anvil-pg-ca --from-file=ca.crt=/path/to/pg-ca.crt  # optional for public-CA cloud PG
+
+# 3. Apply full cluster + Axle Ingress via Kustomize
+kubectl apply -k deploy/k8s/
+
+# 4. Verify shard StatefulSets, router, Axle Ingress & NetworkPolicies
+kubectl -n anvil get pods,svc,ingress,pdb,netpol
+```
+
 ## Building, Testing & Offline Auditing
 
 ```bash
-# Run all 66 unit, integration, crash-recovery, tiered-storage, sharding, CDC & security tests:
+# Run all unit, integration, crash-recovery, tiered-storage, sharding, CDC & security tests:
 RUSTFLAGS="-D warnings" cargo test
 
 # Build all 6 optimized release binaries:

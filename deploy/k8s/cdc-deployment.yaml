@@ -1,0 +1,151 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: anvil-cdc-shard0
+  namespace: anvil
+  labels:
+    app.kubernetes.io/name: anvil-cdc-shard0
+    app.kubernetes.io/component: cdc
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: anvil-cdc-shard0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: anvil-cdc-shard0
+        app.kubernetes.io/component: cdc
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: anvil-cdc
+          image: anvil
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/anvil-cdc"]
+          # Pass all shard replicas so CDC automatically fails over to the newly promoted Primary.
+          args:
+            - --anvil-addr
+            - anvil-shard0-0.anvil-shard0.anvil.svc.cluster.local:7000+anvil-shard0-1.anvil-shard0.anvil.svc.cluster.local:7000+anvil-shard0-2.anvil-shard0.anvil.svc.cluster.local:7000
+            - --shard-id
+            - "0"
+            - --consumer-id
+            - "9001"
+            - --init-schema
+          env:
+            - name: ANVIL_PG_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_PG_DSN
+            - name: ANVIL_REPLICATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_REPLICATION_TOKEN
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: pg-ca
+              mountPath: /etc/anvil/pg-ca
+              readOnly: true
+      volumes:
+        - name: pg-ca
+          configMap:
+            name: anvil-pg-ca
+            optional: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: anvil-cdc-shard1
+  namespace: anvil
+  labels:
+    app.kubernetes.io/name: anvil-cdc-shard1
+    app.kubernetes.io/component: cdc
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: anvil-cdc-shard1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: anvil-cdc-shard1
+        app.kubernetes.io/component: cdc
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: anvil-cdc
+          image: anvil
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/anvil-cdc"]
+          # Pass all shard replicas so CDC automatically fails over to the newly promoted Primary.
+          args:
+            - --anvil-addr
+            - anvil-shard1-0.anvil-shard1.anvil.svc.cluster.local:7000+anvil-shard1-1.anvil-shard1.anvil.svc.cluster.local:7000+anvil-shard1-2.anvil-shard1.anvil.svc.cluster.local:7000
+            - --shard-id
+            - "1"
+            - --consumer-id
+            - "9002"
+            - --init-schema
+          env:
+            - name: ANVIL_PG_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_PG_DSN
+            - name: ANVIL_REPLICATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_REPLICATION_TOKEN
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: pg-ca
+              mountPath: /etc/anvil/pg-ca
+              readOnly: true
+      volumes:
+        - name: pg-ca
+          configMap:
+            name: anvil-pg-ca
+            optional: true

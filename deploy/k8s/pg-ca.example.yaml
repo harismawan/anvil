@@ -1,0 +1,13 @@
+# Template ONLY — populate `ca.crt` with the PEM root CA certificate signing your
+# PostgreSQL server certificate when running in-cluster or private-CA PostgreSQL.
+# Apply with: kubectl -n anvil create configmap anvil-pg-ca --from-file=ca.crt=/path/to/pg-ca.crt
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: anvil-pg-ca
+  namespace: anvil
+data:
+  ca.crt: |
+    -----BEGIN CERTIFICATE-----
+    REPLACE_WITH_YOUR_POSTGRESQL_CA_CERTIFICATE_PEM
+    -----END CERTIFICATE-----

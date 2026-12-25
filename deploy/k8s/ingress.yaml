@@ -1,0 +1,57 @@
+# Public HTTPS Ingress powered by Axle (`https://github.com/harismawan/axle`, v0.2.0+).
+#
+# Prerequisites:
+# 1. Install Gateway API CRDs (required by `classes.yaml` in `harismawan/axle` v0.2.0+)
+#    and deploy the Axle controller into `axle-system`:
+#      kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml
+#      kubectl apply -k 'https://github.com/harismawan/axle//deploy/k8s/controller?ref=v0.2.0'
+# 2. Provision the TLS Secret `anvil-ingress-tls` in namespace `anvil` (via cert-manager
+#    or `kubectl -n anvil create secret tls anvil-ingress-tls --cert=tls.crt --key=tls.key`).
+# 3. Override `api.anvil.local` with your production domain via a Kustomize patch.
+#
+# Security isolation:
+# - Targets ONLY the client-facing `anvil-router` Service (port 8080, where admin routes
+#   are disabled). The isolated `anvil-router-admin` Service (port 9090) is NEVER exposed.
+# - `axle.io/retries: "0"` avoids blind proxy retries on financial mutations (clients control
+#   retries explicitly using Anvil's idempotent transfer IDs).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: anvil-router
+  namespace: anvil
+  labels:
+    app.kubernetes.io/name: anvil-router
+    app.kubernetes.io/component: ingress
+  annotations:
+    axle.io/backend-protocol: "http"
+    axle.io/preserve-host: "true"
+    axle.io/timeout: "30s"
+    axle.io/max-body-bytes: "4Mi"
+    axle.io/retries: "0"
+    axle.io/rate-limit-rps: "200"
+    axle.io/rate-limit-burst: "400"
+    axle.io/rate-limit-strategy: "ip"
+spec:
+  ingressClassName: axle
+  tls:
+    - hosts:
+        - api.anvil.local
+      secretName: anvil-ingress-tls
+  rules:
+    - host: api.anvil.local
+      http:
+        paths:
+          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: anvil-router
+                port:
+                  name: http
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: anvil-router
+                port:
+                  name: http

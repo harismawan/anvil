@@ -20,14 +20,15 @@ use crate::engine::{BankClient, EngineMetrics, ExecutionOrigin, TransferOutcome}
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::{crc32c, crc32c_update};
 use crate::protocol::{
-    AuthConfig, AuthScope, ConnectionGuard, NetStream, complete_client_tls_handshake,
-    complete_server_tls_handshake, connect_tcp_timeout, read_exact_incremental,
+    AuthConfig, AuthScope, ConnectionGuard, NetEndpoint, NetStream, complete_client_tls_handshake,
+    complete_server_tls_handshake, connect_tcp_timeout, connect_tcp_timeout_checked,
+    read_exact_incremental,
 };
 use crate::storage::codec::{BinReader, BinWriter};
 use crate::tls::parse_server_name;
 use crate::types::{AccountId, Currency, CustomerId, LedgerId, ProductId, TransferId};
 use std::io::{self, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -1187,15 +1188,10 @@ fn dispatch_wire_command(
             let addr_str = std::str::from_utf8(addr_bytes).map_err(|_| {
                 BankError::new(ErrorCode::InvalidInput, "FollowLeader address must be UTF-8")
             })?;
-            let leader_addr: SocketAddr = addr_str.parse().map_err(|_| {
-                BankError::new(
-                    ErrorCode::InvalidInput,
-                    format!("invalid FollowLeader socket address '{addr_str}'"),
-                )
-            })?;
+            let leader_ep = NetEndpoint::parse(addr_str)?;
             bank.demote_to_follower(new_term)?;
             if let Some(rh) = replicator {
-                rh.set_leader_addr(leader_addr);
+                rh.set_leader_endpoint_for_term(new_term, leader_ep, bank)?;
             }
             Ok(())
         }
@@ -1205,6 +1201,14 @@ fn dispatch_wire_command(
 // ============================================================================
 // Hardened Binary TCP / TLS Client (Exact ErrorCode Round-Trip + Timeouts)
 // ============================================================================
+
+fn map_connect_err(e: io::Error) -> BankError {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => BankError::new(ErrorCode::Forbidden, e.to_string()),
+        io::ErrorKind::InvalidInput => BankError::new(ErrorCode::InvalidInput, e.to_string()),
+        _ => BankError::from(e),
+    }
+}
 
 pub struct BinaryClient {
     reader: BufReader<NetStream>,
@@ -1224,7 +1228,30 @@ impl BinaryClient {
         connect_timeout: Duration,
         io_timeout: Duration,
     ) -> BankResult<Self> {
-        let stream = connect_tcp_timeout(addr, connect_timeout)?;
+        let stream = connect_tcp_timeout(addr, connect_timeout).map_err(map_connect_err)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
+        Ok(Self {
+            reader: BufReader::with_capacity(64 * 1024, NetStream::plain(stream)),
+            timeout: io_timeout,
+            next_req_id: 1,
+            req_buf: BinWriter::with_capacity(8 * 1024),
+            desynced: false,
+        })
+    }
+
+    /// Connect to a validated [`NetEndpoint`] (dynamically re-resolving DNS per connect
+    /// and optionally enforcing a per-connect IP allowlist against DNS-rebinding SSRF).
+    pub fn connect_endpoint(
+        endpoint: &NetEndpoint,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        allowed_ips: Option<&[IpAddr]>,
+    ) -> BankResult<Self> {
+        endpoint.validate()?;
+        let stream = connect_tcp_timeout_checked(endpoint.as_str(), connect_timeout, allowed_ips)
+            .map_err(map_connect_err)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(io_timeout))?;
         stream.set_write_timeout(Some(io_timeout))?;
@@ -1259,7 +1286,35 @@ impl BinaryClient {
         connect_timeout: Duration,
         io_timeout: Duration,
     ) -> BankResult<Self> {
-        let stream = connect_tcp_timeout(addr, connect_timeout)?;
+        let stream = connect_tcp_timeout(addr, connect_timeout).map_err(map_connect_err)?;
+        Self::finish_tls_connect(stream, server_name, tls_cfg, connect_timeout, io_timeout)
+    }
+
+    /// Connect over native `rustls` TLS 1.3 / mTLS to a validated [`NetEndpoint`], dynamically
+    /// re-resolving DNS per connect, defaulting TLS SNI/SAN verification to `endpoint.host()`,
+    /// and optionally enforcing a per-connect IP allowlist.
+    pub fn connect_tls_endpoint(
+        endpoint: &NetEndpoint,
+        server_name: Option<&str>,
+        tls_cfg: Arc<rustls::ClientConfig>,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        allowed_ips: Option<&[IpAddr]>,
+    ) -> BankResult<Self> {
+        endpoint.validate()?;
+        let stream = connect_tcp_timeout_checked(endpoint.as_str(), connect_timeout, allowed_ips)
+            .map_err(map_connect_err)?;
+        let sni = server_name.unwrap_or_else(|| endpoint.host());
+        Self::finish_tls_connect(stream, sni, tls_cfg, connect_timeout, io_timeout)
+    }
+
+    fn finish_tls_connect(
+        stream: TcpStream,
+        server_name: &str,
+        tls_cfg: Arc<rustls::ClientConfig>,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> BankResult<Self> {
         stream.set_nodelay(true)?;
         let sni = parse_server_name(server_name)?;
         let conn = rustls::ClientConnection::new(tls_cfg, sni).map_err(|e| {
@@ -1757,10 +1812,19 @@ impl BinaryClient {
     }
 
     pub fn follow_leader(&mut self, new_term: u64, leader_addr: SocketAddr) -> BankResult<()> {
+        let ep = NetEndpoint::from_socket_addr(leader_addr)?;
+        self.follow_leader_endpoint(new_term, &ep)
+    }
+
+    pub fn follow_leader_endpoint(
+        &mut self,
+        new_term: u64,
+        leader_ep: &NetEndpoint,
+    ) -> BankResult<()> {
+        leader_ep.validate()?;
         self.req_buf.clear();
         self.req_buf.write_u64(new_term);
-        let s = leader_addr.to_string();
-        self.req_buf.write_len_bytes(s.as_bytes());
+        self.req_buf.write_len_bytes(leader_ep.as_str().as_bytes());
         self.call(WireOpcode::FollowLeader)?;
         Ok(())
     }

@@ -16,13 +16,16 @@
 use crate::engine::BankClient;
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::{FastMap, Sha256, crc32c, crc32c_update};
+use crate::protocol::NetEndpoint;
 use crate::protocol::binary::BinaryClient;
 use crate::storage::wal::{
-    GENESIS_HASH, MAX_RECORD_PAYLOAD_BYTES, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION, WalRecordType,
+    GENESIS_HASH, MAX_RECORD_PAYLOAD_BYTES, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION,
+    WalRecordType, fsync_dir,
 };
 use crate::types::Lsn;
 use std::collections::VecDeque;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +96,8 @@ struct HubState {
     replica_sent_lsn: FastMap<u64, (u64, Lsn)>,
     /// Optional strict allowlist of replica IDs permitted to count toward SyncQuorum.
     allowed_replicas: Option<Vec<u64>>,
+    /// Set to `true` once the underlying WAL suffers an unrecoverable durability I/O error.
+    wal_poisoned: bool,
     closed: bool,
 }
 
@@ -120,6 +125,7 @@ impl ReplicationHub {
                 replica_acks: FastMap::with_capacity(16),
                 replica_sent_lsn: FastMap::with_capacity(16),
                 allowed_replicas: None,
+                wal_poisoned: false,
                 closed: false,
             }),
             frame_cv: Condvar::new(),
@@ -168,6 +174,17 @@ impl ReplicationHub {
     pub fn set_allowed_replicas(&self, allowed: Option<Vec<u64>>) {
         let mut st = self.state.lock().unwrap();
         st.allowed_replicas = allowed;
+    }
+
+    /// Mark this node's WAL as poisoned so active WAL streaming (`fetch_frames_blocking`)
+    /// and SyncQuorum waiters fail immediately instead of pinning followers/CDC workers.
+    pub fn mark_wal_poisoned(&self) {
+        let mut st = self.state.lock().unwrap();
+        if !st.wal_poisoned {
+            st.wal_poisoned = true;
+            self.frame_cv.notify_all();
+            self.ack_cv.notify_all();
+        }
     }
 
     /// Highest LSN confirmed across the active SyncQuorum (or local head when async).
@@ -302,6 +319,12 @@ impl ReplicationHub {
         let deadline = Instant::now() + wait_timeout;
 
         let mut st = self.state.lock().unwrap();
+        if st.wal_poisoned {
+            return Err(BankError::new(
+                ErrorCode::StorageIo,
+                "Primary WAL is poisoned; refusing to stream WAL frames",
+            ));
+        }
         if !st.is_primary {
             return Err(BankError::new(
                 ErrorCode::NotLeader,
@@ -338,6 +361,12 @@ impl ReplicationHub {
         }
 
         loop {
+            if st.wal_poisoned {
+                return Err(BankError::new(
+                    ErrorCode::StorageIo,
+                    "Primary WAL became poisoned while streaming WAL frames",
+                ));
+            }
             if !st.is_primary {
                 return Err(BankError::new(
                     ErrorCode::NotLeader,
@@ -408,6 +437,12 @@ impl ReplicationHub {
                 // Re-verify leadership & term after disk I/O so a concurrent demotion NEVER
                 // serves orphaned WAL frames under an outdated/new term (DS-P1-02).
                 let mut post = self.state.lock().unwrap();
+                if post.wal_poisoned {
+                    return Err(BankError::new(
+                        ErrorCode::StorageIo,
+                        "Primary WAL became poisoned while reading WAL frames from disk",
+                    ));
+                }
                 if !post.is_primary || post.term != term {
                     return Err(BankError::new(
                         ErrorCode::NotLeader,
@@ -443,6 +478,12 @@ impl ReplicationHub {
             let rem = deadline - now;
             let (guard, timeout_res) = self.frame_cv.wait_timeout(st, rem).unwrap();
             st = guard;
+            if st.wal_poisoned {
+                return Err(BankError::new(
+                    ErrorCode::StorageIo,
+                    "Primary WAL became poisoned during WAL long-poll",
+                ));
+            }
             if !st.is_primary {
                 return Err(BankError::new(
                     ErrorCode::NotLeader,
@@ -473,6 +514,12 @@ impl ReplicationHub {
         let mut st = self.state.lock().unwrap();
         let start_term = st.term;
         loop {
+            if st.wal_poisoned {
+                return Err(BankError::new(
+                    ErrorCode::StorageIo,
+                    "Primary WAL became poisoned while waiting for sync quorum",
+                ));
+            }
             if !st.is_primary || st.term != start_term {
                 return Err(BankError::new(
                     ErrorCode::FencedTerm,
@@ -677,30 +724,165 @@ fn read_disk_wal_frames_after(
 // Background Follower Streaming Pull Worker (`FollowerReplicator`)
 // ============================================================================
 
+const LEADER_ADDR_FILENAME: &str = "leader.addr";
+
+/// Atomically persist the Follower's active Primary leader [`NetEndpoint`] inside `data_dir`
+/// (`leader.addr`) so a demoted node restarting without `--leader-addr` (e.g. Kubernetes
+/// StatefulSet ordinal `-0` after failover) immediately resumes streaming on reboot.
+pub fn persist_leader_endpoint(data_dir: &Path, ep: &NetEndpoint) -> BankResult<()> {
+    ep.validate()?;
+    fs::create_dir_all(data_dir)?;
+    let tmp = data_dir.join(format!("{LEADER_ADDR_FILENAME}.tmp"));
+    let dst = data_dir.join(LEADER_ADDR_FILENAME);
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)?;
+    f.write_all(ep.as_str().as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, &dst)?;
+    fsync_dir(data_dir)?;
+    Ok(())
+}
+
+/// Load a previously persisted [`NetEndpoint`] from `data_dir/leader.addr` if present.
+pub fn load_persisted_leader_endpoint(data_dir: &Path) -> BankResult<Option<NetEndpoint>> {
+    let path = data_dir.join(LEADER_ADDR_FILENAME);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(BankError::from(e)),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(NetEndpoint::parse(trimmed)?))
+}
+
+struct ReplicatorState {
+    active: Option<NetEndpoint>,
+    persisted: Option<NetEndpoint>,
+    term: u64,
+}
+
 /// Thread-safe handle allowing `BinaryServer` (`WireOpcode::FollowLeader`) or
 /// operators to dynamically retarget a node's [`FollowerReplicator`] to a newly
 /// promoted Primary without restarting the process (R2-P1-12, D-P1-01).
 #[derive(Clone)]
 pub struct ReplicatorHandle {
-    state: Arc<(Mutex<Option<SocketAddr>>, Condvar)>,
+    state: Arc<(Mutex<ReplicatorState>, Condvar)>,
+    persist_dir: Option<PathBuf>,
 }
 
 impl ReplicatorHandle {
-    pub fn set_leader_addr(&self, new_leader: SocketAddr) {
+    /// Term-fenced leader retargeting called by `WireOpcode::FollowLeader`.
+    /// Serializes under `self.state`, re-verifies the engine's live role & term so a slow
+    /// concurrent `FollowLeader(old_term)` can NEVER overwrite RAM or `leader.addr` after
+    /// a newer `FollowLeader(new_term)` or `PromoteToPrimary(new_term)`, and invalidates
+    /// `persisted` before disk writes so partial `fsync_dir` errors always force a resync.
+    pub fn set_leader_endpoint_for_term(
+        &self,
+        new_term: u64,
+        new_leader: NetEndpoint,
+        bank: &BankClient,
+    ) -> BankResult<()> {
+        new_leader.validate()?;
         let (lock, cvar) = &*self.state;
-        *lock.lock().unwrap() = Some(new_leader);
+        let mut guard = lock.lock().unwrap();
+        if new_term < guard.term {
+            return Err(BankError::new(
+                ErrorCode::FencedTerm,
+                format!(
+                    "stale FollowLeader term {new_term} < replicator term {}",
+                    guard.term
+                ),
+            ));
+        }
+        let m = bank.metrics()?;
+        guard.term = guard.term.max(m.term);
+        if m.role_is_primary || m.term > new_term {
+            return Err(BankError::new(
+                ErrorCode::FencedTerm,
+                format!(
+                    "FollowLeader term {new_term} fenced by current node state (role_is_primary={}, term={})",
+                    m.role_is_primary, m.term
+                ),
+            ));
+        }
+        let disk_in_sync =
+            self.persist_dir.is_none() || guard.persisted.as_ref() == Some(&new_leader);
+        if guard.active.as_ref() == Some(&new_leader) && disk_in_sync {
+            guard.term = guard.term.max(new_term);
+            return Ok(());
+        }
+        if let Some(ref dir) = self.persist_dir
+            && guard.persisted.as_ref() != Some(&new_leader)
+        {
+            // Invalidate cached disk state BEFORE writing/renaming so any post-rename
+            // `fsync_dir` error forces the next call to re-sync `leader.addr`.
+            guard.persisted = None;
+            persist_leader_endpoint(dir, &new_leader)?;
+            guard.persisted = Some(new_leader.clone());
+        }
+        guard.active = Some(new_leader);
+        guard.term = guard.term.max(new_term);
         cvar.notify_all();
+        Ok(())
+    }
+
+    /// Retarget the replicator to a validated [`NetEndpoint`] and durably persist
+    /// `leader.addr` when `persist_dir` is configured. Holds the state mutex across the
+    /// unchanged check, atomic file rename, and RAM update so concurrent calls cannot
+    /// race on `leader.addr.tmp` or leave RAM/disk out of sync.
+    pub fn set_leader_endpoint(&self, new_leader: NetEndpoint) -> BankResult<()> {
+        new_leader.validate()?;
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        let disk_in_sync =
+            self.persist_dir.is_none() || guard.persisted.as_ref() == Some(&new_leader);
+        if guard.active.as_ref() == Some(&new_leader) && disk_in_sync {
+            return Ok(());
+        }
+        if let Some(ref dir) = self.persist_dir
+            && guard.persisted.as_ref() != Some(&new_leader)
+        {
+            guard.persisted = None;
+            persist_leader_endpoint(dir, &new_leader)?;
+            guard.persisted = Some(new_leader.clone());
+        }
+        guard.active = Some(new_leader);
+        cvar.notify_all();
+        Ok(())
+    }
+
+    pub fn set_leader_addr(&self, new_leader: SocketAddr) {
+        let Ok(ep) = NetEndpoint::from_socket_addr(new_leader) else {
+            eprintln!("[anvil-repl] refusing invalid leader socket address '{new_leader}'");
+            return;
+        };
+        if let Err(e) = self.set_leader_endpoint(ep.clone()) {
+            eprintln!("[anvil-repl] failed to persist leader endpoint '{ep}': {e}");
+        }
     }
 
     pub fn clear_leader_addr(&self) {
         let (lock, cvar) = &*self.state;
-        *lock.lock().unwrap() = None;
+        lock.lock().unwrap().active = None;
         cvar.notify_all();
     }
 
-    pub fn leader_addr(&self) -> Option<SocketAddr> {
+    pub fn leader_endpoint(&self) -> Option<NetEndpoint> {
         let (lock, _) = &*self.state;
-        *lock.lock().unwrap()
+        lock.lock().unwrap().active.clone()
+    }
+
+    pub fn leader_addr(&self) -> Option<SocketAddr> {
+        self.leader_endpoint()
+            .and_then(|ep| ep.socket_addr_literal())
     }
 }
 
@@ -758,16 +940,54 @@ impl FollowerReplicator {
         server_name: Option<String>,
         auth_token: Option<String>,
     ) -> BankResult<Self> {
+        let initial_ep = initial_leader.map(NetEndpoint::from_socket_addr_raw);
+        Self::start_managed_endpoint(
+            replica_id,
+            initial_ep,
+            None,
+            local_bank,
+            stop,
+            tls,
+            server_name,
+            auth_token,
+        )
+    }
+
+    /// Start a lifecycle-managed replicator using a dynamic [`NetEndpoint`] (re-resolved on
+    /// every reconnect, preserving hostname for TLS SNI/SAN) and optional `persist_dir` for
+    /// durable `leader.addr` storage across container/Pod restarts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_managed_endpoint(
+        replica_id: u64,
+        initial_leader: Option<NetEndpoint>,
+        persist_dir: Option<PathBuf>,
+        local_bank: BankClient,
+        stop: Arc<AtomicBool>,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        server_name: Option<String>,
+        auth_token: Option<String>,
+    ) -> BankResult<Self> {
+        if let Some(ref ep) = initial_leader {
+            ep.validate()?;
+        }
         let worker_stop = Arc::clone(&stop);
         let control = ReplicatorHandle {
-            state: Arc::new((Mutex::new(initial_leader), Condvar::new())),
+            state: Arc::new((
+                Mutex::new(ReplicatorState {
+                    active: initial_leader,
+                    persisted: None,
+                    term: 0,
+                }),
+                Condvar::new(),
+            )),
+            persist_dir,
         };
         let worker_ctl = control.clone();
         let handle = thread::Builder::new()
             .name(format!("anvil-repl-{replica_id}"))
             .spawn(move || {
                 let mut conn: Option<BinaryClient> = None;
-                let mut connected_addr: Option<SocketAddr> = None;
+                let mut connected_ep: Option<NetEndpoint> = None;
 
                 while !worker_stop.load(Ordering::Relaxed) {
                     // Stay alive across promotions/demotions: sleep dormant while Primary
@@ -776,7 +996,7 @@ impl FollowerReplicator {
                         Ok(m) if !m.role_is_primary => (m.last_lsn, m.term),
                         Ok(_) => {
                             conn = None;
-                            connected_addr = None;
+                            connected_ep = None;
                             let (lock, cvar) = &*worker_ctl.state;
                             let guard = lock.lock().unwrap();
                             let _ = cvar.wait_timeout(guard, Duration::from_millis(50));
@@ -785,45 +1005,40 @@ impl FollowerReplicator {
                         Err(_) => break,
                     };
 
-                    let target_addr = {
+                    let target_ep = {
                         let (lock, cvar) = &*worker_ctl.state;
                         let guard = lock.lock().unwrap();
-                        match *guard {
-                            Some(addr) => addr,
+                        match guard.active.as_ref() {
+                            Some(ep) => ep.clone(),
                             None => {
                                 conn = None;
-                                connected_addr = None;
+                                connected_ep = None;
                                 let _ = cvar.wait_timeout(guard, Duration::from_millis(50));
                                 continue;
                             }
                         }
                     };
-                    if connected_addr != Some(target_addr) {
+                    if connected_ep.as_ref() != Some(&target_ep) {
                         conn = None;
+                        connected_ep = None;
                     }
 
                     if conn.is_none() {
                         let connected = if let Some(ref tls_cfg) = tls {
-                            let sni_owned;
-                            let sni = match &server_name {
-                                Some(s) => s.as_str(),
-                                None => {
-                                    sni_owned = target_addr.ip().to_string();
-                                    sni_owned.as_str()
-                                }
-                            };
-                            BinaryClient::connect_tls_with_timeout(
-                                target_addr,
-                                sni,
+                            BinaryClient::connect_tls_endpoint(
+                                &target_ep,
+                                server_name.as_deref(),
                                 Arc::clone(tls_cfg),
                                 Duration::from_secs(3),
                                 Duration::from_secs(10),
+                                None,
                             )
                         } else {
-                            BinaryClient::connect_with_timeout(
-                                target_addr,
+                            BinaryClient::connect_endpoint(
+                                &target_ep,
                                 Duration::from_secs(3),
                                 Duration::from_secs(10),
+                                None,
                             )
                         };
                         match connected {
@@ -831,13 +1046,13 @@ impl FollowerReplicator {
                                 if let Some(ref tok) = auth_token {
                                     if let Err(e) = c.authenticate(tok) {
                                         eprintln!(
-                                            "[anvil-repl-{replica_id}] auth failed against {target_addr}: {e}"
+                                            "[anvil-repl-{replica_id}] auth failed against {target_ep}: {e}"
                                         );
                                         thread::sleep(Duration::from_millis(200));
                                         continue;
                                     }
                                 }
-                                connected_addr = Some(target_addr);
+                                connected_ep = Some(target_ep);
                                 conn = Some(c);
                             }
                             Err(_) => {
@@ -874,6 +1089,7 @@ impl FollowerReplicator {
                         }
                         Err(_) => {
                             conn = None;
+                            connected_ep = None;
                             thread::sleep(Duration::from_millis(25));
                         }
                     }
@@ -894,6 +1110,11 @@ impl FollowerReplicator {
     /// Dynamically retarget this Follower to stream WAL from a newly promoted Primary (R2-P1-12).
     pub fn set_leader_addr(&self, new_leader: SocketAddr) {
         self.control.set_leader_addr(new_leader);
+    }
+
+    /// Dynamically retarget this Follower to a validated [`NetEndpoint`].
+    pub fn set_leader_endpoint(&self, new_leader: NetEndpoint) -> BankResult<()> {
+        self.control.set_leader_endpoint(new_leader)
     }
 
     pub fn stop(mut self) {

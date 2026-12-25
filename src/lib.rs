@@ -27,11 +27,13 @@ pub mod types;
 pub use cdc::pg_wire::{PgConfig, PgConnection, PgSslMode};
 pub use cdc::postgres::{
     CdcSink, CdcWorker, CrossSystemReconcileReport, PG_SCHEMA_SQL, PgLedgerReconcileRow,
-    PostgresSink, build_hybrid_ryow_statement, compile_wal_batch_to_pg_sql,
-    reconcile_anvil_with_postgres, verify_and_decode_raw_wal_frame,
+    PostgresSink, build_hybrid_ryow_statement, build_init_schema_sql,
+    compile_wal_batch_to_pg_sql, reconcile_anvil_with_postgres,
+    verify_and_decode_raw_wal_frame,
 };
 pub use cluster::replication::{
     FollowerReplicator, NodeRole, ReplicationHub, ReplicationPolicy, ReplicatorHandle,
+    load_persisted_leader_endpoint, persist_leader_endpoint,
 };
 pub use cluster::router::{RouterServer, RouterServerConfig};
 pub use cluster::shard::{
@@ -67,7 +69,7 @@ pub use engine::{
 };
 pub use error::{BankError, BankResult, ErrorCode};
 pub use hash::{FastMap, Sha256, crc32c, ct_eq, ct_eq_token, hex_encode};
-pub use protocol::AuthConfig;
+pub use protocol::{AuthConfig, NetEndpoint, resolve_socket_addr};
 pub use protocol::binary::{BinaryClient, BinaryServer, BinaryServerConfig};
 pub use protocol::http::{HttpServer, HttpServerConfig};
 pub use storage::cold_store::{BloomFilter, ColdStore, ColdStoreStats, ColdTable};

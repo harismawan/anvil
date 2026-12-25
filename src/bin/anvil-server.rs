@@ -4,11 +4,11 @@
 use anvil::signal::{install_shutdown_handlers, is_shutdown_requested};
 use anvil::{
     AuthConfig, BankService, BinaryServer, BinaryServerConfig, CoreBankEngine, EngineConfig,
-    FollowerReplicator, HttpServer, HttpServerConfig, NodeRole, ReplicationPolicy, RetentionMode,
-    SyncPolicy, build_client_tls_config, build_server_tls_config, hex_encode,
+    FollowerReplicator, HttpServer, HttpServerConfig, NetEndpoint, NodeRole, ReplicationPolicy,
+    RetentionMode, SyncPolicy, build_client_tls_config, build_server_tls_config, hex_encode,
+    load_persisted_leader_endpoint,
 };
 use std::env;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
@@ -76,7 +76,7 @@ fn main() {
     let mut role_str = String::from("primary");
     let mut term: u64 = 1;
     let mut replica_id: u64 = 2;
-    let mut leader_addr: Option<SocketAddr> = None;
+    let mut leader_addr_raw: Option<String> = None;
     let mut leader_tls_ca: Option<PathBuf> = None;
     let mut leader_tls_cert: Option<PathBuf> = None;
     let mut leader_tls_key: Option<PathBuf> = None;
@@ -189,7 +189,7 @@ fn main() {
             }
             "--leader-addr" => {
                 i += 1;
-                leader_addr = Some(parse_arg(&args, i, "--leader-addr"));
+                leader_addr_raw = Some(req_arg(&args, i, "--leader-addr").to_string());
                 i += 1;
             }
             "--leader-tls-ca" => {
@@ -217,11 +217,20 @@ fn main() {
                 let raw = req_arg(&args, i, "--allowed-replicas");
                 let mut ids = Vec::new();
                 for tok in raw.split(',') {
-                    let id: u64 = tok.trim().parse().unwrap_or_else(|_| {
+                    let trimmed = tok.trim();
+                    let id: u64 = trimmed.parse().unwrap_or_else(|_| {
                         eprintln!("error: invalid replica id '{tok}' in --allowed-replicas");
                         process::exit(2);
                     });
+                    if id == 0 {
+                        eprintln!("error: --allowed-replicas must not contain 0");
+                        process::exit(2);
+                    }
                     ids.push(id);
+                }
+                if ids.is_empty() {
+                    eprintln!("error: --allowed-replicas requires at least one replica ID");
+                    process::exit(2);
                 }
                 allowed_replicas = Some(ids);
                 i += 1;
@@ -239,14 +248,19 @@ fn main() {
         }
     }
 
+    if replica_id == 0 {
+        eprintln!("error: --replica-id must be non-zero (0 is ignored by SyncQuorum)");
+        process::exit(2);
+    }
+    if data_dir.is_none() && min_sync_replicas > 0 {
+        eprintln!("error: --min-sync-replicas > 0 requires durable WAL (--data-dir)");
+        process::exit(2);
+    }
+
     let role = match role_str.as_str() {
         "primary" | "leader" => NodeRole::Primary { term },
         "follower" | "replica" => {
-            if replica_id == 0 {
-                eprintln!("error: --replica-id must be non-zero (0 is ignored by SyncQuorum)");
-                process::exit(2);
-            }
-            if leader_addr.is_none() {
+            if leader_addr_raw.is_none() {
                 eprintln!("error: --role follower requires --leader-addr <HOST:PORT>");
                 process::exit(2);
             }
@@ -262,6 +276,15 @@ fn main() {
         }
     };
 
+    // Parse `--leader-addr` as a dynamic NetEndpoint (re-resolved per connect; preserves DNS hostname for TLS SNI).
+    let leader_ep: Option<NetEndpoint> = leader_addr_raw.as_deref().map(|raw| {
+        NetEndpoint::parse(raw).unwrap_or_else(|e| {
+            eprintln!("error: --leader-addr {e}");
+            process::exit(2);
+        })
+    });
+
+    let persist_data_dir = data_dir.clone();
     let mut cfg = match data_dir {
         Some(dir) => EngineConfig::durable(dir),
         None => EngineConfig::in_memory(),
@@ -366,14 +389,34 @@ fn main() {
     };
 
     // Spawn lifecycle-managed replicator even on Primary nodes (sleeps dormant until
-    // demoted + retargeted via `WireOpcode::FollowLeader`, D-P1-01)!
-    if let Some(laddr) = leader_addr {
-        println!("Replicate: streaming WAL from leader {laddr} as replica_id={replica_id}");
+    // demoted + retargeted via `WireOpcode::FollowLeader`, D-P1-01).
+    // - While running as Primary, keep initial leader `None` (a Primary follows no leader
+    //   until explicitly demoted via `FollowLeader`).
+    // - While running as Follower, any persisted `leader.addr` from a prior runtime failover
+    //   overrides the static bootstrap `--leader-addr` so restarted demoted nodes (including
+    //   StatefulSet ordinal -0) immediately stream from the active Primary!
+    let mut effective_leader_ep = if m.role_is_primary { None } else { leader_ep };
+    if !m.role_is_primary
+        && let Some(ref dir) = persist_data_dir
+    {
+        match load_persisted_leader_endpoint(dir) {
+            Ok(Some(persisted)) => {
+                effective_leader_ep = Some(persisted);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("warning: ignoring unreadable leader.addr in {}: {e}", dir.display());
+            }
+        }
+    }
+    if let Some(ref lep) = effective_leader_ep {
+        println!("Replicate: configured leader endpoint {lep} (replica_id={replica_id})");
     }
     let replicator = Some(
-        FollowerReplicator::start_managed(
+        FollowerReplicator::start_managed_endpoint(
             replica_id,
-            leader_addr,
+            effective_leader_ep,
+            persist_data_dir,
             service.client(),
             Arc::clone(&shutdown),
             leader_tls,

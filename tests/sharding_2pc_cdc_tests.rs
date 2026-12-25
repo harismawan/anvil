@@ -9,11 +9,12 @@ use anvil::{
     BinaryServerConfig, CdcSink, CdcWorker, CoreBankEngine, CreateAccountInput,
     CreateCustomerInput, CreateProductInput, Currency, CustomerStatus, CustomerType,
     DayCountConvention, EngineConfig, EodOptions, ErrorCode, ExecutionOrigin, FixedStr,
-    InFlightBucketMigration, KycTier, MigratingAccountPlan, PG_SCHEMA_SQL, PgConfig, PgConnection,
-    PgSslMode, ProductCategory, ShardEndpoint, ShardStrategy, ShardedCluster,
-    ShardedTransferResult, SyncPolicy, TransferFlags, TransferInput, TransferOutcome, Wal,
-    build_client_tls_config, build_server_tls_config, bucket_of_account,
-    compile_wal_batch_to_pg_sql, transfer_code, transit_gl_account_id,
+    FollowerReplicator, InFlightBucketMigration, KycTier, MigratingAccountPlan, NetEndpoint,
+    NodeRole, PG_SCHEMA_SQL, PgConfig, PgConnection, PgSslMode, ProductCategory, ShardEndpoint,
+    ShardStrategy, ShardedCluster, ShardedTransferResult, SyncPolicy, TransferFlags,
+    TransferInput, TransferOutcome, Wal, build_client_tls_config, build_init_schema_sql,
+    build_server_tls_config, bucket_of_account, compile_wal_batch_to_pg_sql, transfer_code,
+    transit_gl_account_id,
 };
 use common::{generate_test_tls_certs, tmp_dir};
 use std::fs;
@@ -1167,6 +1168,199 @@ fn test_pg_cdc_cte_cross_shard_kyc_compliance_and_cdc_tls_auth() {
     bsrv.stop();
     cdc_svc.shutdown(false).unwrap();
     let _ = fs::remove_dir_all(&tls_dir);
+}
+
+#[test]
+fn test_cdc_ha_failover_discovery_and_advisory_locked_init_schema() {
+    // 1. Advisory-locked schema DDL serialization prevents concurrent multi-shard 23505 races
+    let init_sql = build_init_schema_sql();
+    assert!(init_sql.starts_with("BEGIN;\nSELECT pg_advisory_xact_lock(728391042, -1);"));
+    assert!(init_sql.contains("CREATE TABLE IF NOT EXISTS anvil_cdc_checkpoints"));
+    assert!(init_sql.trim_end().ends_with("COMMIT;"));
+
+    // 2. HA CDC worker using ONLY ANVIL_REPLICATION_TOKEN automatically fails over from
+    //    demoted Primary (n0) to newly promoted Primary (n1) without halting WAL projection!
+    struct MemHaSink {
+        state: Arc<Mutex<(u64, [u8; 32])>>,
+    }
+    impl CdcSink for MemHaSink {
+        fn init_schema(&mut self) -> anvil::BankResult<()> {
+            Ok(())
+        }
+        fn load_checkpoint(&mut self, _shard_id: u32) -> anvil::BankResult<(u64, [u8; 32])> {
+            Ok(*self.state.lock().unwrap())
+        }
+        fn apply_batch(
+            &mut self,
+            _shard_id: u32,
+            records: &[anvil::storage::wal::WalRecord],
+        ) -> anvil::BankResult<u64> {
+            let last = records.last().unwrap();
+            *self.state.lock().unwrap() = (last.lsn, last.record_hash);
+            Ok(last.lsn)
+        }
+    }
+
+    let dir0 = tmp_dir("cdc_ha_n0");
+    let dir1 = tmp_dir("cdc_ha_n1");
+    let mut cfg0 = EngineConfig::durable(&dir0);
+    cfg0.sync_policy = SyncPolicy::None;
+    let svc0 = BankService::start(CoreBankEngine::open(cfg0).unwrap(), 256, 16).unwrap();
+
+    let mut cfg1 = EngineConfig::durable(&dir1);
+    cfg1.sync_policy = SyncPolicy::None;
+    cfg1.role = NodeRole::Follower { term: 1 };
+    let svc1 = BankService::start(CoreBankEngine::open(cfg1).unwrap(), 256, 16).unwrap();
+
+    // Distinct RBAC tokens: CDC only holds ANVIL_REPLICATION_TOKEN (never Admin or API!)
+    let auth = AuthConfig {
+        api_token: Some("client-only-secret".to_string()),
+        admin_token: Some("admin-only-secret".to_string()),
+        replication_token: Some("repl-only-secret".to_string()),
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut bcfg0 = BinaryServerConfig::default();
+    bcfg0.auth = auth.clone();
+    let srv0 = BinaryServer::start_with_config("127.0.0.1:0", svc0.client(), Arc::clone(&stop), bcfg0)
+        .unwrap();
+    let mut bcfg1 = BinaryServerConfig::default();
+    bcfg1.auth = auth;
+    let srv1 = BinaryServer::start_with_config("127.0.0.1:0", svc1.client(), Arc::clone(&stop), bcfg1)
+        .unwrap();
+
+    let repl_stop = Arc::new(AtomicBool::new(false));
+    let repl = FollowerReplicator::start_with_auth(
+        101,
+        srv0.local_addr(),
+        svc1.client(),
+        repl_stop,
+        None,
+        None,
+        Some("repl-only-secret".to_string()),
+    )
+    .unwrap();
+
+    let ep0 = NetEndpoint::parse(&format!("localhost:{}", srv0.local_addr().port())).unwrap();
+    let ep1 = NetEndpoint::parse(&format!("localhost:{}", srv1.local_addr().port())).unwrap();
+
+    let sink_state = Arc::new(Mutex::new((0u64, GENESIS_HASH)));
+    let cdc_stop = Arc::new(AtomicBool::new(false));
+    let worker = CdcWorker::start_ha_with_auth(
+        0,
+        9001,
+        vec![ep0, ep1],
+        MemHaSink {
+            state: Arc::clone(&sink_state),
+        },
+        true,
+        32,
+        Arc::clone(&cdc_stop),
+        None,
+        None,
+        Some("repl-only-secret".to_string()),
+    )
+    .unwrap();
+
+    // Commit on Primary n0 -> CDC projects and ACKs n0
+    svc0.client().register_ledger(1, Currency::IDR).unwrap();
+    let lsn1 = svc0.client().metrics().unwrap().last_lsn;
+    let dl1 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl1
+        && (worker.last_projected_lsn() < lsn1
+            || svc1.client().metrics().unwrap().last_lsn < lsn1
+            || svc0.client().metrics().unwrap().cdc_acked_lsn < lsn1)
+    {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(worker.last_projected_lsn(), lsn1);
+    assert_eq!(svc0.client().metrics().unwrap().cdc_acked_lsn, lsn1);
+    assert_eq!(svc1.client().metrics().unwrap().last_lsn, lsn1);
+
+    // Failover: demote n0 (term 2) and promote n1 to Primary (term 2)
+    svc0.client().demote_to_follower(2).unwrap();
+    svc1.client().promote_to_primary(2).unwrap();
+
+    // Commit new ledger on newly promoted Primary n1 -> CDC MUST automatically switch to n1!
+    svc1.client().register_ledger(2, Currency::USD).unwrap();
+    let lsn2 = svc1.client().metrics().unwrap().last_lsn;
+    assert!(lsn2 > lsn1);
+
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl2
+        && (worker.last_projected_lsn() < lsn2 || svc1.client().metrics().unwrap().cdc_acked_lsn < lsn2)
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        worker.last_projected_lsn(),
+        lsn2,
+        "CdcWorker must automatically discover and stream from newly promoted Primary n1"
+    );
+    assert_eq!(
+        svc1.client().metrics().unwrap().cdc_acked_lsn,
+        lsn2,
+        "CdcWorker must send AckCdcLsn to newly promoted Primary n1"
+    );
+    assert_eq!(
+        sink_state.lock().unwrap().1,
+        svc1.client().metrics().unwrap().head_hash,
+        "continuous SHA-256 hash chain must match across Primary failover"
+    );
+
+    // Undemotable zombie Primary scenario: keep n1 STILL claiming Primary at term 2 (never demoted
+    // and never disconnected!), sync n0 to lsn2, then externally promote n0 to Primary at term 3
+    // and write ledger 3 on n0 -> idle periodic higher-term probe MUST switch CdcWorker from n1 -> n0!
+    repl.stop();
+    let repl_back_stop = Arc::new(AtomicBool::new(false));
+    let repl_back = FollowerReplicator::start_with_auth(
+        100,
+        srv1.local_addr(),
+        svc0.client(),
+        repl_back_stop,
+        None,
+        None,
+        Some("repl-only-secret".to_string()),
+    )
+    .unwrap();
+    let dl_sync0 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl_sync0 && svc0.client().metrics().unwrap().last_lsn < lsn2 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(svc0.client().metrics().unwrap().last_lsn, lsn2);
+    repl_back.stop();
+
+    // Promote n0 to Primary (term 3) WITHOUT demoting n1 (n1 stays zombie Primary at term 2!)
+    svc0.client().promote_to_primary(3).unwrap();
+    svc0.client().register_ledger(3, Currency::EUR).unwrap();
+    let lsn3 = svc0.client().metrics().unwrap().last_lsn;
+    assert!(lsn3 > lsn2);
+
+    let dl3 = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < dl3
+        && (worker.last_projected_lsn() < lsn3 || svc0.client().metrics().unwrap().cdc_acked_lsn < lsn3)
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        worker.last_projected_lsn(),
+        lsn3,
+        "CdcWorker must escape undemotable zombie Primary n1 (term 2) and switch to n0 (term 3)"
+    );
+    assert_eq!(svc0.client().metrics().unwrap().cdc_acked_lsn, lsn3);
+    assert_eq!(
+        sink_state.lock().unwrap().1,
+        svc0.client().metrics().unwrap().head_hash
+    );
+
+    worker.stop();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    srv0.stop();
+    srv1.stop();
+    svc0.shutdown(false).unwrap();
+    svc1.shutdown(false).unwrap();
+    let _ = fs::remove_dir_all(&dir0);
+    let _ = fs::remove_dir_all(&dir1);
 }
 
 // ============================================================================

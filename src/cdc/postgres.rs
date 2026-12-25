@@ -20,6 +20,7 @@ use crate::domain::statement::{AccountStatement, build_account_statement};
 use crate::domain::transfer::{Transfer, TransferFlags, TransferStatus};
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::{Sha256, crc32c, crc32c_update, hex_encode};
+use crate::protocol::NetEndpoint;
 use crate::protocol::binary::BinaryClient;
 use crate::storage::codec::BinReader;
 use crate::storage::wal::{
@@ -34,6 +35,16 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const PG_ADVISORY_LOCK_NS: i32 = 728_391_042;
+const PG_INIT_SCHEMA_LOCK_KEY: i32 = -1;
+
+/// Build an advisory-locked schema initialization transaction so concurrent multi-shard
+/// `anvil-cdc --init-schema` startups never race on PostgreSQL `pg_type_typname_nsp_index`
+/// (`SQLSTATE 23505`).
+pub fn build_init_schema_sql() -> String {
+    format!(
+        "BEGIN;\nSELECT pg_advisory_xact_lock({PG_ADVISORY_LOCK_NS}, {PG_INIT_SCHEMA_LOCK_KEY});\n{PG_SCHEMA_SQL}\nCOMMIT;"
+    )
+}
 
 /// Production PostgreSQL DDL for Anvil Hybrid Core Banking Read/History Store.
 /// Uses overflow-proof unsigned-safe column widths:
@@ -853,7 +864,8 @@ impl PostgresSink {
 
 impl CdcSink for PostgresSink {
     fn init_schema(&mut self) -> BankResult<()> {
-        self.conn.execute(PG_SCHEMA_SQL)
+        let sql = build_init_schema_sql();
+        self.conn.execute(&sql)
     }
 
     fn load_checkpoint(&mut self, shard_id: u32) -> BankResult<(Lsn, [u8; 32])> {
@@ -1048,6 +1060,39 @@ impl CdcWorker {
         shard_id: u32,
         consumer_id: u64,
         anvil_addr: SocketAddr,
+        sink: S,
+        init_schema: bool,
+        batch_frames: u32,
+        stop: Arc<AtomicBool>,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        server_name: Option<String>,
+        auth_token: Option<String>,
+    ) -> BankResult<Self> {
+        let ep = NetEndpoint::from_socket_addr(anvil_addr)?;
+        Self::start_ha_with_auth(
+            shard_id,
+            consumer_id,
+            vec![ep],
+            sink,
+            init_schema,
+            batch_frames,
+            stop,
+            tls,
+            server_name,
+            auth_token,
+        )
+    }
+
+    /// Start a hardened HA-aware background CDC worker across all replicas of a shard
+    /// (`anvil_endpoints`: e.g. Primary + Standby Followers). Dynamically re-resolves DNS
+    /// on every reconnect, defaults TLS SNI/SAN verification to each endpoint's hostname,
+    /// and automatically discovers & fails over to the highest-term Primary using ONLY
+    /// `AuthScope::Replication` (`FetchWalFrames` / `AckCdcLsn`) without requiring Admin tokens!
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_ha_with_auth<S: CdcSink + 'static>(
+        shard_id: u32,
+        consumer_id: u64,
+        anvil_endpoints: Vec<NetEndpoint>,
         mut sink: S,
         init_schema: bool,
         batch_frames: u32,
@@ -1056,6 +1101,15 @@ impl CdcWorker {
         server_name: Option<String>,
         auth_token: Option<String>,
     ) -> BankResult<Self> {
+        if anvil_endpoints.is_empty() {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "CdcWorker requires at least 1 Anvil endpoint",
+            ));
+        }
+        for ep in &anvil_endpoints {
+            ep.validate()?;
+        }
         if init_schema {
             sink.init_schema()?;
         }
@@ -1068,6 +1122,9 @@ impl CdcWorker {
             .name(format!("anvil-cdc-s{shard_id}"))
             .spawn(move || {
                 let mut client: Option<BinaryClient> = None;
+                let mut active_ep: Option<NetEndpoint> = None;
+                let mut highest_seen_term: u64 = 0;
+                let mut last_higher_term_probe = std::time::Instant::now();
                 let mut last_err_log = std::time::Instant::now() - Duration::from_secs(60);
                 let mut log_err = |msg: &str| {
                     let now = std::time::Instant::now();
@@ -1079,41 +1136,33 @@ impl CdcWorker {
 
                 while !worker_stop.load(Ordering::Relaxed) {
                     if client.is_none() {
-                        let connect_res = match &tls {
-                            Some(tls_cfg) => {
-                                let sni = server_name
-                                    .clone()
-                                    .unwrap_or_else(|| anvil_addr.ip().to_string());
-                                BinaryClient::connect_tls_with_timeout(
-                                    anvil_addr,
-                                    &sni,
-                                    Arc::clone(tls_cfg),
-                                    Duration::from_secs(5),
-                                    Duration::from_secs(30),
-                                )
-                            }
-                            None => BinaryClient::connect_with_timeout(
-                                anvil_addr,
-                                Duration::from_secs(5),
-                                Duration::from_secs(30),
-                            ),
-                        };
-                        match connect_res {
-                            Ok(mut c) => {
-                                if let Some(ref tok) = auth_token
-                                    && let Err(e) = c.authenticate(tok)
-                                {
-                                    log_err(&format!("authentication failed against {anvil_addr}: {e}"));
-                                    thread::sleep(Duration::from_millis(500));
-                                    continue;
+                        match connect_cdc_primary(
+                            &anvil_endpoints,
+                            consumer_id,
+                            cursor_lsn,
+                            cursor_hash,
+                            highest_seen_term,
+                            tls.as_ref(),
+                            server_name.as_deref(),
+                            auth_token.as_deref(),
+                            &worker_stop,
+                        ) {
+                            Ok((ep, term, mut c)) => {
+                                if term > highest_seen_term {
+                                    highest_seen_term = term;
                                 }
                                 if cursor_lsn > 0 {
                                     let _ = c.ack_cdc_lsn(cursor_lsn);
                                 }
+                                active_ep = Some(ep);
                                 client = Some(c);
+                                last_higher_term_probe = std::time::Instant::now();
                             }
                             Err(e) => {
-                                log_err(&format!("connect to {anvil_addr} failed: {e}"));
+                                log_err(&format!(
+                                    "primary discovery across {} replica(s) failed: {e}",
+                                    anvil_endpoints.len()
+                                ));
                                 thread::sleep(Duration::from_millis(100));
                                 continue;
                             }
@@ -1122,10 +1171,57 @@ impl CdcWorker {
 
                     let c = client.as_mut().unwrap();
                     match c.fetch_wal_frames(consumer_id, 0, cursor_lsn, batch_frames, 50) {
-                        Ok((_term, raw_frames)) => {
-                            if raw_frames.is_empty() {
+                        Ok((leader_term, raw_frames)) => {
+                            if leader_term < highest_seen_term {
+                                log_err(&format!(
+                                    "connected node {:?} reported stale term {leader_term} < {highest_seen_term}; re-discovering Primary",
+                                    active_ep
+                                ));
+                                client = None;
+                                active_ep = None;
                                 continue;
                             }
+                            if leader_term > highest_seen_term {
+                                highest_seen_term = leader_term;
+                            }
+                            if raw_frames.is_empty() {
+                                // While idle on a multi-replica shard, periodically probe other
+                                // endpoints for a strictly higher-term Primary so CDC cannot stay
+                                // pinned to an undemotable / partitioned zombie Primary!
+                                if anvil_endpoints.len() > 1
+                                    && last_higher_term_probe.elapsed() >= Duration::from_secs(2)
+                                    && let Some(next_min_term) = highest_seen_term.checked_add(1)
+                                {
+                                    last_higher_term_probe = std::time::Instant::now();
+                                    let others: Vec<NetEndpoint> = anvil_endpoints
+                                        .iter()
+                                        .filter(|e| active_ep.as_ref() != Some(*e))
+                                        .cloned()
+                                        .collect();
+                                    if let Ok((new_ep, new_term, mut new_cli)) =
+                                        connect_cdc_primary(
+                                            &others,
+                                            consumer_id,
+                                            cursor_lsn,
+                                            cursor_hash,
+                                            next_min_term,
+                                            tls.as_ref(),
+                                            server_name.as_deref(),
+                                            auth_token.as_deref(),
+                                            &worker_stop,
+                                        )
+                                    {
+                                        highest_seen_term = new_term;
+                                        if cursor_lsn > 0 {
+                                            let _ = new_cli.ack_cdc_lsn(cursor_lsn);
+                                        }
+                                        active_ep = Some(new_ep);
+                                        client = Some(new_cli);
+                                    }
+                                }
+                                continue;
+                            }
+                            last_higher_term_probe = std::time::Instant::now();
                             let mut decoded = Vec::with_capacity(raw_frames.len());
                             let mut expected_lsn = cursor_lsn + 1;
                             let mut expected_prev = cursor_hash;
@@ -1150,6 +1246,8 @@ impl CdcWorker {
                                 }
                             }
                             if !decode_ok || decoded.is_empty() {
+                                client = None;
+                                active_ep = None;
                                 thread::sleep(Duration::from_millis(100));
                                 continue;
                             }
@@ -1162,6 +1260,7 @@ impl CdcWorker {
                                     if let Err(e) = c.ack_cdc_lsn(cursor_lsn) {
                                         log_err(&format!("AckCdcLsn({cursor_lsn}) failed: {e}"));
                                         client = None;
+                                        active_ep = None;
                                     }
                                 }
                                 Err(e) => {
@@ -1181,8 +1280,12 @@ impl CdcWorker {
                             }
                         }
                         Err(e) => {
-                            log_err(&format!("fetch_wal_frames failed: {e}"));
+                            log_err(&format!(
+                                "fetch_wal_frames from {:?} failed (will rediscover Primary): {e}",
+                                active_ep
+                            ));
                             client = None;
+                            active_ep = None;
                             thread::sleep(Duration::from_millis(100));
                         }
                     }
@@ -1215,6 +1318,110 @@ impl Drop for CdcWorker {
             let _ = h.join();
         }
     }
+}
+
+// ============================================================================
+// HA Primary Discovery Helpers (Replication-Scoped & Reconcile-Scoped)
+// ============================================================================
+
+/// Connect to the highest-term Primary among `endpoints` using ONLY `AuthScope::Replication`
+/// (`FetchWalFrames` peek with `acked_lsn = 0`, `wait_ms = 1`), so `anvil-cdc` automatically
+/// fails over across shard replicas without ever needing `ANVIL_ADMIN_TOKEN` or `ANVIL_API_TOKEN`.
+#[allow(clippy::too_many_arguments)]
+fn connect_cdc_primary(
+    endpoints: &[NetEndpoint],
+    consumer_id: u64,
+    cursor_lsn: Lsn,
+    cursor_hash: [u8; 32],
+    min_term: u64,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+    server_name: Option<&str>,
+    auth_token: Option<&str>,
+    stop: &AtomicBool,
+) -> BankResult<(NetEndpoint, u64, BinaryClient)> {
+    let mut best: Option<(NetEndpoint, u64, BinaryClient)> = None;
+    let mut last_err: Option<BankError> = None;
+
+    for ep in endpoints {
+        if stop.load(Ordering::Relaxed) {
+            return Err(BankError::new(
+                ErrorCode::EngineShuttingDown,
+                "CDC worker shutting down",
+            ));
+        }
+        let conn_res = match tls {
+            Some(tls_cfg) => BinaryClient::connect_tls_endpoint(
+                ep,
+                server_name,
+                Arc::clone(tls_cfg),
+                Duration::from_secs(2),
+                Duration::from_secs(10),
+                None,
+            ),
+            None => BinaryClient::connect_endpoint(
+                ep,
+                Duration::from_secs(2),
+                Duration::from_secs(10),
+                None,
+            ),
+        };
+        let mut c = match conn_res {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if let Some(tok) = auth_token
+            && let Err(e) = c.authenticate(tok)
+        {
+            last_err = Some(e);
+            continue;
+        }
+        // Peek 1 frame (`acked=0, wait=1ms`) to skip Followers (`NotLeader`), WAL-poisoned
+        // nodes (`StorageIo`), diverged old Primaries (`HashChainBroken`), stale terms, AND
+        // verify hash-chain continuity if a frame is returned!
+        match c.fetch_wal_frames(consumer_id, 0, cursor_lsn, 1, 1) {
+            Ok((term, frames)) => {
+                if term < min_term {
+                    last_err = Some(BankError::new(
+                        ErrorCode::FencedTerm,
+                        format!("replica {ep} reported stale term {term} < {min_term}"),
+                    ));
+                    continue;
+                }
+                if let Some(first_raw) = frames.first()
+                    && let Err(e) = verify_and_decode_raw_wal_frame(
+                        first_raw,
+                        Some(cursor_lsn + 1),
+                        Some(cursor_hash),
+                    )
+                {
+                    last_err = Some(e);
+                    continue;
+                }
+                let better = best
+                    .as_ref()
+                    .map(|(_, best_term, _)| term > *best_term)
+                    .unwrap_or(true);
+                if better {
+                    best = Some((ep.clone(), term, c));
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    best.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            BankError::new(
+                ErrorCode::ShardUnavailable,
+                "no reachable Anvil Primary found among configured endpoints",
+            )
+        })
+    })
 }
 
 // ============================================================================
