@@ -1,0 +1,507 @@
+//! Anvil Core Banking Server Daemon (Binary TCP + HTTP/1.1 REST API +
+//! Beyond-RAM Tiered Cold Storage + Leader/Follower WAL Replication).
+
+use anvil::signal::{install_shutdown_handlers, is_shutdown_requested};
+use anvil::{
+    AuthConfig, BankService, BinaryServer, BinaryServerConfig, CoreBankEngine, EngineConfig,
+    FollowerReplicator, HttpServer, HttpServerConfig, NodeRole, ReplicationPolicy, RetentionMode,
+    SyncPolicy, build_client_tls_config, build_server_tls_config, hex_encode,
+};
+use std::env;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn print_usage() {
+    eprintln!(
+        "Usage: anvil-server [OPTIONS]\n\
+         \n\
+         Storage Options:\n\
+           --data-dir <PATH>          Durable WAL, Cold SSTable & Snapshot directory (default: ./anvil-data)\n\
+           --in-memory                Run in volatile in-memory mode (no disk WAL)\n\
+           --sync <POLICY>            WAL sync policy: fdatasync | fsync | none (default: fdatasync)\n\
+           --max-hot-transfers <N>    Beyond-RAM hot ceiling (0 = unlimited)\n\
+           --retention-mode <MODE>    cold-sstable | hybrid-cdc (default: cold-sstable)\n\
+           --hot-retain <N>           Recent settled transfers kept in RAM in hybrid-cdc mode (default: 10000)\n\
+           --auto-compact-tables <N>  Compact Cold SSTables once table count reaches N (default: 8)\n\
+           --max-group-commit <N>     Max concurrent batches merged per fsync (default: 256)\n\
+           --no-checkpoint-on-exit    Skip writing final snapshot on SIGINT/SIGTERM\n\
+         \n\
+         Network, TLS, Auth & Cluster Replication Options:\n\
+           --http-addr <HOST:PORT>    HTTP/1.1 REST API bind address (default: 127.0.0.1:8080)\n\
+           --bin-addr <HOST:PORT>     Binary TCP wire bind address (default: 127.0.0.1:7000)\n\
+           --admin-http-addr <H:P>    Optional dedicated admin HTTP listener (disables admin on public)\n\
+           --tls-cert <PEM>           Enable native TLS 1.3 with PEM certificate chain\n\
+           --tls-key <PEM>            PEM private key paired with --tls-cert\n\
+           --tls-client-ca <PEM>      Optional CA bundle to require mutual TLS (mTLS)\n\
+           --role <primary|follower>  Replication role (default: primary)\n\
+           --term <N>                 Fencing term / epoch (default: 1)\n\
+           --replica-id <N>           Unique non-zero Follower ID (default: 2, --role follower)\n\
+           --leader-addr <HOST:PORT>  Primary Binary TCP addr to replicate from (required for follower)\n\
+           --leader-tls-ca <PEM>      CA bundle to verify Primary TLS 1.3 cert (for follower replication)\n\
+           --leader-tls-cert <PEM>    Optional Follower client cert PEM for mTLS replication\n\
+           --leader-tls-key <PEM>     Optional Follower client key PEM for mTLS replication\n\
+           --leader-tls-server-name <NAME> TLS SNI server name when connecting to Primary\n\
+           --allowed-replicas <ID,..> Comma-separated Follower IDs allowed to count toward SyncQuorum\n\
+           --min-sync-replicas <N>    SyncQuorum RPO=0 replicas required per Primary commit (default: 0)\n\
+           -h, --help                 Show this help message\n\
+         \n\
+         Auth Environment Variables (kept out of /proc/cmdline):\n\
+           ANVIL_API_TOKEN            Bearer/wire token for client API routes\n\
+           ANVIL_ADMIN_TOKEN          Bearer/wire token for admin routes (/v1/admin/*, EOD, snapshots)\n\
+           ANVIL_REPLICATION_TOKEN    Wire token for replication & CDC WAL streaming"
+    );
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut data_dir: Option<PathBuf> = Some(PathBuf::from("./anvil-data"));
+    let mut http_addr = String::from("127.0.0.1:8080");
+    let mut bin_addr = String::from("127.0.0.1:7000");
+    let mut admin_http_addr: Option<String> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_client_ca: Option<PathBuf> = None;
+    let mut sync_policy = SyncPolicy::Fdatasync;
+    let mut max_group_commit: usize = 256;
+    let mut max_hot_transfers: usize = 0;
+    let mut retention_mode_str = String::from("cold-sstable");
+    let mut hot_retain: usize = 10_000;
+    let mut auto_compact_tables: usize = 8;
+    let mut checkpoint_on_exit = true;
+    let mut role_str = String::from("primary");
+    let mut term: u64 = 1;
+    let mut replica_id: u64 = 2;
+    let mut leader_addr: Option<SocketAddr> = None;
+    let mut leader_tls_ca: Option<PathBuf> = None;
+    let mut leader_tls_cert: Option<PathBuf> = None;
+    let mut leader_tls_key: Option<PathBuf> = None;
+    let mut leader_tls_sni: Option<String> = None;
+    let mut allowed_replicas: Option<Vec<u64>> = None;
+    let mut min_sync_replicas: usize = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            "--in-memory" => {
+                data_dir = None;
+                i += 1;
+            }
+            "--no-checkpoint-on-exit" => {
+                checkpoint_on_exit = false;
+                i += 1;
+            }
+            "--data-dir" => {
+                i += 1;
+                data_dir = Some(PathBuf::from(req_arg(&args, i, "--data-dir")));
+                i += 1;
+            }
+            "--http-addr" => {
+                i += 1;
+                http_addr = req_arg(&args, i, "--http-addr").to_string();
+                i += 1;
+            }
+            "--bin-addr" => {
+                i += 1;
+                bin_addr = req_arg(&args, i, "--bin-addr").to_string();
+                i += 1;
+            }
+            "--admin-http-addr" => {
+                i += 1;
+                admin_http_addr = Some(req_arg(&args, i, "--admin-http-addr").to_string());
+                i += 1;
+            }
+            "--tls-cert" => {
+                i += 1;
+                tls_cert = Some(PathBuf::from(req_arg(&args, i, "--tls-cert")));
+                i += 1;
+            }
+            "--tls-key" => {
+                i += 1;
+                tls_key = Some(PathBuf::from(req_arg(&args, i, "--tls-key")));
+                i += 1;
+            }
+            "--tls-client-ca" => {
+                i += 1;
+                tls_client_ca = Some(PathBuf::from(req_arg(&args, i, "--tls-client-ca")));
+                i += 1;
+            }
+            "--sync" => {
+                i += 1;
+                sync_policy = match req_arg(&args, i, "--sync") {
+                    "fdatasync" => SyncPolicy::Fdatasync,
+                    "fsync" => SyncPolicy::Fsync,
+                    "none" => SyncPolicy::None,
+                    other => {
+                        eprintln!("error: unknown sync policy '{other}'");
+                        process::exit(2);
+                    }
+                };
+                i += 1;
+            }
+            "--max-group-commit" => {
+                i += 1;
+                max_group_commit = parse_arg(&args, i, "--max-group-commit");
+                i += 1;
+            }
+            "--max-hot-transfers" => {
+                i += 1;
+                max_hot_transfers = parse_arg(&args, i, "--max-hot-transfers");
+                i += 1;
+            }
+            "--retention-mode" => {
+                i += 1;
+                retention_mode_str = req_arg(&args, i, "--retention-mode").to_ascii_lowercase();
+                i += 1;
+            }
+            "--hot-retain" => {
+                i += 1;
+                hot_retain = parse_arg(&args, i, "--hot-retain");
+                i += 1;
+            }
+            "--auto-compact-tables" => {
+                i += 1;
+                auto_compact_tables = parse_arg(&args, i, "--auto-compact-tables");
+                i += 1;
+            }
+            "--role" => {
+                i += 1;
+                role_str = req_arg(&args, i, "--role").to_ascii_lowercase();
+                i += 1;
+            }
+            "--term" => {
+                i += 1;
+                term = parse_arg(&args, i, "--term");
+                i += 1;
+            }
+            "--replica-id" => {
+                i += 1;
+                replica_id = parse_arg(&args, i, "--replica-id");
+                i += 1;
+            }
+            "--leader-addr" => {
+                i += 1;
+                leader_addr = Some(parse_arg(&args, i, "--leader-addr"));
+                i += 1;
+            }
+            "--leader-tls-ca" => {
+                i += 1;
+                leader_tls_ca = Some(PathBuf::from(req_arg(&args, i, "--leader-tls-ca")));
+                i += 1;
+            }
+            "--leader-tls-cert" => {
+                i += 1;
+                leader_tls_cert = Some(PathBuf::from(req_arg(&args, i, "--leader-tls-cert")));
+                i += 1;
+            }
+            "--leader-tls-key" => {
+                i += 1;
+                leader_tls_key = Some(PathBuf::from(req_arg(&args, i, "--leader-tls-key")));
+                i += 1;
+            }
+            "--leader-tls-server-name" => {
+                i += 1;
+                leader_tls_sni = Some(req_arg(&args, i, "--leader-tls-server-name").to_string());
+                i += 1;
+            }
+            "--allowed-replicas" => {
+                i += 1;
+                let raw = req_arg(&args, i, "--allowed-replicas");
+                let mut ids = Vec::new();
+                for tok in raw.split(',') {
+                    let id: u64 = tok.trim().parse().unwrap_or_else(|_| {
+                        eprintln!("error: invalid replica id '{tok}' in --allowed-replicas");
+                        process::exit(2);
+                    });
+                    ids.push(id);
+                }
+                allowed_replicas = Some(ids);
+                i += 1;
+            }
+            "--min-sync-replicas" => {
+                i += 1;
+                min_sync_replicas = parse_arg(&args, i, "--min-sync-replicas");
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown argument '{other}'");
+                print_usage();
+                process::exit(2);
+            }
+        }
+    }
+
+    let role = match role_str.as_str() {
+        "primary" | "leader" => NodeRole::Primary { term },
+        "follower" | "replica" => {
+            if replica_id == 0 {
+                eprintln!("error: --replica-id must be non-zero (0 is ignored by SyncQuorum)");
+                process::exit(2);
+            }
+            if leader_addr.is_none() {
+                eprintln!("error: --role follower requires --leader-addr <HOST:PORT>");
+                process::exit(2);
+            }
+            if data_dir.is_none() {
+                eprintln!("error: --role follower requires durable WAL (--data-dir)");
+                process::exit(2);
+            }
+            NodeRole::Follower { term }
+        }
+        other => {
+            eprintln!("error: --role must be 'primary' or 'follower', got '{other}'");
+            process::exit(2);
+        }
+    };
+
+    let mut cfg = match data_dir {
+        Some(dir) => EngineConfig::durable(dir),
+        None => EngineConfig::in_memory(),
+    };
+    cfg.sync_policy = sync_policy;
+    cfg.max_hot_transfers = max_hot_transfers;
+    cfg.retention_mode = match retention_mode_str.as_str() {
+        "cold-sstable" | "sstable" => RetentionMode::ColdSstable,
+        "hybrid-cdc" | "hybrid" => RetentionMode::HybridExternalCdc {
+            retain_recent: hot_retain,
+        },
+        other => {
+            eprintln!("error: --retention-mode must be 'cold-sstable' or 'hybrid-cdc', got '{other}'");
+            process::exit(2);
+        }
+    };
+    cfg.auto_compact_cold_tables = auto_compact_tables;
+    cfg.role = role;
+    cfg.replication_policy = ReplicationPolicy {
+        min_sync_replicas,
+        quorum_timeout: Duration::from_secs(5),
+    };
+
+    println!("=== Anvil Core Banking Server ===");
+    println!(
+        "Role:      {:?} (sync_replicas={})",
+        cfg.role, cfg.replication_policy.min_sync_replicas
+    );
+    match &cfg.data_dir {
+        Some(d) => println!(
+            "Storage:   durable ({}, sync={:?}, max_hot_transfers={})",
+            d.display(),
+            cfg.sync_policy,
+            cfg.max_hot_transfers
+        ),
+        None => println!("Storage:   in-memory (volatile)"),
+    }
+
+    install_shutdown_handlers();
+
+    let engine = CoreBankEngine::open(cfg).unwrap_or_else(|e| {
+        eprintln!("fatal: failed to open core banking engine: {e}");
+        process::exit(1);
+    });
+
+    if let Some(audit) = engine.startup_audit() {
+        println!(
+            "Recovery:  {} WAL segments checked, {} records replayed (last_lsn={}, truncated_tail={}B)",
+            audit.segments_checked,
+            audit.records_verified,
+            audit.last_lsn,
+            audit.truncated_tail_bytes
+        );
+    }
+    let m = engine.metrics();
+    println!(
+        "State:     lsn={} accounts={} transfers={} (hot={} cold={} sst={}) head_hash={}",
+        m.last_lsn,
+        m.account_count,
+        m.transfer_count,
+        m.hot_transfer_count,
+        m.cold_transfer_count,
+        m.cold_table_count,
+        hex_encode(&m.head_hash)
+    );
+
+    let service = BankService::start(engine, 16_384, max_group_commit).unwrap_or_else(|e| {
+        eprintln!("fatal: failed to start BankService: {e}");
+        process::exit(1);
+    });
+
+    if let Some(ref ids) = allowed_replicas {
+        service.replication_hub().set_allowed_replicas(Some(ids.clone()));
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let repl_tok = env::var("ANVIL_REPLICATION_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let leader_client_id = match (leader_tls_cert.as_deref(), leader_tls_key.as_deref()) {
+        (Some(c), Some(k)) => Some((c, k)),
+        (None, None) => None,
+        _ => {
+            eprintln!("error: --leader-tls-cert and --leader-tls-key must be set together");
+            process::exit(2);
+        }
+    };
+    if (leader_client_id.is_some() || leader_tls_sni.is_some()) && leader_tls_ca.is_none() {
+        eprintln!("error: --leader-tls-ca is required when configuring leader TLS/mTLS");
+        process::exit(2);
+    }
+    let leader_tls = if let Some(ca) = leader_tls_ca.as_deref() {
+        Some(
+            build_client_tls_config(Some(ca), leader_client_id).unwrap_or_else(|e| {
+                eprintln!("fatal: failed to load leader TLS config: {e}");
+                process::exit(1);
+            }),
+        )
+    } else {
+        None
+    };
+
+    // Spawn lifecycle-managed replicator even on Primary nodes (sleeps dormant until
+    // demoted + retargeted via `WireOpcode::FollowLeader`, D-P1-01)!
+    if let Some(laddr) = leader_addr {
+        println!("Replicate: streaming WAL from leader {laddr} as replica_id={replica_id}");
+    }
+    let replicator = Some(
+        FollowerReplicator::start_managed(
+            replica_id,
+            leader_addr,
+            service.client(),
+            Arc::clone(&shutdown),
+            leader_tls,
+            leader_tls_sni,
+            repl_tok,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("fatal: failed to start FollowerReplicator: {e}");
+            process::exit(1);
+        }),
+    );
+
+    if tls_client_ca.is_some() && (tls_cert.is_none() || tls_key.is_none()) {
+        eprintln!("error: --tls-client-ca requires both --tls-cert and --tls-key (refusing cleartext fail-open)");
+        process::exit(2);
+    }
+    let tls_server_cfg = match (&tls_cert, &tls_key) {
+        (Some(cert), Some(key)) => Some(
+            build_server_tls_config(cert, key, tls_client_ca.as_deref()).unwrap_or_else(|e| {
+                eprintln!("fatal: failed to load TLS configuration: {e}");
+                process::exit(1);
+            }),
+        ),
+        (None, None) => None,
+        _ => {
+            eprintln!("error: --tls-cert and --tls-key must be provided together");
+            process::exit(2);
+        }
+    };
+
+    let auth = AuthConfig {
+        api_token: env::var("ANVIL_API_TOKEN").ok().filter(|s| !s.is_empty()),
+        admin_token: env::var("ANVIL_ADMIN_TOKEN").ok().filter(|s| !s.is_empty()),
+        replication_token: env::var("ANVIL_REPLICATION_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty()),
+    };
+
+    let mut bin_cfg = BinaryServerConfig::default();
+    bin_cfg.auth = auth.clone();
+    bin_cfg.tls = tls_server_cfg.clone();
+    bin_cfg.replicator = replicator.as_ref().map(|r| r.handle());
+
+    let bin_server =
+        BinaryServer::start_with_config(&bin_addr, service.client(), Arc::clone(&shutdown), bin_cfg)
+            .unwrap_or_else(|e| {
+                eprintln!("fatal: failed to bind binary TCP server on {bin_addr}: {e}");
+                process::exit(1);
+            });
+
+    let mut http_cfg = HttpServerConfig::default();
+    http_cfg.auth = auth.clone();
+    http_cfg.tls = tls_server_cfg.clone();
+    // If a dedicated admin listener is configured, disable admin routes on the public HTTP port!
+    http_cfg.allow_admin_routes = admin_http_addr.is_none();
+
+    let http_server = HttpServer::start_with_config(
+        &http_addr,
+        service.client(),
+        Arc::clone(&shutdown),
+        http_cfg,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("fatal: failed to bind HTTP server on {http_addr}: {e}");
+        process::exit(1);
+    });
+
+    let admin_http_server = admin_http_addr.as_deref().map(|addr| {
+        let mut admin_cfg = HttpServerConfig::default();
+        admin_cfg.auth = auth.clone();
+        admin_cfg.tls = tls_server_cfg.clone();
+        admin_cfg.allow_admin_routes = true;
+        HttpServer::start_with_config(addr, service.client(), Arc::clone(&shutdown), admin_cfg)
+            .unwrap_or_else(|e| {
+                eprintln!("fatal: failed to bind admin HTTP server on {addr}: {e}");
+                process::exit(1);
+            })
+    });
+
+    let scheme = if tls_server_cfg.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    println!("BinaryTCP: {}", bin_server.local_addr());
+    println!("HTTP REST: {scheme}://{}", http_server.local_addr());
+    if let Some(ref admin_srv) = admin_http_server {
+        println!("AdminHTTP: {scheme}://{}", admin_srv.local_addr());
+    }
+    println!(
+        "Security:  tls={} auth_rbac={}",
+        tls_server_cfg.is_some(),
+        auth.is_enabled()
+    );
+    println!("Ready. Press Ctrl-C (SIGINT/SIGTERM) for graceful checkpoint shutdown.");
+
+    while !is_shutdown_requested() {
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    println!("\nShutdown signal received — draining listeners and flushing ledger...");
+    shutdown.store(true, Ordering::SeqCst);
+    if let Some(rep) = replicator {
+        rep.stop();
+    }
+    bin_server.stop();
+    http_server.stop();
+    if let Some(admin_srv) = admin_http_server {
+        admin_srv.stop();
+    }
+
+    if let Err(e) = service.shutdown(checkpoint_on_exit) {
+        eprintln!("warning: error during graceful engine shutdown: {e}");
+        process::exit(1);
+    }
+    println!("Anvil Core Banking stopped cleanly.");
+}
+
+fn req_arg<'a>(args: &'a [String], i: usize, flag: &str) -> &'a str {
+    args.get(i).map(|s| s.as_str()).unwrap_or_else(|| {
+        eprintln!("error: {flag} requires a value");
+        process::exit(2);
+    })
+}
+
+fn parse_arg<T: std::str::FromStr>(args: &[String], i: usize, flag: &str) -> T {
+    req_arg(args, i, flag).parse().unwrap_or_else(|_| {
+        eprintln!("error: invalid value for {flag}");
+        process::exit(2);
+    })
+}

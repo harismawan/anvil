@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+
+# Local runtime data directories (WAL, Snapshots, Cold SSTables, 2PC Coordinator)
+/anvil-data/
+/anvil-coord/
+/anvil-router-data/
+/router-data/
+/node-*/
+
+# Editor & OS scratch files
+.DS_Store
+*.swp
+*.swo
+*~
