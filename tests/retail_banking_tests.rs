@@ -19,8 +19,18 @@ fn test_full_retail_banking_lifecycle() {
     for (id, ty, code, name) in [
         (1001u128, AccountType::Asset, 1001u16, "GL Vault Cash"),
         (4001u128, AccountType::Revenue, 4001u16, "GL Fee Income"),
-        (4002u128, AccountType::Revenue, 4002u16, "GL Loan Interest Income"),
-        (5001u128, AccountType::Expense, 5001u16, "GL Deposit Interest Expense"),
+        (
+            4002u128,
+            AccountType::Revenue,
+            4002u16,
+            "GL Loan Interest Income",
+        ),
+        (
+            5001u128,
+            AccountType::Expense,
+            5001u16,
+            "GL Deposit Interest Expense",
+        ),
     ] {
         engine
             .create_account(CreateAccountInput {
@@ -109,7 +119,10 @@ fn test_full_retail_banking_lifecycle() {
         .unwrap();
 
     // 4. Open Customer Savings & Loan Accounts
-    for (id, cid, name) in [(200_001, 10_001, "Budi Savings"), (200_002, 10_002, "Siti Savings")] {
+    for (id, cid, name) in [
+        (200_001, 10_001, "Budi Savings"),
+        (200_002, 10_002, "Siti Savings"),
+    ] {
         let acct = engine
             .create_account(CreateAccountInput {
                 id,
@@ -182,9 +195,26 @@ fn test_full_retail_banking_lifecycle() {
     assert_eq!(fee, 12_500);
     assert_eq!(outcomes.len(), 2);
     assert!(outcomes.iter().all(|o| o.is_ok()));
-    assert_eq!(engine.get_account(200_001).unwrap().posted_balance().unwrap(), 9_987_500);
-    assert_eq!(engine.get_account(200_002).unwrap().posted_balance().unwrap(), 10_000_000);
-    assert_eq!(engine.get_account(4001).unwrap().posted_balance().unwrap(), 12_500);
+    assert_eq!(
+        engine
+            .get_account(200_001)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        9_987_500
+    );
+    assert_eq!(
+        engine
+            .get_account(200_002)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        10_000_000
+    );
+    assert_eq!(
+        engine.get_account(4001).unwrap().posted_balance().unwrap(),
+        12_500
+    );
 
     // 7. Daily Interest Accrual over 30 business days + Idempotency check on Day 1
     for day in 20_001..=20_030 {
@@ -210,8 +240,18 @@ fn test_full_retail_banking_lifecycle() {
     assert_eq!(eom_rep.total_maintenance_fees, 20_000);
 
     // Siti: 10_000_000 + 30_000 (interest) - 10_000 (maint fee) = 10_020_000!
-    assert_eq!(engine.get_account(200_002).unwrap().posted_balance().unwrap(), 10_020_000);
-    assert_eq!(engine.get_account(200_002).unwrap().accrued_interest_nano, 0);
+    assert_eq!(
+        engine
+            .get_account(200_002)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        10_020_000
+    );
+    assert_eq!(
+        engine.get_account(200_002).unwrap().accrued_interest_nano,
+        0
+    );
 
     // 8. Loan Disbursement (12_000_000) -> Amortization Schedule -> First Installment Repayment
     let sched = engine.loan_schedule(12_000_000, 120_000, 12).unwrap();
@@ -228,7 +268,14 @@ fn test_full_retail_banking_lifecycle() {
         )
         .unwrap();
     assert!(disb.is_ok());
-    assert_eq!(engine.get_account(300_001).unwrap().posted_balance().unwrap(), 12_000_000);
+    assert_eq!(
+        engine
+            .get_account(300_001)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        12_000_000
+    );
 
     let first = &sched.installments[0];
     let repay = engine
@@ -245,7 +292,11 @@ fn test_full_retail_banking_lifecycle() {
     assert_eq!(repay.len(), 2);
     assert!(repay.iter().all(|o| o.is_ok()));
     assert_eq!(
-        engine.get_account(300_001).unwrap().posted_balance().unwrap(),
+        engine
+            .get_account(300_001)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
         first.closing_principal as i128
     );
     assert_eq!(

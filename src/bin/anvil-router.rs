@@ -160,9 +160,9 @@ fn main() {
                     if trimmed.is_empty() {
                         die::<_, ()>("empty entry in --allowed-shard-ips");
                     }
-                    let ip: std::net::IpAddr = trimmed
-                        .parse()
-                        .unwrap_or_else(|_| die(format!("invalid IP '{trimmed}' in --allowed-shard-ips")));
+                    let ip: std::net::IpAddr = trimmed.parse().unwrap_or_else(|_| {
+                        die(format!("invalid IP '{trimmed}' in --allowed-shard-ips"))
+                    });
                     ips.push(ip);
                 }
                 if ips.is_empty() {
@@ -177,9 +177,9 @@ fn main() {
 
     let raw_shards = shard_groups_raw.unwrap_or_else(|| die("--shards is required"));
     let strategy = match strategy_str.as_str() {
-        "virtual-buckets" | "virtual_buckets" | "vbucket" => {
-            ShardStrategy::VirtualBuckets { num_buckets: virtual_buckets }
-        }
+        "virtual-buckets" | "virtual_buckets" | "vbucket" => ShardStrategy::VirtualBuckets {
+            num_buckets: virtual_buckets,
+        },
         "hash" => ShardStrategy::Hash,
         "modulo" => ShardStrategy::Modulo,
         other => die(format!("unknown --strategy '{other}'")),
@@ -187,7 +187,9 @@ fn main() {
 
     // Build optional client-facing TLS 1.3 / mTLS server config (fail-closed if --tls-client-ca set without cert/key, N-P2-11)
     if tls_client_ca.is_some() && (tls_cert.is_none() || tls_key.is_none()) {
-        die::<_, ()>("--tls-client-ca requires both --tls-cert and --tls-key (refusing cleartext fail-open)");
+        die::<_, ()>(
+            "--tls-client-ca requires both --tls-cert and --tls-key (refusing cleartext fail-open)",
+        );
     }
     let srv_tls = match (tls_cert.as_deref(), tls_key.as_deref()) {
         (Some(c), Some(k)) => {
@@ -204,13 +206,13 @@ fn main() {
         _ => die("--shard-tls-cert and --shard-tls-key must be specified together"),
     };
     if (shard_client_identity.is_some() || shard_tls_sni.is_some()) && shard_tls_ca.is_none() {
-        die::<_, ()>("--shard-tls-ca is required whenever --shard-tls-cert/--shard-tls-server-name is specified (refusing public WebPKI fallback or silent plaintext)");
+        die::<_, ()>(
+            "--shard-tls-ca is required whenever --shard-tls-cert/--shard-tls-server-name is specified (refusing public WebPKI fallback or silent plaintext)",
+        );
     }
-    let shard_tls = if let Some(ca_path) = shard_tls_ca.as_deref() {
-        Some(build_client_tls_config(Some(ca_path), shard_client_identity).unwrap_or_else(die))
-    } else {
-        None
-    };
+    let shard_tls = shard_tls_ca.as_deref().map(|ca_path| {
+        build_client_tls_config(Some(ca_path), shard_client_identity).unwrap_or_else(die)
+    });
 
     let shard_auth_token = env::var("ANVIL_SHARD_ADMIN_TOKEN")
         .ok()
@@ -223,8 +225,8 @@ fn main() {
             let ep = NetEndpoint::parse(tok.trim()).unwrap_or_else(die);
             group_eps.push(ep);
         }
-        let mut rcfg = RemoteShardConfig::ha_endpoints(group_eps)
-            .with_allowed_ips(allowed_shard_ips.clone());
+        let mut rcfg =
+            RemoteShardConfig::ha_endpoints(group_eps).with_allowed_ips(allowed_shard_ips.clone());
         if let Some(tls) = &shard_tls {
             rcfg = rcfg.with_tls_opt_sni(Arc::clone(tls), shard_tls_sni.clone());
         }
@@ -295,15 +297,23 @@ fn main() {
         };
         let srv = RouterServer::start(a_addr, Arc::clone(&cluster), Arc::clone(&stop), admin_cfg)
             .unwrap_or_else(die);
-        eprintln!("[anvil-router] Isolated Admin HTTP listening on {}", srv.local_addr());
+        eprintln!(
+            "[anvil-router] Isolated Admin HTTP listening on {}",
+            srv.local_addr()
+        );
         Some(srv)
     } else {
         client_cfg.allow_admin_routes = true;
         None
     };
 
-    let srv = RouterServer::start(&http_addr, Arc::clone(&cluster), Arc::clone(&stop), client_cfg)
-        .unwrap_or_else(die);
+    let srv = RouterServer::start(
+        &http_addr,
+        Arc::clone(&cluster),
+        Arc::clone(&stop),
+        client_cfg,
+    )
+    .unwrap_or_else(die);
 
     eprintln!(
         "[anvil-router] Started on {} | shards={} | strategy={:?} | coord_dir={}",

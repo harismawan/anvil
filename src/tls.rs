@@ -5,11 +5,10 @@
 
 use crate::error::{BankError, BankResult, ErrorCode};
 use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -24,23 +23,26 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
     }))
 }
 
-/// Load a PEM certificate chain from disk.
-pub fn load_certs_from_pem(path: &Path) -> BankResult<Vec<CertificateDer<'static>>> {
-    let f = File::open(path).map_err(|e| {
-        BankError::new(
+fn map_pem_error(kind: &str, path: &Path, err: PemError) -> BankError {
+    match err {
+        PemError::Io(io_err) => BankError::new(
             ErrorCode::StorageIo,
-            format!("failed to open TLS certificate '{}': {e}", path.display()),
-        )
-    })?;
-    let mut rd = BufReader::new(f);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut rd)
+            format!("failed to read TLS {kind} '{}': {io_err}", path.display()),
+        ),
+        other => BankError::new(
+            ErrorCode::InvalidInput,
+            format!("failed to parse PEM {kind} '{}': {other}", path.display()),
+        ),
+    }
+}
+
+/// Load a PEM certificate chain from disk via `rustls-pki-types` (`PemObject`).
+pub fn load_certs_from_pem(path: &Path) -> BankResult<Vec<CertificateDer<'static>>> {
+    let iter =
+        CertificateDer::pem_file_iter(path).map_err(|e| map_pem_error("certificate", path, e))?;
+    let certs: Vec<CertificateDer<'static>> = iter
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            BankError::new(
-                ErrorCode::InvalidInput,
-                format!("failed to parse PEM certificates '{}': {e}", path.display()),
-            )
-        })?;
+        .map_err(|e| map_pem_error("certificate", path, e))?;
     if certs.is_empty() {
         return Err(BankError::new(
             ErrorCode::InvalidInput,
@@ -50,28 +52,31 @@ pub fn load_certs_from_pem(path: &Path) -> BankResult<Vec<CertificateDer<'static
     Ok(certs)
 }
 
-/// Load a PEM private key (PKCS#8, RSA, or SEC1 EC) from disk.
+/// Load a single PEM private key (PKCS#8, RSA, or SEC1 EC) from disk via `rustls-pki-types` (`PemObject`).
+///
+/// Scans the entire file so trailing malformed PEM sections or accidental duplicate private keys
+/// are rejected rather than silently ignored, while non-key sections (e.g., certificates in a
+/// combined bundle) are skipped.
 pub fn load_private_key_from_pem(path: &Path) -> BankResult<PrivateKeyDer<'static>> {
-    let f = File::open(path).map_err(|e| {
-        BankError::new(
-            ErrorCode::StorageIo,
-            format!("failed to open TLS private key '{}': {e}", path.display()),
-        )
-    })?;
-    let mut rd = BufReader::new(f);
-    rustls_pemfile::private_key(&mut rd)
-        .map_err(|e| {
-            BankError::new(
-                ErrorCode::InvalidInput,
-                format!("failed to parse PEM private key '{}': {e}", path.display()),
-            )
-        })?
-        .ok_or_else(|| {
-            BankError::new(
-                ErrorCode::InvalidInput,
-                format!("no private key found in '{}'", path.display()),
-            )
-        })
+    let iter =
+        PrivateKeyDer::pem_file_iter(path).map_err(|e| map_pem_error("private key", path, e))?;
+    let mut keys = iter
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| map_pem_error("private key", path, e))?;
+    match keys.len() {
+        0 => Err(BankError::new(
+            ErrorCode::InvalidInput,
+            format!("no PEM private key found in '{}'", path.display()),
+        )),
+        1 => Ok(keys.pop().unwrap()),
+        n => Err(BankError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "expected exactly 1 PEM private key in '{}', found {n}",
+                path.display()
+            ),
+        )),
+    }
 }
 
 /// Build a `rustls::ServerConfig` from PEM cert & key files, with optional
@@ -89,24 +94,28 @@ pub fn build_server_tls_config(
         let mut roots = RootCertStore::empty();
         for ca in load_certs_from_pem(ca_path)? {
             roots.add(ca).map_err(|e| {
-                BankError::new(ErrorCode::InvalidInput, format!("invalid client CA cert: {e}"))
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid client CA cert: {e}"),
+                )
             })?;
         }
-        let verifier = WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::clone(&provider),
-        )
-        .build()
-        .map_err(|e| {
-            BankError::new(
-                ErrorCode::InvalidInput,
-                format!("failed to build mTLS client verifier: {e}"),
-            )
-        })?;
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .map_err(|e| {
+                    BankError::new(
+                        ErrorCode::InvalidInput,
+                        format!("failed to build mTLS client verifier: {e}"),
+                    )
+                })?;
         ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| {
-                BankError::new(ErrorCode::InvalidInput, format!("TLS 1.3 protocol config error: {e}"))
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("TLS 1.3 protocol config error: {e}"),
+                )
             })?
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
@@ -120,7 +129,10 @@ pub fn build_server_tls_config(
         ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| {
-                BankError::new(ErrorCode::InvalidInput, format!("TLS 1.3 protocol config error: {e}"))
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("TLS 1.3 protocol config error: {e}"),
+                )
             })?
             .with_no_client_auth()
             .with_single_cert(certs, key)
@@ -157,7 +169,10 @@ pub fn build_client_tls_config(
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| {
-            BankError::new(ErrorCode::InvalidInput, format!("TLS 1.3 protocol config error: {e}"))
+            BankError::new(
+                ErrorCode::InvalidInput,
+                format!("TLS 1.3 protocol config error: {e}"),
+            )
         })?
         .with_root_certificates(roots);
     let cfg = if let Some((cert_path, key_path)) = client_cert_key {
@@ -184,4 +199,195 @@ pub fn parse_server_name(host: &str) -> BankResult<ServerName<'static>> {
             format!("invalid TLS server name '{host}'"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "anvil_tls_pem_test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    const CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+AQIDBA==\n\
+-----END CERTIFICATE-----\n";
+
+    const PKCS8_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----\n\
+BQYHCA==\n\
+-----END PRIVATE KEY-----\n";
+
+    const PKCS1_KEY_PEM: &str = "\
+-----BEGIN RSA PRIVATE KEY-----\n\
+CQoLDA==\n\
+-----END RSA PRIVATE KEY-----\n";
+
+    const SEC1_KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----\n\
+DQ4PEA==\n\
+-----END EC PRIVATE KEY-----\n";
+
+    #[test]
+    fn test_load_certs_from_pem_valid_and_error_cases() {
+        let dir = temp_test_dir("certs");
+
+        // Missing file & directory map to StorageIo
+        let missing = dir.join("missing.pem");
+        assert_eq!(
+            load_certs_from_pem(&missing).unwrap_err().code,
+            ErrorCode::StorageIo
+        );
+        assert_eq!(
+            load_certs_from_pem(&dir).unwrap_err().code,
+            ErrorCode::StorageIo
+        );
+
+        // Empty file & key-only file map to InvalidInput
+        let empty = dir.join("empty.pem");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            load_certs_from_pem(&empty).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let key_only = dir.join("key_only.pem");
+        fs::write(&key_only, PKCS8_KEY_PEM).unwrap();
+        assert_eq!(
+            load_certs_from_pem(&key_only).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        // Malformed PEM framing & invalid base64 map to InvalidInput
+        let malformed = dir.join("malformed.pem");
+        fs::write(&malformed, "-----BEGIN CERTIFICATE-----\nAQIDBA==\n").unwrap();
+        assert_eq!(
+            load_certs_from_pem(&malformed).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let bad_b64 = dir.join("bad_b64.pem");
+        fs::write(
+            &bad_b64,
+            "-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_certs_from_pem(&bad_b64).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        // Multi-cert chain + combined cert/key bundle skip non-cert sections
+        let chain = dir.join("chain.pem");
+        fs::write(
+            &chain,
+            format!("comment line\n{CERT_PEM}\n{PKCS8_KEY_PEM}\n{CERT_PEM}"),
+        )
+        .unwrap();
+        let certs = load_certs_from_pem(&chain).unwrap();
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs[0].as_ref(), &[1, 2, 3, 4]);
+        assert_eq!(certs[1].as_ref(), &[1, 2, 3, 4]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_private_key_from_pem_formats_and_hardening() {
+        let dir = temp_test_dir("keys");
+
+        // Missing file & directory map to StorageIo
+        let missing = dir.join("missing.key");
+        assert_eq!(
+            load_private_key_from_pem(&missing).unwrap_err().code,
+            ErrorCode::StorageIo
+        );
+        assert_eq!(
+            load_private_key_from_pem(&dir).unwrap_err().code,
+            ErrorCode::StorageIo
+        );
+
+        // Empty & cert-only files map to InvalidInput
+        let empty = dir.join("empty.key");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            load_private_key_from_pem(&empty).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let cert_only = dir.join("cert_only.pem");
+        fs::write(&cert_only, CERT_PEM).unwrap();
+        assert_eq!(
+            load_private_key_from_pem(&cert_only).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        // PKCS#8, PKCS#1 (RSA), and SEC1 (EC) keys all load cleanly
+        let pkcs8 = dir.join("pkcs8.pem");
+        fs::write(&pkcs8, PKCS8_KEY_PEM).unwrap();
+        assert!(matches!(
+            load_private_key_from_pem(&pkcs8).unwrap(),
+            PrivateKeyDer::Pkcs8(k) if k.secret_pkcs8_der() == [5, 6, 7, 8]
+        ));
+
+        let pkcs1 = dir.join("pkcs1.pem");
+        fs::write(&pkcs1, PKCS1_KEY_PEM).unwrap();
+        assert!(matches!(
+            load_private_key_from_pem(&pkcs1).unwrap(),
+            PrivateKeyDer::Pkcs1(k) if k.secret_pkcs1_der() == [9, 10, 11, 12]
+        ));
+
+        let sec1 = dir.join("sec1.pem");
+        fs::write(&sec1, SEC1_KEY_PEM).unwrap();
+        assert!(matches!(
+            load_private_key_from_pem(&sec1).unwrap(),
+            PrivateKeyDer::Sec1(k) if k.secret_sec1_der() == [13, 14, 15, 16]
+        ));
+
+        // Combined cert + single key bundle skips certificate and loads the key
+        let bundle = dir.join("bundle.pem");
+        fs::write(&bundle, format!("{CERT_PEM}\n{PKCS8_KEY_PEM}\n{CERT_PEM}")).unwrap();
+        assert!(matches!(
+            load_private_key_from_pem(&bundle).unwrap(),
+            PrivateKeyDer::Pkcs8(k) if k.secret_pkcs8_der() == [5, 6, 7, 8]
+        ));
+
+        // Duplicate private keys & trailing corrupt PEM section are rejected
+        let dup = dir.join("dup.pem");
+        fs::write(&dup, format!("{PKCS8_KEY_PEM}\n{PKCS1_KEY_PEM}")).unwrap();
+        assert_eq!(
+            load_private_key_from_pem(&dup).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let trailing_corrupt = dir.join("trailing_corrupt.pem");
+        fs::write(
+            &trailing_corrupt,
+            format!("{PKCS8_KEY_PEM}\n-----BEGIN PRIVATE KEY-----\ntruncated"),
+        )
+        .unwrap();
+        assert_eq!(
+            load_private_key_from_pem(&trailing_corrupt)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

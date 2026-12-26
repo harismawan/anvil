@@ -1,8 +1,11 @@
 .git
 .gitignore
+.github/
 target/
 deploy/
 docs/
+tests/
+deny.toml
 *.md
 docker-compose*.yml
 Dockerfile*

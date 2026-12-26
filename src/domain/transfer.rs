@@ -190,7 +190,10 @@ impl TransferInput {
         if self.flags.has_unknown_bits() {
             return Err(BankError::new(
                 ErrorCode::InvalidTransferFlags,
-                format!("transfer flags 0x{:x} contain undefined bits", self.flags.bits()),
+                format!(
+                    "transfer flags 0x{:x} contain undefined bits",
+                    self.flags.bits()
+                ),
             ));
         }
 
@@ -330,7 +333,9 @@ impl Transfer {
         };
 
         let amount_match = if is_reversal {
-            input.amount == 0 || input.amount == self.requested_amount || input.amount == self.amount
+            input.amount == 0
+                || input.amount == self.requested_amount
+                || input.amount == self.amount
         } else {
             input.amount == self.requested_amount
         };

@@ -45,9 +45,7 @@ pub enum AuthScope {
 impl AuthConfig {
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.api_token.is_some()
-            || self.admin_token.is_some()
-            || self.replication_token.is_some()
+        self.api_token.is_some() || self.admin_token.is_some() || self.replication_token.is_some()
     }
 
     /// Check whether `presented_token` satisfies `required_scope` in constant time.
@@ -485,12 +483,8 @@ impl ConnectionGuard {
             if curr >= max {
                 return None;
             }
-            match active.compare_exchange_weak(
-                curr,
-                curr + 1,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            ) {
+            match active.compare_exchange_weak(curr, curr + 1, Ordering::SeqCst, Ordering::Relaxed)
+            {
                 Ok(_) => {
                     return Some(Self {
                         active: Arc::clone(active),
@@ -529,7 +523,10 @@ fn is_c_numeric_label(label: &str) -> bool {
     if label.is_empty() {
         return false;
     }
-    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
         return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
     label.bytes().all(|b| b.is_ascii_digit())
@@ -562,7 +559,9 @@ impl NetEndpoint {
         if s.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
-                format!("invalid network endpoint '{raw}': contains whitespace or non-ASCII control characters"),
+                format!(
+                    "invalid network endpoint '{raw}': contains whitespace or non-ASCII control characters"
+                ),
             ));
         }
         if let Ok(sa) = s.parse::<SocketAddr>() {
@@ -583,7 +582,9 @@ impl NetEndpoint {
         if host_raw.contains(':') {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
-                format!("invalid network endpoint '{raw}': IPv6 literals must be bracketed as [addr]:port"),
+                format!(
+                    "invalid network endpoint '{raw}': IPv6 literals must be bracketed as [addr]:port"
+                ),
             ));
         }
         let port: u16 = port_str.parse().map_err(|_| {
@@ -629,7 +630,10 @@ impl NetEndpoint {
                     format!("DNS label cannot start or end with '-' in endpoint '{raw}'"),
                 ));
             }
-            if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            if !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
                 return Err(BankError::new(
                     ErrorCode::InvalidInput,
                     format!("invalid DNS label character in endpoint '{raw}'"),
@@ -724,7 +728,10 @@ impl NetEndpoint {
         if self.port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("refusing to resolve endpoint '{}' with port 0", self.canonical),
+                format!(
+                    "refusing to resolve endpoint '{}' with port 0",
+                    self.canonical
+                ),
             ));
         }
         let raw_addrs: Vec<SocketAddr> = self.canonical.as_str().to_socket_addrs()?.collect();
@@ -806,7 +813,10 @@ pub fn resolve_socket_addr(
         .unwrap_or_else(|| "resolution failed".to_string());
     Err(BankError::new(
         ErrorCode::InvalidInput,
-        format!("failed to resolve socket address '{}': {detail}", ep.as_str()),
+        format!(
+            "failed to resolve socket address '{}': {detail}",
+            ep.as_str()
+        ),
     ))
 }
 
@@ -870,7 +880,10 @@ pub(crate) fn connect_tcp_timeout_checked(
         }
     }
     Err(last_err.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "could not resolve socket address")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve socket address",
+        )
     }))
 }
 

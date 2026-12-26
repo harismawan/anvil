@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 //! Sharding 2PC, Virtual-Bucket Migration Fencing & PostgreSQL CDC Hardening Tests.
 
 mod common;
@@ -11,10 +13,9 @@ use anvil::{
     DayCountConvention, EngineConfig, EodOptions, ErrorCode, ExecutionOrigin, FixedStr,
     FollowerReplicator, InFlightBucketMigration, KycTier, MigratingAccountPlan, NetEndpoint,
     NodeRole, PG_SCHEMA_SQL, PgConfig, PgConnection, PgSslMode, ProductCategory, ShardEndpoint,
-    ShardStrategy, ShardedCluster, ShardedTransferResult, SyncPolicy, TransferFlags,
-    TransferInput, TransferOutcome, Wal, build_client_tls_config, build_init_schema_sql,
-    build_server_tls_config, bucket_of_account, compile_wal_batch_to_pg_sql, transfer_code,
-    transit_gl_account_id,
+    ShardStrategy, ShardedCluster, ShardedTransferResult, SyncPolicy, TransferFlags, TransferInput,
+    TransferOutcome, Wal, bucket_of_account, build_client_tls_config, build_init_schema_sql,
+    build_server_tls_config, compile_wal_batch_to_pg_sql, transfer_code, transit_gl_account_id,
 };
 use common::{generate_test_tls_certs, tmp_dir};
 use std::fs;
@@ -102,21 +103,23 @@ fn test_2pc_aborted_retry_no_mint_and_transit_gl_theft_blocked() {
         .unwrap();
 
     // Seed Alice with 10_000
-    assert!(cluster
-        .submit_transfer(TransferInput {
-            id: 1,
-            debit_account_id: 1000,
-            credit_account_id: 2000,
-            ledger_id: 1,
-            amount: 10_000,
-            pending_id: 0,
-            timeout_secs: 0,
-            code: transfer_code::CASH_DEPOSIT,
-            flags: TransferFlags::NONE,
-            memo: FixedStr::empty(),
-        })
-        .unwrap()
-        .is_committed());
+    assert!(
+        cluster
+            .submit_transfer(TransferInput {
+                id: 1,
+                debit_account_id: 1000,
+                credit_account_id: 2000,
+                ledger_id: 1,
+                amount: 10_000,
+                pending_id: 0,
+                timeout_secs: 0,
+                code: transfer_code::CASH_DEPOSIT,
+                flags: TransferFlags::NONE,
+                memo: FixedStr::empty(),
+            })
+            .unwrap()
+            .is_committed()
+    );
 
     // D-07: Direct client theft from TRANSIT_GL MUST be blocked on BOTH cluster & direct shard!
     let transit = transit_gl_account_id(1);
@@ -132,7 +135,10 @@ fn test_2pc_aborted_retry_no_mint_and_transit_gl_theft_blocked() {
         flags: TransferFlags::NONE,
         memo: FixedStr::empty(),
     });
-    assert_eq!(steal_cluster.unwrap_err().code, ErrorCode::ReservedSystemAccount);
+    assert_eq!(
+        steal_cluster.unwrap_err().code,
+        ErrorCode::ReservedSystemAccount
+    );
 
     let steal_direct = svc0
         .client()
@@ -171,7 +177,10 @@ fn test_2pc_aborted_retry_no_mint_and_transit_gl_theft_blocked() {
         memo: FixedStr::from_str_trunc("abort-then-retry"),
     };
     let r1 = cluster.submit_transfer(xfer_777.clone()).unwrap();
-    assert!(matches!(r1, ShardedTransferResult::CrossShardAborted { .. }));
+    assert!(matches!(
+        r1,
+        ShardedTransferResult::CrossShardAborted { .. }
+    ));
 
     // Now unfreeze Bob and RETRY the exact same aborted `tx_id = 777`!
     // Before D-05 fix, this printed 3,000 out of thin air on Shard 1!
@@ -185,11 +194,20 @@ fn test_2pc_aborted_retry_no_mint_and_transit_gl_theft_blocked() {
         )
         .unwrap();
     let r2 = cluster.submit_transfer(xfer_777).unwrap();
-    assert!(matches!(r2, ShardedTransferResult::CrossShardAborted { .. }));
+    assert!(matches!(
+        r2,
+        ShardedTransferResult::CrossShardAborted { .. }
+    ));
 
     // Verify ZERO money minted: Alice == 10_000, Bob == 0, global trial balance exact!
-    assert_eq!(cluster.get_account(2000).unwrap().posted_balance().unwrap(), 10_000);
-    assert_eq!(cluster.get_account(2001).unwrap().posted_balance().unwrap(), 0);
+    assert_eq!(
+        cluster.get_account(2000).unwrap().posted_balance().unwrap(),
+        10_000
+    );
+    assert_eq!(
+        cluster.get_account(2001).unwrap().posted_balance().unwrap(),
+        0
+    );
     let ctb = cluster.consolidated_trial_balance().unwrap();
     assert!(ctb.all_globally_balanced);
     assert_eq!(ctb.ledgers[0].transit_gl_posted_net, 0);
@@ -204,7 +222,6 @@ fn test_2pc_aborted_retry_no_mint_and_transit_gl_theft_blocked() {
 // ============================================================================
 // Surface 3b: PostgreSQL CDC Schema, Idempotent CTEs, SQLi & SCRAM Attacks
 // ============================================================================
-
 
 #[test]
 fn test_pg_cdc_schema_cte_scram_and_sqli_guards() {
@@ -275,7 +292,7 @@ fn test_pg_cdc_schema_cte_scram_and_sqli_guards() {
         let mut sasl = 10i32.to_be_bytes().to_vec();
         sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
         let l = (sasl.len() + 4) as i32;
-        s.write_all(&[b'R']).unwrap();
+        s.write_all(b"R").unwrap();
         s.write_all(&l.to_be_bytes()).unwrap();
         s.write_all(&sasl).unwrap();
         // Read client-first
@@ -285,7 +302,7 @@ fn test_pg_cdc_schema_cte_scram_and_sqli_guards() {
         let mut cb = vec![0u8; cl - 4];
         s.read_exact(&mut cb).unwrap();
         // ATTACK: Skip SASLContinue & SASLFinal and send AuthenticationOk (0) directly!
-        s.write_all(&[b'R']).unwrap();
+        s.write_all(b"R").unwrap();
         s.write_all(&8i32.to_be_bytes()).unwrap();
         s.write_all(&0i32.to_be_bytes()).unwrap();
         s.write_all(&[b'Z', 0, 0, 0, 5, b'I']).unwrap();
@@ -313,7 +330,7 @@ fn test_pg_cdc_schema_cte_scram_and_sqli_guards() {
         // ParameterStatus: standard_conforming_strings = off
         let ps = b"standard_conforming_strings\0off\0";
         let pl = (ps.len() + 4) as i32;
-        s.write_all(&[b'S']).unwrap();
+        s.write_all(b"S").unwrap();
         s.write_all(&pl.to_be_bytes()).unwrap();
         s.write_all(ps).unwrap();
         s.write_all(&[b'Z', 0, 0, 0, 5, b'I']).unwrap();
@@ -330,7 +347,6 @@ fn test_pg_cdc_schema_cte_scram_and_sqli_guards() {
 // ============================================================================
 // Surface 4: Network Security, Auth/RBAC, Smuggling, OOM & Hash-Flooding
 // ============================================================================
-
 
 #[test]
 fn test_migration_bucket_fence_nano_dust_and_cross_migration_idempotency() {
@@ -510,7 +526,10 @@ fn test_migration_bucket_fence_nano_dust_and_cross_migration_idempotency() {
             memo: FixedStr::from_str_trunc("2PC before mig"),
         })
         .unwrap();
-    assert!(matches!(r2pc, ShardedTransferResult::CrossShardCommitted { .. }));
+    assert!(matches!(
+        r2pc,
+        ShardedTransferResult::CrossShardCommitted { .. }
+    ));
 
     let rloc = cluster
         .submit_transfer(TransferInput {
@@ -526,7 +545,10 @@ fn test_migration_bucket_fence_nano_dust_and_cross_migration_idempotency() {
             memo: FixedStr::from_str_trunc("Local before mig"),
         })
         .unwrap();
-    assert!(matches!(rloc, ShardedTransferResult::Local(TransferOutcome::Committed { .. })));
+    assert!(matches!(
+        rloc,
+        ShardedTransferResult::Local(TransferOutcome::Committed { .. })
+    ));
 
     // --- R2-P0-07 & R2-P1-07: Migrate bucket `target_bucket` (Alice + CLOSED Charlie) Shard 0 -> Shard 1! ---
     let mig_rep = cluster.migrate_bucket(target_bucket, 1).unwrap();
@@ -535,7 +557,10 @@ fn test_migration_bucket_fence_nano_dust_and_cross_migration_idempotency() {
     // Verify lossless preservation of Alice's balance, `accrued_interest_nano`, `last_accrual_day`, and Charlie's CLOSED tombstone!
     let alice_post = cluster.get_account(alice).unwrap();
     assert_eq!(alice_post.posted_balance().unwrap(), 985_000);
-    assert_eq!(alice_post.accrued_interest_nano, alice_pre.accrued_interest_nano);
+    assert_eq!(
+        alice_post.accrued_interest_nano,
+        alice_pre.accrued_interest_nano
+    );
     assert_eq!(alice_post.last_accrual_day, 20260101);
     let charlie_post = cluster.get_account(charlie).unwrap();
     assert!(charlie_post.flags.contains(AccountFlags::CLOSED));
@@ -585,9 +610,22 @@ fn test_migration_bucket_fence_nano_dust_and_cross_migration_idempotency() {
     );
 
     // Verify ZERO double-spend across Alice (985_000), Bob (10_000), Dave (5_000)!
-    assert_eq!(cluster.get_account(alice).unwrap().posted_balance().unwrap(), 985_000);
-    assert_eq!(cluster.get_account(bob).unwrap().posted_balance().unwrap(), 10_000);
-    assert_eq!(cluster.get_account(dave).unwrap().posted_balance().unwrap(), 5_000);
+    assert_eq!(
+        cluster
+            .get_account(alice)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        985_000
+    );
+    assert_eq!(
+        cluster.get_account(bob).unwrap().posted_balance().unwrap(),
+        10_000
+    );
+    assert_eq!(
+        cluster.get_account(dave).unwrap().posted_balance().unwrap(),
+        5_000
+    );
     let tb = cluster.consolidated_trial_balance().unwrap();
     assert!(tb.all_globally_balanced);
 
@@ -658,7 +696,12 @@ fn test_migration_bucket_fence_nano_dust_and_cross_migration_idempotency() {
         })
         .unwrap();
     assert!(post_rec.is_committed());
-    assert!(fenced_cluster.consolidated_trial_balance().unwrap().all_globally_balanced);
+    assert!(
+        fenced_cluster
+            .consolidated_trial_balance()
+            .unwrap()
+            .all_globally_balanced
+    );
 
     svc0.shutdown(false).unwrap();
     svc1.shutdown(false).unwrap();
@@ -672,7 +715,6 @@ fn test_migration_bucket_fence_nano_dust_and_cross_migration_idempotency() {
 //    Non-Destructive Topology Reload, Auto-Reconstruct Added Shards,
 //    Monotonic Term Failover & DemoteToFollower Split-Brain Prevention
 // ============================================================================
-
 
 struct MemCdcSink {
     lsn: Arc<Mutex<(u64, [u8; 32])>>,
@@ -695,7 +737,6 @@ impl CdcSink for MemCdcSink {
         Ok(last.lsn)
     }
 }
-
 
 #[test]
 fn test_pg_cdc_cte_cross_shard_kyc_compliance_and_cdc_tls_auth() {
@@ -814,11 +855,23 @@ fn test_pg_cdc_cte_cross_shard_kyc_compliance_and_cdc_tls_auth() {
     let (_wal, records, _audit) = Wal::open(WalConfig::new(&cdc_dir), 0, GENESIS_HASH).unwrap();
     let sql = compile_wal_batch_to_pg_sql(0, &records).unwrap();
     // R2-P0-12: NEVER emit colliding `upd_extra` CTE; columns folded directly into `upd_c` / `upd_d`!
-    assert!(!sql.contains("upd_extra"), "found colliding upd_extra CTE in SQL:\n{sql}");
-    assert!(sql.contains("accrued_interest_nano ="), "missing folded accrued_interest_nano");
-    assert!(sql.contains("last_fee_day = 20260131"), "missing folded last_fee_day");
+    assert!(
+        !sql.contains("upd_extra"),
+        "found colliding upd_extra CTE in SQL:\n{sql}"
+    );
+    assert!(
+        sql.contains("accrued_interest_nano ="),
+        "missing folded accrued_interest_nano"
+    );
+    assert!(
+        sql.contains("last_fee_day = 20260131"),
+        "missing folded last_fee_day"
+    );
     // R2-P1-13: UpdateAccount & UpdateCustomer MUST use checkpoint LSN guard, NOT `updated_at_ns <=`!
-    assert!(!sql.contains("updated_at_ns <="), "found wall-clock guard in SQL:\n{sql}");
+    assert!(
+        !sql.contains("updated_at_ns <="),
+        "found wall-clock guard in SQL:\n{sql}"
+    );
     assert!(sql.contains("SELECT last_lsn FROM anvil_cdc_checkpoints"));
     assert!(sql.contains("ON CONFLICT (shard_id, account_id) DO UPDATE SET"));
     let _ = fs::remove_dir_all(&cdc_dir);
@@ -1006,7 +1059,10 @@ fn test_pg_cdc_cte_cross_shard_kyc_compliance_and_cdc_tls_auth() {
             memo: FixedStr::empty(),
         })
         .unwrap();
-    assert!(matches!(r_over, ShardedTransferResult::CrossShardAborted { .. }));
+    assert!(matches!(
+        r_over,
+        ShardedTransferResult::CrossShardAborted { .. }
+    ));
 
     // Cross-shard 30_000 succeeds and charges Alice's `daily_debit_used` = 30_000!
     let r_ok = cluster
@@ -1023,7 +1079,10 @@ fn test_pg_cdc_cte_cross_shard_kyc_compliance_and_cdc_tls_auth() {
             memo: FixedStr::empty(),
         })
         .unwrap();
-    assert!(matches!(r_ok, ShardedTransferResult::CrossShardCommitted { .. }));
+    assert!(matches!(
+        r_ok,
+        ShardedTransferResult::CrossShardCommitted { .. }
+    ));
     assert_eq!(cluster.get_account(200).unwrap().daily_debit_used, 30_000);
 
     // Freeze Bob on Shard 1 so cross-shard 15_000 prepares on Shard 0 (+15_000) then ABORTS & VOIDS (-15_000)!
@@ -1050,7 +1109,10 @@ fn test_pg_cdc_cte_cross_shard_kyc_compliance_and_cdc_tls_auth() {
             memo: FixedStr::empty(),
         })
         .unwrap();
-    assert!(matches!(r_abort, ShardedTransferResult::CrossShardAborted { .. }));
+    assert!(matches!(
+        r_abort,
+        ShardedTransferResult::CrossShardAborted { .. }
+    ));
     // Alice's `daily_debit_used` MUST remain EXACTLY 30_000 (NOT reset to 0!)
     assert_eq!(cluster.get_account(200).unwrap().daily_debit_used, 30_000);
 
@@ -1104,7 +1166,10 @@ fn test_pg_cdc_cte_cross_shard_kyc_compliance_and_cdc_tls_auth() {
             memo: FixedStr::empty(),
         })
         .unwrap();
-    assert!(matches!(r_susp, ShardedTransferResult::CrossShardAborted { .. }));
+    assert!(matches!(
+        r_susp,
+        ShardedTransferResult::CrossShardAborted { .. }
+    ));
     svc0.shutdown(false).unwrap();
     svc1.shutdown(false).unwrap();
 
@@ -1130,8 +1195,8 @@ fn test_pg_cdc_cte_cross_shard_kyc_compliance_and_cdc_tls_auth() {
         BinaryServer::start_with_config("127.0.0.1:0", cdc_svc.client(), Arc::clone(&stop), bcfg)
             .unwrap();
 
-    let mut adm = BinaryClient::connect_tls(bsrv.local_addr(), "localhost", Arc::clone(&cli_tls))
-        .unwrap();
+    let mut adm =
+        BinaryClient::connect_tls(bsrv.local_addr(), "localhost", Arc::clone(&cli_tls)).unwrap();
     adm.authenticate("adm-tok").unwrap();
     adm.register_ledger(1, Currency::IDR).unwrap();
     let target_lsn = adm.metrics().unwrap().last_lsn;
@@ -1222,12 +1287,14 @@ fn test_cdc_ha_failover_discovery_and_advisory_locked_init_schema() {
     let stop = Arc::new(AtomicBool::new(false));
     let mut bcfg0 = BinaryServerConfig::default();
     bcfg0.auth = auth.clone();
-    let srv0 = BinaryServer::start_with_config("127.0.0.1:0", svc0.client(), Arc::clone(&stop), bcfg0)
-        .unwrap();
+    let srv0 =
+        BinaryServer::start_with_config("127.0.0.1:0", svc0.client(), Arc::clone(&stop), bcfg0)
+            .unwrap();
     let mut bcfg1 = BinaryServerConfig::default();
     bcfg1.auth = auth;
-    let srv1 = BinaryServer::start_with_config("127.0.0.1:0", svc1.client(), Arc::clone(&stop), bcfg1)
-        .unwrap();
+    let srv1 =
+        BinaryServer::start_with_config("127.0.0.1:0", svc1.client(), Arc::clone(&stop), bcfg1)
+            .unwrap();
 
     let repl_stop = Arc::new(AtomicBool::new(false));
     let repl = FollowerReplicator::start_with_auth(
@@ -1288,7 +1355,8 @@ fn test_cdc_ha_failover_discovery_and_advisory_locked_init_schema() {
 
     let dl2 = Instant::now() + Duration::from_secs(5);
     while Instant::now() < dl2
-        && (worker.last_projected_lsn() < lsn2 || svc1.client().metrics().unwrap().cdc_acked_lsn < lsn2)
+        && (worker.last_projected_lsn() < lsn2
+            || svc1.client().metrics().unwrap().cdc_acked_lsn < lsn2)
     {
         thread::sleep(Duration::from_millis(20));
     }
@@ -1338,7 +1406,8 @@ fn test_cdc_ha_failover_discovery_and_advisory_locked_init_schema() {
 
     let dl3 = Instant::now() + Duration::from_secs(6);
     while Instant::now() < dl3
-        && (worker.last_projected_lsn() < lsn3 || svc0.client().metrics().unwrap().cdc_acked_lsn < lsn3)
+        && (worker.last_projected_lsn() < lsn3
+            || svc0.client().metrics().unwrap().cdc_acked_lsn < lsn3)
     {
         thread::sleep(Duration::from_millis(25));
     }
@@ -1369,4 +1438,3 @@ fn test_cdc_ha_failover_discovery_and_advisory_locked_init_schema() {
 //    `ColdStore::rollback_flushed_table`, and Hybrid CDC Evicted `POST_PENDING`
 //    Retry With Omitted Zeros + Exact Settled Amount (Snapshot v5)
 // ============================================================================
-

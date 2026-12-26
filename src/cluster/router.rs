@@ -105,7 +105,9 @@ impl RouterServer {
 
         // Immediate startup recovery for any interrupted bucket migration or 2PC transfer
         if let Err(e) = cluster.recover_all() {
-            eprintln!("[anvil-router] startup recovery incomplete (fenced buckets stay blocked): {e}");
+            eprintln!(
+                "[anvil-router] startup recovery incomplete (fenced buckets stay blocked): {e}"
+            );
         }
 
         let active_conns = Arc::new(AtomicUsize::new(0));
@@ -266,7 +268,12 @@ fn read_line_bounded<R: BufRead>(
         let avail = match reader.fill_buf() {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 return if is_request_line && buf.is_empty() {
                     Err(LineReadErr::Eof)
                 } else {
@@ -328,7 +335,13 @@ fn handle_router_connection(
     while !stop.load(Ordering::Relaxed) {
         let req_deadline = Instant::now() + cfg.request_deadline;
         reader.get_mut().set_read_deadline(Some(req_deadline));
-        match read_line_bounded(&mut reader, &mut line_buf, MAX_HEADER_BYTES, req_deadline, true) {
+        match read_line_bounded(
+            &mut reader,
+            &mut line_buf,
+            MAX_HEADER_BYTES,
+            req_deadline,
+            true,
+        ) {
             Ok(()) => {}
             Err(LineReadErr::Eof) | Err(LineReadErr::Io) => break,
             Err(LineReadErr::Timeout) => {
@@ -369,7 +382,9 @@ fn handle_router_connection(
         // Reject empty request lines (prevents infinite `\r\n` Slowloris pinning, R2-P1-12)
         // and reject embedded bare `\r` or CTL bytes (R2-P2-05).
         if req_line.is_empty()
-            || req_line.bytes().any(|b| b == b'\r' || b < 0x20 || b == 0x7F)
+            || req_line
+                .bytes()
+                .any(|b| b == b'\r' || b < 0x20 || b == 0x7F)
         {
             let _ = write_http_response(
                 reader.get_mut(),
@@ -509,7 +524,10 @@ fn handle_router_connection(
             break;
         }
 
-        let path = target.split_once('?').map(|(p, _)| p).unwrap_or(target.as_str());
+        let path = target
+            .split_once('?')
+            .map(|(p, _)| p)
+            .unwrap_or(target.as_str());
         if path.contains("//") || path.contains("..") {
             let (st, j) = error_response(BankError::new(
                 ErrorCode::InvalidInput,
@@ -750,7 +768,9 @@ fn route_request(
                 )?,
                 kyc_tier: KycTier::from_str(v.get_opt_str("kyc_tier")?.unwrap_or("FULL"))?,
                 name: FixedStr::from_str_trunc(v.get_str("name")?),
-                external_ref: FixedStr::from_str_trunc(v.get_opt_str("external_ref")?.unwrap_or("")),
+                external_ref: FixedStr::from_str_trunc(
+                    v.get_opt_str("external_ref")?.unwrap_or(""),
+                ),
                 daily_debit_limit: v.get_opt_u128("daily_debit_limit")?.unwrap_or(0),
             };
             let c = cluster.create_customer(&input)?;
@@ -858,7 +878,10 @@ fn route_request(
                 cluster.create_account_with_origin(&input, origin)?
             };
             let shard_id = explicit_shard.unwrap_or_else(|| cluster.shard_of(acct.id));
-            Ok((201, encode_account_json(&acct, shard_id, cluster.bucket_of(acct.id))?))
+            Ok((
+                201,
+                encode_account_json(&acct, shard_id, cluster.bucket_of(acct.id))?,
+            ))
         }
 
         ("POST", "/v1/transfers") => {
@@ -1143,7 +1166,10 @@ fn route_request(
                 .parse()
                 .map_err(|_| BankError::new(ErrorCode::InvalidInput, "invalid account id"))?;
             let (acct, shard_id) = cluster.get_account_with_shard(id)?;
-            Ok((200, encode_account_json(&acct, shard_id, cluster.bucket_of(id))?))
+            Ok((
+                200,
+                encode_account_json(&acct, shard_id, cluster.bucket_of(id))?,
+            ))
         }
 
         _ => Err(BankError::new(
@@ -1167,11 +1193,7 @@ fn parse_body_json(body: &[u8]) -> BankResult<JsonValue> {
     parse_json(s)
 }
 
-fn encode_account_json(
-    acct: &Account,
-    shard_id: usize,
-    bucket: Option<u16>,
-) -> BankResult<String> {
+fn encode_account_json(acct: &Account, shard_id: usize, bucket: Option<u16>) -> BankResult<String> {
     let mut j = JsonWriter::new();
     j.push_char('{');
     j.kv_u128_str("id", acct.id, false);

@@ -30,7 +30,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn tmp_dir(tag: &str) -> PathBuf {
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let p = std::env::temp_dir().join(format!("anvil_hybrid_{tag}_{ts}"));
     let _ = fs::remove_dir_all(&p);
     p
@@ -280,7 +283,14 @@ fn handle_mock_pg_conn(
                 let s5 = cnt.to_string();
                 pg_send_data_row(
                     &mut stream,
-                    &[Some(&s0), Some(&s1), Some(&s2), Some(&s3), Some(&s4), Some(&s5)],
+                    &[
+                        Some(&s0),
+                        Some(&s1),
+                        Some(&s2),
+                        Some(&s3),
+                        Some(&s4),
+                        Some(&s5),
+                    ],
                 );
             }
         } else if sql.starts_with("SELECT 1, NULL") {
@@ -369,7 +379,12 @@ fn test_hybrid_cdc_end_to_end_eviction_wal_guard_ryow_and_reconcile() {
     let mut cli = BinaryClient::connect(anvil_addr).unwrap();
     cli.register_ledger(1, Currency::IDR).unwrap();
     for (id, ty, flags, name) in [
-        (1001, AccountType::Asset, AccountFlags::IS_SYSTEM_GL, "VAULT"),
+        (
+            1001,
+            AccountType::Asset,
+            AccountFlags::IS_SYSTEM_GL,
+            "VAULT",
+        ),
         (
             2001,
             AccountType::Liability,
@@ -444,7 +459,12 @@ fn test_hybrid_cdc_end_to_end_eviction_wal_guard_ryow_and_reconcile() {
                 memo: FixedStr::from_str_trunc("Hybrid tx"),
             });
         }
-        assert!(cli.submit_transfers(&batch).unwrap().iter().all(|o| o.is_ok()));
+        assert!(
+            cli.submit_transfers(&batch)
+                .unwrap()
+                .iter()
+                .all(|o| o.is_ok())
+        );
     }
 
     // Snapshot & attempt WAL prune WHILE PostgreSQL CDC has NOT acked yet (cdc_acked_lsn == 0):
@@ -468,8 +488,16 @@ fn test_hybrid_cdc_end_to_end_eviction_wal_guard_ryow_and_reconcile() {
     .unwrap();
     let pg_sink = PostgresSink::connect(pg_cfg.clone()).unwrap();
     let cdc_stop = Arc::new(AtomicBool::new(false));
-    let worker = CdcWorker::start(0, 9001, anvil_addr, pg_sink, true, 64, Arc::clone(&cdc_stop))
-        .unwrap();
+    let worker = CdcWorker::start(
+        0,
+        9001,
+        anvil_addr,
+        pg_sink,
+        true,
+        64,
+        Arc::clone(&cdc_stop),
+    )
+    .unwrap();
 
     // Wait for CdcWorker to stream ALL frames, commit atomically to PG, and ACK `cdc_acked_lsn`!
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -492,14 +520,23 @@ fn test_hybrid_cdc_end_to_end_eviction_wal_guard_ryow_and_reconcile() {
 
     // Now that PostgreSQL durably ACKed all LSNs, WAL pruning MUST safely reclaim old segments!
     let pruned = cli.prune_wal().unwrap();
-    assert!(pruned >= 1, "expected superseded WAL segments to be pruned after CDC ACK");
+    assert!(
+        pruned >= 1,
+        "expected superseded WAL segments to be pruned after CDC ACK"
+    );
 
     // Verify PostgreSQL received valid atomic BEGIN..COMMIT SQL batches + schema DDL!
     {
         let st = pg_srv.state.lock().unwrap();
         assert_eq!(st.checkpoint_lsn, m_before.last_lsn);
-        assert!(st.executed_sql.iter().any(|s| s.contains("CREATE TABLE IF NOT EXISTS anvil_transfers")));
-        assert!(st.executed_sql.iter().any(|s| s.contains("BEGIN;") && s.contains("INSERT INTO anvil_transfers") && s.contains("COMMIT;")));
+        assert!(
+            st.executed_sql
+                .iter()
+                .any(|s| s.contains("CREATE TABLE IF NOT EXISTS anvil_transfers"))
+        );
+        assert!(st.executed_sql.iter().any(|s| s.contains("BEGIN;")
+            && s.contains("INSERT INTO anvil_transfers")
+            && s.contains("COMMIT;")));
     }
 
     // Test Cross-System EOD Reconciliation (`reconcile_anvil_with_postgres`)!
@@ -552,7 +589,9 @@ fn test_hybrid_cdc_end_to_end_eviction_wal_guard_ryow_and_reconcile() {
     .unwrap();
 
     // Fetch ONLY hot transfers with `lsn > pg_cutoff_lsn` from Anvil Hot Core
-    let hot_tail = cli.get_hot_transfers_after_lsn(2002, pg_cutoff_lsn).unwrap();
+    let hot_tail = cli
+        .get_hot_transfers_after_lsn(2002, pg_cutoff_lsn)
+        .unwrap();
     assert_eq!(hot_tail.len(), 1);
     assert_eq!(hot_tail[0].id, 5_001);
 
@@ -576,8 +615,8 @@ fn test_hybrid_cdc_end_to_end_eviction_wal_guard_ryow_and_reconcile() {
         })
         .collect();
     let bob = cli.get_account(2002).unwrap();
-    let stmt = build_hybrid_ryow_statement(&bob, Currency::IDR, pg_hist, hot_tail, 0, u64::MAX)
-        .unwrap();
+    let stmt =
+        build_hybrid_ryow_statement(&bob, Currency::IDR, pg_hist, hot_tail, 0, u64::MAX).unwrap();
     // 250 * 100 + 7_777 = 32_777 == exact real-time Bob posted balance!
     assert_eq!(bob.posted_balance().unwrap(), 32_777);
     assert_eq!(stmt.closing_balance, 32_777);
@@ -595,7 +634,14 @@ fn test_hybrid_cdc_end_to_end_eviction_wal_guard_ryow_and_reconcile() {
     assert_eq!(rm.cdc_acked_lsn, pre_reboot.cdc_acked_lsn);
     assert_eq!(rm.evicted_through_lsn, pre_reboot.evicted_through_lsn);
     assert_eq!(rm.evicted_transfer_count, pre_reboot.evicted_transfer_count);
-    assert_eq!(reopened.get_account(2002).unwrap().posted_balance().unwrap(), 32_777);
+    assert_eq!(
+        reopened
+            .get_account(2002)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        32_777
+    );
     assert!(reopened.verify_integrity().unwrap().ok);
 
     pg_srv.stop();

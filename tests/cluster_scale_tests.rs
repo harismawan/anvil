@@ -6,7 +6,10 @@
 //! 4. 2PC Coordinator crash recovery for both `Preparing` (abort) and `Committing` (commit)
 //! 5. Consolidated Global Trial Balance proving every shard balanced & ∑TransitGL == 0!
 
+#![allow(clippy::inconsistent_digit_grouping)]
+
 use anvil::cluster::shard::{CoordTxRecord, CoordTxState, CoordinatorLog};
+
 use anvil::{
     AccountFlags, AccountType, BankService, BinaryServer, CoreBankEngine, CreateAccountInput,
     Currency, EngineConfig, ErrorCode, FixedStr, FollowerReplicator, NodeRole, ReplicationPolicy,
@@ -21,7 +24,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn tmp_dir(tag: &str) -> PathBuf {
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let p = std::env::temp_dir().join(format!("anvil_cluster_{tag}_{ts}"));
     let _ = fs::remove_dir_all(&p);
     p
@@ -62,7 +68,10 @@ fn test_leader_follower_sync_quorum_replication_and_failover() {
     let r2 = FollowerReplicator::start(12, p_addr, f2_svc.client(), Arc::clone(&stop_f)).unwrap();
 
     // Followers MUST reject direct client writes with NotLeader!
-    let err = f1_svc.client().register_ledger(1, Currency::IDR).unwrap_err();
+    let err = f1_svc
+        .client()
+        .register_ledger(1, Currency::IDR)
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotLeader);
 
     // Write via Primary (blocks until quorum Follower fsyncs & ACKs!)
@@ -141,8 +150,14 @@ fn test_leader_follower_sync_quorum_replication_and_failover() {
         thread::sleep(Duration::from_millis(5));
     }
 
-    assert_eq!(f1_svc.client().metrics().unwrap().head_hash, p_metrics.head_hash);
-    assert_eq!(f2_svc.client().metrics().unwrap().head_hash, p_metrics.head_hash);
+    assert_eq!(
+        f1_svc.client().metrics().unwrap().head_hash,
+        p_metrics.head_hash
+    );
+    assert_eq!(
+        f2_svc.client().metrics().unwrap().head_hash,
+        p_metrics.head_hash
+    );
     // Read-replica offload query on Follower 2!
     assert_eq!(
         f2_svc
@@ -211,7 +226,10 @@ fn test_leader_follower_sync_quorum_replication_and_failover() {
     }
 
     // Follower 2 seamlessly continued the unbroken SHA-256 chain from the new Primary!
-    assert_eq!(f2_svc.client().metrics().unwrap().head_hash, new_p_metrics.head_hash);
+    assert_eq!(
+        f2_svc.client().metrics().unwrap().head_hash,
+        new_p_metrics.head_hash
+    );
     assert_eq!(f2_svc.client().metrics().unwrap().term, 2);
     assert_eq!(
         f2_svc
@@ -256,9 +274,13 @@ fn test_horizontal_sharding_2pc_commit_abort_and_coordinator_crash_recovery() {
 
     let coord_dir = tmp_dir("coord_2pc");
     let endpoints: Vec<ShardEndpoint> = addrs.iter().copied().map(ShardEndpoint::remote).collect();
-    let cluster =
-        ShardedCluster::new(endpoints, ShardStrategy::Modulo, Some(coord_dir.clone()), true)
-            .unwrap();
+    let cluster = ShardedCluster::new(
+        endpoints,
+        ShardStrategy::Modulo,
+        Some(coord_dir.clone()),
+        true,
+    )
+    .unwrap();
     cluster.register_ledger(1, Currency::IDR).unwrap();
 
     // Provision a local Vault GL on each shard + accounts across all 3 shards:
@@ -285,9 +307,21 @@ fn test_horizontal_sharding_2pc_commit_abort_and_coordinator_crash_recovery() {
     }
 
     for (aid, flags, name) in [
-        (300u128, AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS, "SHARD0_A"),
-        (303u128, AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS, "SHARD0_B"),
-        (301u128, AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS, "SHARD1_C"),
+        (
+            300u128,
+            AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS,
+            "SHARD0_A",
+        ),
+        (
+            303u128,
+            AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS,
+            "SHARD0_B",
+        ),
+        (
+            301u128,
+            AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS,
+            "SHARD1_C",
+        ),
         (
             302u128,
             AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS.union(AccountFlags::FROZEN),
@@ -369,8 +403,14 @@ fn test_horizontal_sharding_2pc_commit_abort_and_coordinator_crash_recovery() {
             ..
         }
     ));
-    assert_eq!(cluster.get_account(300).unwrap().posted_balance().unwrap(), 65_000);
-    assert_eq!(cluster.get_account(301).unwrap().posted_balance().unwrap(), 25_000);
+    assert_eq!(
+        cluster.get_account(300).unwrap().posted_balance().unwrap(),
+        65_000
+    );
+    assert_eq!(
+        cluster.get_account(301).unwrap().posted_balance().unwrap(),
+        25_000
+    );
 
     // 3. Cross-Shard 2PC ABORT: Debit Shard 0 succeeds Phase 1, Credit Shard 2 FAILS (FROZEN!)
     //    -> MUST roll back Shard 0 pending hold atomically with ZERO leaked holds!
@@ -388,7 +428,10 @@ fn test_horizontal_sharding_2pc_commit_abort_and_coordinator_crash_recovery() {
             memo: FixedStr::from_str_trunc("Must Abort Frozen"),
         })
         .unwrap();
-    assert!(matches!(x_abort, ShardedTransferResult::CrossShardAborted { .. }));
+    assert!(matches!(
+        x_abort,
+        ShardedTransferResult::CrossShardAborted { .. }
+    ));
     let acct300 = cluster.get_account(300).unwrap();
     assert_eq!(acct300.posted_balance().unwrap(), 65_000);
     assert_eq!(acct300.balances.debits_pending, 0); // Hold was cleanly voided!
@@ -479,9 +522,13 @@ fn test_horizontal_sharding_2pc_commit_abort_and_coordinator_crash_recovery() {
 
     // Restart coordinator & execute crash recovery!
     let endpoints2: Vec<ShardEndpoint> = addrs.iter().copied().map(ShardEndpoint::remote).collect();
-    let recovered_cluster =
-        ShardedCluster::new(endpoints2, ShardStrategy::Modulo, Some(coord_dir.clone()), true)
-            .unwrap();
+    let recovered_cluster = ShardedCluster::new(
+        endpoints2,
+        ShardStrategy::Modulo,
+        Some(coord_dir.clone()),
+        true,
+    )
+    .unwrap();
     let (rec_committed, rec_aborted) = recovered_cluster.recover_in_flight().unwrap();
     assert_eq!(rec_committed, 1); // Tx 501 committed!
     assert_eq!(rec_aborted, 1); // Tx 500 aborted!

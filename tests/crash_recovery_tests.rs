@@ -197,7 +197,8 @@ fn test_torn_tail_write_recovery() {
     // Simulate power loss mid-write: append an incomplete WAL header + partial garbage
     let wal_path = dir.join("wal-00000001.log");
     let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
-    f.write_all(b"AWAL\x01\x07\x00\x00partial_torn_bytes").unwrap();
+    f.write_all(b"AWAL\x01\x07\x00\x00partial_torn_bytes")
+        .unwrap();
     f.sync_all().unwrap();
     drop(f);
 

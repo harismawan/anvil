@@ -19,8 +19,8 @@ use crate::hash::{FastMap, Sha256, crc32c, crc32c_update};
 use crate::protocol::NetEndpoint;
 use crate::protocol::binary::BinaryClient;
 use crate::storage::wal::{
-    GENESIS_HASH, MAX_RECORD_PAYLOAD_BYTES, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION,
-    WalRecordType, fsync_dir,
+    GENESIS_HASH, MAX_RECORD_PAYLOAD_BYTES, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION, WalRecordType,
+    fsync_dir,
 };
 use crate::types::Lsn;
 use std::collections::VecDeque;
@@ -1043,14 +1043,14 @@ impl FollowerReplicator {
                         };
                         match connected {
                             Ok(mut c) => {
-                                if let Some(ref tok) = auth_token {
-                                    if let Err(e) = c.authenticate(tok) {
-                                        eprintln!(
-                                            "[anvil-repl-{replica_id}] auth failed against {target_ep}: {e}"
-                                        );
-                                        thread::sleep(Duration::from_millis(200));
-                                        continue;
-                                    }
+                                if let Some(ref tok) = auth_token
+                                    && let Err(e) = c.authenticate(tok)
+                                {
+                                    eprintln!(
+                                        "[anvil-repl-{replica_id}] auth failed against {target_ep}: {e}"
+                                    );
+                                    thread::sleep(Duration::from_millis(200));
+                                    continue;
                                 }
                                 connected_ep = Some(target_ep);
                                 conn = Some(c);
@@ -1065,24 +1065,23 @@ impl FollowerReplicator {
                     let client = conn.as_mut().unwrap();
                     match client.fetch_wal_frames(replica_id, local_lsn, local_lsn, 256, 50) {
                         Ok((leader_term, frames)) => {
-                            if !frames.is_empty() || leader_term > local_term {
-                                if let Err(err) =
+                            if (!frames.is_empty() || leader_term > local_term)
+                                && let Err(err) =
                                     local_bank.apply_replicated_frames(leader_term, frames)
-                                {
-                                    match err.code {
-                                        ErrorCode::CorruptRecord
-                                        | ErrorCode::ChecksumMismatch
-                                        | ErrorCode::HashChainBroken
-                                        | ErrorCode::StorageIo
-                                        | ErrorCode::EngineShuttingDown => {
-                                            eprintln!(
-                                                "[anvil-repl-{replica_id}] fatal replay error (halting follower): {err}"
-                                            );
-                                            break;
-                                        }
-                                        _ => {
-                                            thread::sleep(Duration::from_millis(20));
-                                        }
+                            {
+                                match err.code {
+                                    ErrorCode::CorruptRecord
+                                    | ErrorCode::ChecksumMismatch
+                                    | ErrorCode::HashChainBroken
+                                    | ErrorCode::StorageIo
+                                    | ErrorCode::EngineShuttingDown => {
+                                        eprintln!(
+                                            "[anvil-repl-{replica_id}] fatal replay error (halting follower): {err}"
+                                        );
+                                        break;
+                                    }
+                                    _ => {
+                                        thread::sleep(Duration::from_millis(20));
                                     }
                                 }
                             }

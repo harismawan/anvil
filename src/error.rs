@@ -195,9 +195,7 @@ impl ErrorCode {
 
             Self::Unauthorized => 401,
 
-            Self::Forbidden
-            | Self::ReservedSystemCode
-            | Self::ReservedSystemAccount => 403,
+            Self::Forbidden | Self::ReservedSystemCode | Self::ReservedSystemAccount => 403,
 
             Self::CustomerNotFound
             | Self::ProductNotFound
@@ -281,7 +279,13 @@ impl BankError {
 
 impl fmt::Display for BankError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{:?}({})] {}", self.code, self.code.as_u16(), self.message)
+        write!(
+            f,
+            "[{:?}({})] {}",
+            self.code,
+            self.code.as_u16(),
+            self.message
+        )
     }
 }
 

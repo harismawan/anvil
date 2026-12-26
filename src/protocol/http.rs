@@ -4,7 +4,9 @@
 //! JSON encoding, and full retail core banking endpoints (`/v1/...`).
 
 use crate::domain::account::{Account, AccountFlags, AccountType, CreateAccountInput};
-use crate::domain::customer::{CreateCustomerInput, Customer, CustomerStatus, CustomerType, KycTier};
+use crate::domain::customer::{
+    CreateCustomerInput, Customer, CustomerStatus, CustomerType, KycTier,
+};
 use crate::domain::eod::{EodOptions, EodReport, TrialBalanceReport};
 use crate::domain::interest::LoanAmortizationSchedule;
 use crate::domain::product::{CreateProductInput, DayCountConvention, Product, ProductCategory};
@@ -206,13 +208,8 @@ fn handle_http_connection(
             Ok(None) => break,
             Err(HttpParseError::Status(status, err)) => {
                 let body = error_json(&err);
-                let _ = write_http_response(
-                    reader.get_mut(),
-                    status,
-                    &body,
-                    false,
-                    cfg.write_timeout,
-                );
+                let _ =
+                    write_http_response(reader.get_mut(), status, &body, false, cfg.write_timeout);
                 break;
             }
         };
@@ -269,7 +266,10 @@ fn read_line_bounded<R: BufRead>(
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
-                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
             {
                 if is_request_line && out.is_empty() {
                     return Ok(None);
@@ -287,10 +287,7 @@ fn read_line_bounded<R: BufRead>(
             if out.len() + take_len > max_bytes {
                 return Err(HttpParseError::Status(
                     431,
-                    BankError::new(
-                        ErrorCode::ProtocolError,
-                        "HTTP header exceeds 64 KiB limit",
-                    ),
+                    BankError::new(ErrorCode::ProtocolError, "HTTP header exceeds 64 KiB limit"),
                 ));
             }
             out.extend_from_slice(&avail[..take_len]);
@@ -302,10 +299,7 @@ fn read_line_bounded<R: BufRead>(
         if out.len() + take_len > max_bytes {
             return Err(HttpParseError::Status(
                 431,
-                BankError::new(
-                    ErrorCode::ProtocolError,
-                    "HTTP header exceeds 64 KiB limit",
-                ),
+                BankError::new(ErrorCode::ProtocolError, "HTTP header exceeds 64 KiB limit"),
             ));
         }
         out.extend_from_slice(avail);
@@ -374,7 +368,11 @@ fn read_http_request_inner(
         .or_else(|| req_line_str.strip_suffix('\n'))
         .unwrap_or(req_line_str);
     // Strict RFC 9112 request-line check: reject trailing double CR, bare `\r`, or CTL bytes (N-P2-08)!
-    if req_line.is_empty() || req_line.bytes().any(|b| b == b'\r' || b < 0x20 || b == 0x7F) {
+    if req_line.is_empty()
+        || req_line
+            .bytes()
+            .any(|b| b == b'\r' || b < 0x20 || b == 0x7F)
+    {
         return Err(HttpParseError::Status(
             400,
             BankError::new(ErrorCode::ProtocolError, "malformed HTTP/1.1 request line"),
@@ -460,7 +458,10 @@ fn read_http_request_inner(
         let Some((raw_k, raw_v)) = trimmed.split_once(':') else {
             return Err(HttpParseError::Status(
                 400,
-                BankError::new(ErrorCode::ProtocolError, "malformed HTTP header missing ':'"),
+                BankError::new(
+                    ErrorCode::ProtocolError,
+                    "malformed HTTP header missing ':'",
+                ),
             ));
         };
         if !is_valid_http_header_name(raw_k) {
@@ -572,8 +573,10 @@ fn read_http_request_inner(
     // Incremental body read: NEVER pre-allocates 8 MiB before bytes arrive (N-03)!
     let body = if cl > 0 {
         read_exact_incremental(reader, cl, deadline).map_err(|e| {
-            let status = if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
-            {
+            let status = if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
                 408
             } else {
                 400
@@ -637,9 +640,8 @@ fn write_http_response(
 }
 
 fn parse_body_json(req: &HttpRequest) -> BankResult<JsonValue> {
-    let s = std::str::from_utf8(&req.body).map_err(|_| {
-        BankError::new(ErrorCode::InvalidInput, "request body must be valid UTF-8")
-    })?;
+    let s = std::str::from_utf8(&req.body)
+        .map_err(|_| BankError::new(ErrorCode::InvalidInput, "request body must be valid UTF-8"))?;
     parse_json(s)
 }
 
@@ -687,7 +689,10 @@ fn route_request(
             let code = v.get_str("currency")?;
             let currency = if let Some(num) = v.get_opt_u128("numeric")? {
                 let num_u16 = u16::try_from(num).map_err(|_| {
-                    BankError::new(ErrorCode::InvalidInput, "currency numeric code overflows u16")
+                    BankError::new(
+                        ErrorCode::InvalidInput,
+                        "currency numeric code overflows u16",
+                    )
                 })?;
                 let dec = v.get_u8_or("decimals", 2)?;
                 Currency::new(code, num_u16, dec)?
@@ -741,7 +746,10 @@ fn route_request(
         ("GET", ["v1", "customers", id_str]) => {
             let id = parse_path_u128(id_str)?;
             let c = bank.get_customer(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::CustomerNotFound, format!("customer {id} not found"))
+                BankError::new(
+                    ErrorCode::CustomerNotFound,
+                    format!("customer {id} not found"),
+                )
             })?;
             Ok((200, customer_to_json(&c)))
         }
@@ -802,10 +810,16 @@ fn route_request(
         }
         ("GET", ["v1", "products", id_str]) => {
             let id: u32 = id_str.parse().map_err(|_| {
-                BankError::new(ErrorCode::InvalidInput, format!("invalid product id '{id_str}'"))
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid product id '{id_str}'"),
+                )
             })?;
             let p = bank.get_product(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::ProductNotFound, format!("product {id} not found"))
+                BankError::new(
+                    ErrorCode::ProductNotFound,
+                    format!("product {id} not found"),
+                )
             })?;
             Ok((200, product_to_json(&p)))
         }
@@ -814,15 +828,24 @@ fn route_request(
             let product_id = v.get_u32_or("product_id", 0)?;
             let (default_type, default_flags) = if product_id != 0 {
                 if let Some(p) = bank.get_product(product_id)? {
-                    (p.category.default_account_type(), p.category.default_account_flags())
+                    (
+                        p.category.default_account_type(),
+                        p.category.default_account_flags(),
+                    )
                 } else {
-                    (AccountType::Liability, AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
+                    (
+                        AccountType::Liability,
+                        AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS,
+                    )
                 }
             } else if is_admin_caller {
                 (AccountType::Asset, AccountFlags::NONE)
             } else {
                 // Safe non-admin default matches R3-P0-01 client deposit account policy
-                (AccountType::Liability, AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
+                (
+                    AccountType::Liability,
+                    AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS,
+                )
             };
 
             let account_type = match v.get_opt_str("account_type")? {
@@ -863,7 +886,10 @@ fn route_request(
         ("GET", ["v1", "accounts", id_str]) => {
             let id = parse_path_u128(id_str)?;
             let a = bank.get_account(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::AccountNotFound, format!("account {id} not found"))
+                BankError::new(
+                    ErrorCode::AccountNotFound,
+                    format!("account {id} not found"),
+                )
             })?;
             Ok((200, account_to_json(&a)?))
         }
@@ -928,7 +954,10 @@ fn route_request(
         ("GET", ["v1", "transfers", id_str]) => {
             let id = parse_path_u128(id_str)?;
             let tx = bank.get_transfer(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::TransferNotFound, format!("transfer {id} not found"))
+                BankError::new(
+                    ErrorCode::TransferNotFound,
+                    format!("transfer {id} not found"),
+                )
             })?;
             Ok((200, transfer_to_json(&tx)))
         }
@@ -1060,7 +1089,15 @@ fn route_request(
             let m = bank.metrics()?;
             let mut w = JsonWriter::new();
             w.push_char('{');
-            w.kv_str("role", if m.role_is_primary { "PRIMARY" } else { "FOLLOWER" }, false);
+            w.kv_str(
+                "role",
+                if m.role_is_primary {
+                    "PRIMARY"
+                } else {
+                    "FOLLOWER"
+                },
+                false,
+            );
             w.kv_u64("term", m.term, true);
             w.kv_u64("last_lsn", m.last_lsn, true);
             w.push_key("replicas", true);
@@ -1087,7 +1124,10 @@ fn route_request(
 
 fn parse_path_u128(s: &str) -> BankResult<u128> {
     s.parse::<u128>().map_err(|_| {
-        BankError::new(ErrorCode::InvalidInput, format!("invalid u128 path id '{s}'"))
+        BankError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid u128 path id '{s}'"),
+        )
     })
 }
 
@@ -1369,7 +1409,11 @@ fn eod_report_to_json(r: &EodReport) -> String {
     w.kv_u64("expired_pending_count", r.expired_pending_count, true);
     w.kv_u64("accrued_accounts_count", r.accrued_accounts_count, true);
     w.kv_u128_str("total_accrued_nano", r.total_accrued_nano, true);
-    w.kv_u64("capitalized_transfers_count", r.capitalized_transfers_count, true);
+    w.kv_u64(
+        "capitalized_transfers_count",
+        r.capitalized_transfers_count,
+        true,
+    );
     w.kv_u128_str("total_capitalized_amount", r.total_capitalized_amount, true);
     w.kv_u64("maintenance_fees_count", r.maintenance_fees_count, true);
     w.kv_u128_str("total_maintenance_fees", r.total_maintenance_fees, true);
@@ -1401,7 +1445,15 @@ fn metrics_to_json(m: &EngineMetrics) -> String {
     w.push_char('{');
     w.kv_u64("last_lsn", m.last_lsn, false);
     w.kv_str("head_hash", &hex_encode(&m.head_hash), true);
-    w.kv_str("role", if m.role_is_primary { "PRIMARY" } else { "FOLLOWER" }, true);
+    w.kv_str(
+        "role",
+        if m.role_is_primary {
+            "PRIMARY"
+        } else {
+            "FOLLOWER"
+        },
+        true,
+    );
     w.kv_u64("term", m.term, true);
     w.kv_u64("ledger_count", m.ledger_count, true);
     w.kv_u64("customer_count", m.customer_count, true);

@@ -167,6 +167,7 @@ pub fn acquire_dir_lock(dir: &Path) -> BankResult<File> {
     let lock_path = dir.join("LOCK");
     let lock_file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)?;
@@ -287,7 +288,10 @@ impl Wal {
                 if lsn == 0 {
                     return Err(BankError::new(
                         ErrorCode::CorruptRecord,
-                        format!("invalid WAL LSN 0 in '{}' at offset {offset}", seg_path.display()),
+                        format!(
+                            "invalid WAL LSN 0 in '{}' at offset {offset}",
+                            seg_path.display()
+                        ),
                     ));
                 }
                 let timestamp_ns = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
@@ -350,7 +354,10 @@ impl Wal {
                 if lsn == 1 && prev_hash != GENESIS_HASH {
                     return Err(BankError::new(
                         ErrorCode::HashChainBroken,
-                        format!("WAL LSN 1 does not chain from GENESIS_HASH in '{}'", seg_path.display()),
+                        format!(
+                            "WAL LSN 1 does not chain from GENESIS_HASH in '{}'",
+                            seg_path.display()
+                        ),
                     ));
                 }
                 if let (Some(p_lsn), Some(p_hash)) = (prev_seen_lsn, prev_seen_hash) {
@@ -459,6 +466,7 @@ impl Wal {
 
         let mut active_file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&active_path)?;
@@ -553,7 +561,10 @@ impl Wal {
                 ));
             }
             next_lsn = next_lsn.checked_add(1).ok_or_else(|| {
-                BankError::new(ErrorCode::ArithmeticOverflow, "WAL LSN exhausted (u64::MAX)")
+                BankError::new(
+                    ErrorCode::ArithmeticOverflow,
+                    "WAL LSN exhausted (u64::MAX)",
+                )
             })?;
             let mut hdr = [0u8; WAL_HEADER_SIZE];
             hdr[0..4].copy_from_slice(&WAL_MAGIC);
@@ -595,7 +606,8 @@ impl Wal {
     fn push_repl_ring(&mut self, lsn: Lsn, frame: Vec<u8>) {
         let flen = frame.len();
         while self.repl_ring.len() >= REPLICATION_RING_CAPACITY
-            || (self.repl_ring_bytes + flen > REPLICATION_RING_MAX_BYTES && !self.repl_ring.is_empty())
+            || (self.repl_ring_bytes + flen > REPLICATION_RING_MAX_BYTES
+                && !self.repl_ring.is_empty())
         {
             if let Some((_, old)) = self.repl_ring.pop_front() {
                 self.repl_ring_bytes = self.repl_ring_bytes.saturating_sub(old.len());
@@ -612,7 +624,10 @@ impl Wal {
     fn write_and_sync_buf(&mut self) -> BankResult<()> {
         if let Err(write_err) = self.active_file.write_all(&self.write_buf) {
             let rewind_ok = self.active_file.set_len(self.active_size).is_ok()
-                && self.active_file.seek(SeekFrom::Start(self.active_size)).is_ok()
+                && self
+                    .active_file
+                    .seek(SeekFrom::Start(self.active_size))
+                    .is_ok()
                 && self.active_file.sync_all().is_ok();
             if !rewind_ok {
                 self.poisoned = true;
@@ -657,7 +672,10 @@ impl Wal {
             return Ok(Vec::new());
         }
         let wanted = after_lsn.checked_add(1).ok_or_else(|| {
-            BankError::new(ErrorCode::ArithmeticOverflow, "WAL LSN overflow in read_raw_frames_after")
+            BankError::new(
+                ErrorCode::ArithmeticOverflow,
+                "WAL LSN overflow in read_raw_frames_after",
+            )
         })?;
 
         // Fast path: serve directly from hot replication ring buffer (zero disk I/O)
@@ -849,7 +867,10 @@ impl Wal {
 
         for frame in raw_frames {
             next_lsn = next_lsn.checked_add(1).ok_or_else(|| {
-                BankError::new(ErrorCode::ArithmeticOverflow, "WAL LSN exhausted (u64::MAX)")
+                BankError::new(
+                    ErrorCode::ArithmeticOverflow,
+                    "WAL LSN exhausted (u64::MAX)",
+                )
             })?;
             if frame.len() < WAL_HEADER_SIZE {
                 return Err(BankError::new(
@@ -885,9 +906,7 @@ impl Wal {
             if lsn != next_lsn {
                 return Err(BankError::new(
                     ErrorCode::HashChainBroken,
-                    format!(
-                        "replicated WAL LSN mismatch: expected {next_lsn}, got {lsn}"
-                    ),
+                    format!("replicated WAL LSN mismatch: expected {next_lsn}, got {lsn}"),
                 ));
             }
 
@@ -1066,14 +1085,20 @@ impl Wal {
                 if remaining < WAL_HEADER_SIZE {
                     return Err(BankError::new(
                         ErrorCode::CorruptRecord,
-                        format!("truncated WAL header in '{}' at offset {offset}", seg_path.display()),
+                        format!(
+                            "truncated WAL header in '{}' at offset {offset}",
+                            seg_path.display()
+                        ),
                     ));
                 }
                 let hdr = &raw[offset..offset + WAL_HEADER_SIZE];
                 if hdr[0..4] != WAL_MAGIC || hdr[4] != WAL_VERSION {
                     return Err(BankError::new(
                         ErrorCode::CorruptRecord,
-                        format!("corrupt WAL magic/version in '{}' at offset {offset}", seg_path.display()),
+                        format!(
+                            "corrupt WAL magic/version in '{}' at offset {offset}",
+                            seg_path.display()
+                        ),
                     ));
                 }
                 let _ = WalRecordType::from_u8(hdr[5])?;
@@ -1119,16 +1144,19 @@ impl Wal {
                 if lsn == 1 && prev_hash != GENESIS_HASH {
                     return Err(BankError::new(
                         ErrorCode::HashChainBroken,
-                        format!("LSN 1 prev_hash != GENESIS_HASH in '{}'", seg_path.display()),
+                        format!(
+                            "LSN 1 prev_hash != GENESIS_HASH in '{}'",
+                            seg_path.display()
+                        ),
                     ));
                 }
-                if let (Some(p_lsn), Some(p_hash)) = (prev_seen_lsn, prev_seen_hash) {
-                    if p_lsn.checked_add(1) != Some(lsn) || prev_hash != p_hash {
-                        return Err(BankError::new(
-                            ErrorCode::HashChainBroken,
-                            format!("pre-anchor hash chain broken at LSN {lsn}"),
-                        ));
-                    }
+                if let (Some(p_lsn), Some(p_hash)) = (prev_seen_lsn, prev_seen_hash)
+                    && (p_lsn.checked_add(1) != Some(lsn) || prev_hash != p_hash)
+                {
+                    return Err(BankError::new(
+                        ErrorCode::HashChainBroken,
+                        format!("pre-anchor hash chain broken at LSN {lsn}"),
+                    ));
                 }
                 saw_any_frame = true;
                 prev_seen_lsn = Some(lsn);
@@ -1239,14 +1267,20 @@ fn segment_max_lsn(path: &Path) -> BankResult<Lsn> {
         if remaining < WAL_HEADER_SIZE {
             return Err(BankError::new(
                 ErrorCode::CorruptRecord,
-                format!("truncated WAL header in closed segment '{}' at {offset}", path.display()),
+                format!(
+                    "truncated WAL header in closed segment '{}' at {offset}",
+                    path.display()
+                ),
             ));
         }
         let hdr = &raw[offset..offset + WAL_HEADER_SIZE];
         if hdr[0..4] != WAL_MAGIC || hdr[4] != WAL_VERSION {
             return Err(BankError::new(
                 ErrorCode::CorruptRecord,
-                format!("corrupt magic/version in closed segment '{}' at {offset}", path.display()),
+                format!(
+                    "corrupt magic/version in closed segment '{}' at {offset}",
+                    path.display()
+                ),
             ));
         }
         let _ = WalRecordType::from_u8(hdr[5])?;
@@ -1273,23 +1307,32 @@ fn segment_max_lsn(path: &Path) -> BankResult<Lsn> {
         if payload_len > MAX_RECORD_PAYLOAD_BYTES {
             return Err(BankError::new(
                 ErrorCode::CorruptRecord,
-                format!("oversized payload_len {payload_len} in closed segment '{}'", path.display()),
+                format!(
+                    "oversized payload_len {payload_len} in closed segment '{}'",
+                    path.display()
+                ),
             ));
         }
-        let frame_len = WAL_HEADER_SIZE.checked_add(payload_len).ok_or_else(|| {
-            BankError::new(ErrorCode::CorruptRecord, "WAL frame length overflow")
-        })?;
+        let frame_len = WAL_HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or_else(|| BankError::new(ErrorCode::CorruptRecord, "WAL frame length overflow"))?;
         if remaining < frame_len {
             return Err(BankError::new(
                 ErrorCode::CorruptRecord,
-                format!("truncated payload in closed segment '{}' at LSN {lsn}", path.display()),
+                format!(
+                    "truncated payload in closed segment '{}' at LSN {lsn}",
+                    path.display()
+                ),
             ));
         }
         let payload = &raw[offset + WAL_HEADER_SIZE..offset + frame_len];
         if compute_frame_crc32c(&hdr[0..28], payload) != stored_crc {
             return Err(BankError::new(
                 ErrorCode::ChecksumMismatch,
-                format!("CRC32C mismatch in closed segment '{}' at LSN {lsn}", path.display()),
+                format!(
+                    "CRC32C mismatch in closed segment '{}' at LSN {lsn}",
+                    path.display()
+                ),
             ));
         }
         let mut prev_hash = [0u8; 32];
@@ -1301,13 +1344,19 @@ fn segment_max_lsn(path: &Path) -> BankResult<Lsn> {
         {
             return Err(BankError::new(
                 ErrorCode::HashChainBroken,
-                format!("prev_hash mismatch in closed segment '{}' at LSN {lsn}", path.display()),
+                format!(
+                    "prev_hash mismatch in closed segment '{}' at LSN {lsn}",
+                    path.display()
+                ),
             ));
         }
         if compute_record_hash(&prev_hash, &hdr[0..32], payload) != record_hash {
             return Err(BankError::new(
                 ErrorCode::HashChainBroken,
-                format!("SHA-256 mismatch in closed segment '{}' at LSN {lsn}", path.display()),
+                format!(
+                    "SHA-256 mismatch in closed segment '{}' at LSN {lsn}",
+                    path.display()
+                ),
             ));
         }
         prev_lsn = Some(lsn);

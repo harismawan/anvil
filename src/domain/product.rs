@@ -2,7 +2,9 @@
 
 use crate::domain::account::{AccountFlags, AccountType};
 use crate::error::{BankError, BankResult, ErrorCode};
-use crate::types::{AccountId, Amount, FixedStr, LedgerId, ProductId, RateBps, RatePpm, TimestampNs};
+use crate::types::{
+    AccountId, Amount, FixedStr, LedgerId, ProductId, RateBps, RatePpm, TimestampNs,
+};
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,6 +41,7 @@ impl ProductCategory {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> BankResult<Self> {
         match s.to_ascii_uppercase().as_str() {
             "SAVINGS" => Ok(Self::Savings),
@@ -123,6 +126,7 @@ impl DayCountConvention {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> BankResult<Self> {
         match s.to_ascii_uppercase().as_str() {
             "ACT_365" | "ACT365" | "ACT/365" => Ok(Self::Act365Fixed),
@@ -133,6 +137,22 @@ impl DayCountConvention {
                 format!("unknown day_count '{s}'"),
             )),
         }
+    }
+}
+
+impl std::str::FromStr for ProductCategory {
+    type Err = crate::error::BankError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str(s)
+    }
+}
+
+impl std::str::FromStr for DayCountConvention {
+    type Err = crate::error::BankError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str(s)
     }
 }
 

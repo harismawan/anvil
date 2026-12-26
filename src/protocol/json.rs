@@ -110,7 +110,10 @@ impl JsonValue {
         match self.get_opt_u128(key)? {
             None => Ok(default),
             Some(v) => u64::try_from(v).map_err(|_| {
-                BankError::new(ErrorCode::InvalidInput, format!("field '{key}' overflows u64"))
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("field '{key}' overflows u64"),
+                )
             }),
         }
     }
@@ -118,7 +121,10 @@ impl JsonValue {
     pub fn get_u32(&self, key: &str) -> BankResult<u32> {
         let v = self.get_u128(key)?;
         u32::try_from(v).map_err(|_| {
-            BankError::new(ErrorCode::InvalidInput, format!("field '{key}' overflows u32"))
+            BankError::new(
+                ErrorCode::InvalidInput,
+                format!("field '{key}' overflows u32"),
+            )
         })
     }
 
@@ -126,7 +132,10 @@ impl JsonValue {
         match self.get_opt_u128(key)? {
             None => Ok(default),
             Some(v) => u32::try_from(v).map_err(|_| {
-                BankError::new(ErrorCode::InvalidInput, format!("field '{key}' overflows u32"))
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("field '{key}' overflows u32"),
+                )
             }),
         }
     }
@@ -135,7 +144,10 @@ impl JsonValue {
         match self.get_opt_u128(key)? {
             None => Ok(default),
             Some(v) => u16::try_from(v).map_err(|_| {
-                BankError::new(ErrorCode::InvalidInput, format!("field '{key}' overflows u16"))
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("field '{key}' overflows u16"),
+                )
             }),
         }
     }
@@ -144,7 +156,10 @@ impl JsonValue {
         match self.get_opt_u128(key)? {
             None => Ok(default),
             Some(v) => u8::try_from(v).map_err(|_| {
-                BankError::new(ErrorCode::InvalidInput, format!("field '{key}' overflows u8"))
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("field '{key}' overflows u8"),
+                )
             }),
         }
     }
@@ -254,7 +269,10 @@ impl<'a> JsonParser<'a> {
             b'-' | b'0'..=b'9' => self.parse_number(),
             _ => Err(BankError::new(
                 ErrorCode::InvalidInput,
-                format!("unexpected JSON token '{}' at offset {}", b as char, self.pos),
+                format!(
+                    "unexpected JSON token '{}' at offset {}",
+                    b as char, self.pos
+                ),
             )),
         }
     }
@@ -302,7 +320,10 @@ impl<'a> JsonParser<'a> {
                 b'"' => return Ok(out),
                 b'\\' => {
                     let esc = self.peek().ok_or_else(|| {
-                        BankError::new(ErrorCode::InvalidInput, "unterminated escape in JSON string")
+                        BankError::new(
+                            ErrorCode::InvalidInput,
+                            "unterminated escape in JSON string",
+                        )
                     })?;
                     self.pos += 1;
                     match esc {
@@ -351,7 +372,10 @@ impl<'a> JsonParser<'a> {
                                 ));
                             } else {
                                 let ch = char::from_u32(code as u32).ok_or_else(|| {
-                                    BankError::new(ErrorCode::InvalidInput, "invalid unicode scalar")
+                                    BankError::new(
+                                        ErrorCode::InvalidInput,
+                                        "invalid unicode scalar",
+                                    )
                                 })?;
                                 out.push(ch);
                             }

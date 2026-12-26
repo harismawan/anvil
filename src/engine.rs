@@ -661,7 +661,9 @@ impl CoreBankEngine {
             customer_count: self.customers.len() as u64,
             product_count: self.products.len() as u64,
             account_count: self.accounts.len() as u64,
-            transfer_count: hot_count + cold_stats.total_cold_transfers + self.evicted_transfer_count,
+            transfer_count: hot_count
+                + cold_stats.total_cold_transfers
+                + self.evicted_transfer_count,
             hot_transfer_count: hot_count,
             cold_transfer_count: cold_stats.total_cold_transfers,
             cold_table_count: cold_stats.table_count as u64,
@@ -740,7 +742,10 @@ impl CoreBankEngine {
             }
             return Err(BankError::new(
                 ErrorCode::IdempotencyConflict,
-                format!("customer {} already exists with different attributes", input.id),
+                format!(
+                    "customer {} already exists with different attributes",
+                    input.id
+                ),
             ));
         }
 
@@ -830,12 +835,17 @@ impl CoreBankEngine {
             ));
         }
         if input.interest_gl_account_id != 0 {
-            let gl = self.get_account(input.interest_gl_account_id).ok_or_else(|| {
-                BankError::new(
-                    ErrorCode::AccountNotFound,
-                    format!("interest GL account {} not found", input.interest_gl_account_id),
-                )
-            })?;
+            let gl = self
+                .get_account(input.interest_gl_account_id)
+                .ok_or_else(|| {
+                    BankError::new(
+                        ErrorCode::AccountNotFound,
+                        format!(
+                            "interest GL account {} not found",
+                            input.interest_gl_account_id
+                        ),
+                    )
+                })?;
             if gl.ledger_id != input.ledger_id {
                 return Err(BankError::new(
                     ErrorCode::LedgerMismatch,
@@ -854,12 +864,17 @@ impl CoreBankEngine {
             }
         }
         if input.fee_income_gl_account_id != 0 {
-            let gl = self.get_account(input.fee_income_gl_account_id).ok_or_else(|| {
-                BankError::new(
-                    ErrorCode::AccountNotFound,
-                    format!("fee income GL account {} not found", input.fee_income_gl_account_id),
-                )
-            })?;
+            let gl = self
+                .get_account(input.fee_income_gl_account_id)
+                .ok_or_else(|| {
+                    BankError::new(
+                        ErrorCode::AccountNotFound,
+                        format!(
+                            "fee income GL account {} not found",
+                            input.fee_income_gl_account_id
+                        ),
+                    )
+                })?;
             if gl.ledger_id != input.ledger_id {
                 return Err(BankError::new(
                     ErrorCode::LedgerMismatch,
@@ -885,7 +900,10 @@ impl CoreBankEngine {
             }
             return Err(BankError::new(
                 ErrorCode::IdempotencyConflict,
-                format!("product {} already exists with different attributes", input.id),
+                format!(
+                    "product {} already exists with different attributes",
+                    input.id
+                ),
             ));
         }
 
@@ -1006,7 +1024,10 @@ impl CoreBankEngine {
             }
             return Err(BankError::new(
                 ErrorCode::IdempotencyConflict,
-                format!("account {} already exists with different attributes", input.id),
+                format!(
+                    "account {} already exists with different attributes",
+                    input.id
+                ),
             ));
         }
 
@@ -1031,91 +1052,90 @@ impl CoreBankEngine {
             }
         }
 
-        let (inherited_overdraft, inherited_min_bal, inherited_max_debit) =
-            if input.product_id != 0 {
-                let prod = self.get_product(input.product_id).ok_or_else(|| {
-                    BankError::new(
-                        ErrorCode::ProductNotFound,
-                        format!("product {} not found", input.product_id),
-                    )
-                })?;
-                if !prod.is_active() {
+        let (inherited_overdraft, inherited_min_bal, inherited_max_debit) = if input.product_id != 0
+        {
+            let prod = self.get_product(input.product_id).ok_or_else(|| {
+                BankError::new(
+                    ErrorCode::ProductNotFound,
+                    format!("product {} not found", input.product_id),
+                )
+            })?;
+            if !prod.is_active() {
+                return Err(BankError::new(
+                    ErrorCode::ProductInactive,
+                    format!("product {} is not active", input.product_id),
+                ));
+            }
+            if prod.ledger_id != input.ledger_id {
+                return Err(BankError::new(
+                    ErrorCode::LedgerMismatch,
+                    format!(
+                        "account ledger {} does not match product {} ledger {}",
+                        input.ledger_id, prod.id, prod.ledger_id
+                    ),
+                ));
+            }
+            // Enforce GAAP account-type compatibility with product category (F-09)
+            if prod.category.is_deposit_product() && input.account_type != AccountType::Liability {
+                return Err(BankError::new(
+                    ErrorCode::ProductMismatch,
+                    format!(
+                        "deposit product {} requires AccountType::Liability, got {:?}",
+                        prod.id, input.account_type
+                    ),
+                ));
+            }
+            if prod.category.is_loan_product() && input.account_type != AccountType::Asset {
+                return Err(BankError::new(
+                    ErrorCode::ProductMismatch,
+                    format!(
+                        "loan product {} requires AccountType::Asset, got {:?}",
+                        prod.id, input.account_type
+                    ),
+                ));
+            }
+            // CRITICAL (R3-P0-01): Clients may only tighten (never weaken) product guardrails!
+            if origin != ExecutionOrigin::System {
+                if !prod.category.is_deposit_product() {
                     return Err(BankError::new(
-                        ErrorCode::ProductInactive,
-                        format!("product {} is not active", input.product_id),
+                        ErrorCode::Forbidden,
+                        "client account creation only permits deposit products",
                     ));
                 }
-                if prod.ledger_id != input.ledger_id {
-                    return Err(BankError::new(
-                        ErrorCode::LedgerMismatch,
-                        format!(
-                            "account ledger {} does not match product {} ledger {}",
-                            input.ledger_id, prod.id, prod.ledger_id
-                        ),
-                    ));
-                }
-                // Enforce GAAP account-type compatibility with product category (F-09)
-                if prod.category.is_deposit_product() && input.account_type != AccountType::Liability
+                if input
+                    .overdraft_limit
+                    .is_some_and(|v| v > prod.default_overdraft_limit)
                 {
                     return Err(BankError::new(
-                        ErrorCode::ProductMismatch,
-                        format!(
-                            "deposit product {} requires AccountType::Liability, got {:?}",
-                            prod.id, input.account_type
-                        ),
+                        ErrorCode::Forbidden,
+                        "client cannot exceed product default_overdraft_limit",
                     ));
                 }
-                if prod.category.is_loan_product() && input.account_type != AccountType::Asset {
+                if input.min_balance.is_some_and(|v| v < prod.min_balance) {
                     return Err(BankError::new(
-                        ErrorCode::ProductMismatch,
-                        format!(
-                            "loan product {} requires AccountType::Asset, got {:?}",
-                            prod.id, input.account_type
-                        ),
+                        ErrorCode::Forbidden,
+                        "client cannot lower product min_balance",
                     ));
                 }
-                // CRITICAL (R3-P0-01): Clients may only tighten (never weaken) product guardrails!
-                if origin != ExecutionOrigin::System {
-                    if !prod.category.is_deposit_product() {
-                        return Err(BankError::new(
-                            ErrorCode::Forbidden,
-                            "client account creation only permits deposit products",
-                        ));
-                    }
-                    if input
-                        .overdraft_limit
-                        .is_some_and(|v| v > prod.default_overdraft_limit)
-                    {
-                        return Err(BankError::new(
-                            ErrorCode::Forbidden,
-                            "client cannot exceed product default_overdraft_limit",
-                        ));
-                    }
-                    if input.min_balance.is_some_and(|v| v < prod.min_balance) {
-                        return Err(BankError::new(
-                            ErrorCode::Forbidden,
-                            "client cannot lower product min_balance",
-                        ));
-                    }
-                    if prod.max_single_debit > 0
-                        && input
-                            .max_single_debit
-                            .is_some_and(|v| v == 0 || v > prod.max_single_debit)
-                    {
-                        return Err(BankError::new(
-                            ErrorCode::Forbidden,
-                            "client cannot weaken product max_single_debit",
-                        ));
-                    }
+                if prod.max_single_debit > 0
+                    && input
+                        .max_single_debit
+                        .is_some_and(|v| v == 0 || v > prod.max_single_debit)
+                {
+                    return Err(BankError::new(
+                        ErrorCode::Forbidden,
+                        "client cannot weaken product max_single_debit",
+                    ));
                 }
-                (
-                    prod.default_overdraft_limit,
-                    prod.min_balance,
-                    prod.max_single_debit,
-                )
-            } else {
-                (0, 0, 0)
-            };
+            }
+            (
+                prod.default_overdraft_limit,
+                prod.min_balance,
+                prod.max_single_debit,
+            )
+        } else {
+            (0, 0, 0)
+        };
 
         let ts = self.next_monotonic_ts();
         let account = Account {
@@ -1173,7 +1193,9 @@ impl CoreBankEngine {
         if existing.flags.contains(AccountFlags::CLOSED) {
             return Err(BankError::new(
                 ErrorCode::AccountClosed,
-                format!("account {account_id} is permanently CLOSED and cannot be modified or reopened"),
+                format!(
+                    "account {account_id} is permanently CLOSED and cannot be modified or reopened"
+                ),
             ));
         }
         // CRITICAL (R3-P2-01): Prevent `update_account` from clearing MIGRATED on an old shard
@@ -1181,7 +1203,9 @@ impl CoreBankEngine {
         if existing.flags.contains(AccountFlags::MIGRATED) {
             return Err(BankError::new(
                 ErrorCode::AccountMigrated,
-                format!("account {account_id} is MIGRATED and cannot be mutated via update_account"),
+                format!(
+                    "account {account_id} is MIGRATED and cannot be mutated via update_account"
+                ),
             ));
         }
 
@@ -1189,7 +1213,10 @@ impl CoreBankEngine {
         if new_flags.has_unknown_bits() {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
-                format!("account flags 0x{:x} contain undefined bits", new_flags.bits()),
+                format!(
+                    "account flags 0x{:x} contain undefined bits",
+                    new_flags.bits()
+                ),
             ));
         }
         // CRITICAL (R2-P0-02): `SYSTEM_TRANSIT` and `IS_SYSTEM_GL` are immutable after account creation!
@@ -1221,7 +1248,9 @@ impl CoreBankEngine {
             if existing.balances.debits_pending != 0 || existing.balances.credits_pending != 0 {
                 return Err(BankError::new(
                     ErrorCode::AccountHasPendingTransfers,
-                    format!("cannot mark account {account_id} MIGRATED with open pending transfers"),
+                    format!(
+                        "cannot mark account {account_id} MIGRATED with open pending transfers"
+                    ),
                 ));
             }
             if existing.posted_balance()? != 0 {
@@ -1333,12 +1362,18 @@ impl CoreBankEngine {
     pub fn upsert_migrated_account(&mut self, incoming: Account) -> BankResult<Account> {
         self.ensure_primary()?;
         if incoming.id == 0 {
-            return Err(BankError::new(ErrorCode::InvalidInput, "account id must be non-zero"));
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "account id must be non-zero",
+            ));
         }
         if incoming.flags.has_unknown_bits() {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
-                format!("account flags 0x{:x} contain undefined bits", incoming.flags.bits()),
+                format!(
+                    "account flags 0x{:x} contain undefined bits",
+                    incoming.flags.bits()
+                ),
             ));
         }
         if incoming.flags.has_system_reserved()
@@ -1349,8 +1384,12 @@ impl CoreBankEngine {
                 "upsert_migrated_account cannot target IS_SYSTEM_GL, SYSTEM_TRANSIT, or MIGRATED flags",
             ));
         }
-        if incoming.flags.contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
-            && incoming.flags.contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS)
+        if incoming
+            .flags
+            .contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
+            && incoming
+                .flags
+                .contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS)
         {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
@@ -1395,7 +1434,10 @@ impl CoreBankEngine {
             {
                 return Err(BankError::new(
                     ErrorCode::ReservedSystemAccount,
-                    format!("cannot overwrite system GL/transit account {} via migration upsert", acct.id),
+                    format!(
+                        "cannot overwrite system GL/transit account {} via migration upsert",
+                        acct.id
+                    ),
                 ));
             }
             if existing.ledger_id != acct.ledger_id || existing.account_type != acct.account_type {
@@ -1407,7 +1449,9 @@ impl CoreBankEngine {
                     ),
                 ));
             }
-            if existing.flags.contains(AccountFlags::CLOSED) && !acct.flags.contains(AccountFlags::CLOSED) {
+            if existing.flags.contains(AccountFlags::CLOSED)
+                && !acct.flags.contains(AccountFlags::CLOSED)
+            {
                 return Err(BankError::new(
                     ErrorCode::AccountClosed,
                     format!("destination account {} is permanently CLOSED", acct.id),
@@ -1420,7 +1464,10 @@ impl CoreBankEngine {
             {
                 return Err(BankError::new(
                     ErrorCode::AccountHasNonZeroBalance,
-                    format!("cannot mark existing destination account {} CLOSED with non-zero balance/pending", acct.id),
+                    format!(
+                        "cannot mark existing destination account {} CLOSED with non-zero balance/pending",
+                        acct.id
+                    ),
                 ));
             }
             prev_cust_id = existing.customer_id;
@@ -1505,12 +1552,11 @@ impl CoreBankEngine {
             if required_flags.bits() != 0 && !a.flags.contains(required_flags) {
                 continue;
             }
-            if let Some((bucket, num_buckets)) = bucket_filter {
-                if num_buckets == 0
-                    || crate::cluster::shard::bucket_of_account(a.id, num_buckets) != bucket
-                {
-                    continue;
-                }
+            if let Some((bucket, num_buckets)) = bucket_filter
+                && (num_buckets == 0
+                    || crate::cluster::shard::bucket_of_account(a.id, num_buckets) != bucket)
+            {
+                continue;
             }
             if matched < offset {
                 matched += 1;
@@ -1905,7 +1951,8 @@ impl CoreBankEngine {
         self.pending_transfers.clear();
         self.pending_transfers.shrink_if_sparse(256);
         self.account_transfers.clear();
-        self.account_transfers.shrink_if_sparse(self.accounts.len().max(64));
+        self.account_transfers
+            .shrink_if_sparse(self.accounts.len().max(64));
 
         for (i, tx) in self.transfers.iter().enumerate() {
             let slot = i as u32;
@@ -1917,12 +1964,14 @@ impl CoreBankEngine {
                 if let Some(list) = self.account_transfers.get_mut(&tx.debit_account_id) {
                     list.push(slot);
                 } else {
-                    self.account_transfers.insert(tx.debit_account_id, vec![slot]);
+                    self.account_transfers
+                        .insert(tx.debit_account_id, vec![slot]);
                 }
                 if let Some(list) = self.account_transfers.get_mut(&tx.credit_account_id) {
                     list.push(slot);
                 } else {
-                    self.account_transfers.insert(tx.credit_account_id, vec![slot]);
+                    self.account_transfers
+                        .insert(tx.credit_account_id, vec![slot]);
                 }
             }
         }
@@ -1935,7 +1984,10 @@ impl CoreBankEngine {
     /// Execute an external client batch of up to [`MAX_TRANSFER_BATCH_SIZE`] transfers.
     /// Rejects reserved system codes (`FEE`, `INTEREST_*`, `MAINTENANCE_FEE`),
     /// `BYPASS_MIN_BALANCE`, and direct access to `SYSTEM_TRANSIT` clearing accounts.
-    pub fn submit_transfers(&mut self, inputs: &[TransferInput]) -> BankResult<Vec<TransferOutcome>> {
+    pub fn submit_transfers(
+        &mut self,
+        inputs: &[TransferInput],
+    ) -> BankResult<Vec<TransferOutcome>> {
         self.submit_transfers_with_origin(inputs, ExecutionOrigin::Client)
     }
 
@@ -2095,7 +2147,8 @@ impl CoreBankEngine {
                 let mut enc = BinWriter::with_capacity(committed_slots.len() * 180 + 4);
                 enc.write_u32(committed_slots.len() as u32);
                 for &slot in &committed_slots {
-                    let creation_tx = creation_time_transfer_for_wal(&self.transfers[slot as usize]);
+                    let creation_tx =
+                        creation_time_transfer_for_wal(&self.transfers[slot as usize]);
                     enc.write_transfer(&creation_tx);
                 }
                 wal_payloads.push((WalRecordType::CommitTransferBatch, enc.into_vec()));
@@ -2165,12 +2218,14 @@ impl CoreBankEngine {
         principal: TransferInput,
         fee_transfer_id: TransferId,
     ) -> BankResult<(Vec<TransferOutcome>, Amount)> {
-        let debit_acct = self.get_account(principal.debit_account_id).ok_or_else(|| {
-            BankError::new(
-                ErrorCode::AccountNotFound,
-                format!("debit account {} not found", principal.debit_account_id),
-            )
-        })?;
+        let debit_acct = self
+            .get_account(principal.debit_account_id)
+            .ok_or_else(|| {
+                BankError::new(
+                    ErrorCode::AccountNotFound,
+                    format!("debit account {} not found", principal.debit_account_id),
+                )
+            })?;
         if debit_acct.product_id == 0 {
             let outcomes = self.submit_transfers(&[principal])?;
             return Ok((outcomes, 0));
@@ -2260,9 +2315,9 @@ impl CoreBankEngine {
                 format!("loan account {loan_account_id} must be bound to an active LOAN product"),
             ));
         }
-        let prod = self.get_product(loan_acct.product_id).ok_or_else(|| {
-            BankError::new(ErrorCode::ProductNotFound, "loan product not found")
-        })?;
+        let prod = self
+            .get_product(loan_acct.product_id)
+            .ok_or_else(|| BankError::new(ErrorCode::ProductNotFound, "loan product not found"))?;
         if !prod.is_active() || !prod.category.is_loan_product() {
             return Err(BankError::new(
                 ErrorCode::ProductMismatch,
@@ -2466,10 +2521,7 @@ impl CoreBankEngine {
     /// Accrue one day of exact fixed-point interest (in nano-minor-units) for all
     /// active accounts attached to an interest-bearing product.
     /// Chunked into `<= EOD_WAL_CHUNK_SIZE` accounts per WAL frame (A-01).
-    pub fn accrue_daily_interest(
-        &mut self,
-        business_day: BusinessDay,
-    ) -> BankResult<(u64, u128)> {
+    pub fn accrue_daily_interest(&mut self, business_day: BusinessDay) -> BankResult<(u64, u128)> {
         self.ensure_primary()?;
         let mut accruals: Vec<(AccountId, u128)> = Vec::new();
         let mut total_nano: u128 = 0;
@@ -2542,10 +2594,7 @@ impl CoreBankEngine {
     /// - Full 128-bit SHA-256 system Transfer IDs + batch `seen_ids` + ColdStore check
     /// - Pre-validates freeze flags, GL ledger/status, self-transfer, and balance overflow BEFORE WAL write
     /// - Chunked into `<= EOD_WAL_CHUNK_SIZE` postings per WAL frame!
-    pub fn capitalize_interest(
-        &mut self,
-        business_day: BusinessDay,
-    ) -> BankResult<(u64, Amount)> {
+    pub fn capitalize_interest(&mut self, business_day: BusinessDay) -> BankResult<(u64, Amount)> {
         self.ensure_primary()?;
         let ts = self.next_monotonic_ts();
         let mut candidates: Vec<(AccountId, AccountId, AccountId, LedgerId, u16, Amount, u128)> =
@@ -2611,7 +2660,15 @@ impl CoreBankEngine {
             if debit_id == credit_id {
                 continue;
             }
-            candidates.push((acct.id, debit_id, credit_id, acct.ledger_id, code, whole, rem_nano));
+            candidates.push((
+                acct.id,
+                debit_id,
+                credit_id,
+                acct.ledger_id,
+                code,
+                whole,
+                rem_nano,
+            ));
         }
 
         if candidates.is_empty() {
@@ -2914,7 +2971,9 @@ impl CoreBankEngine {
             let net = acct.posted_balance()?;
             match acct.account_type {
                 AccountType::Asset => row.assets_net = row.assets_net.checked_add_i128(net)?,
-                AccountType::Expense => row.expenses_net = row.expenses_net.checked_add_i128(net)?,
+                AccountType::Expense => {
+                    row.expenses_net = row.expenses_net.checked_add_i128(net)?
+                }
                 AccountType::Liability => {
                     row.liabilities_net = row.liabilities_net.checked_add_i128(net)?
                 }
@@ -2991,7 +3050,10 @@ impl CoreBankEngine {
         if !trial_balance.all_balanced {
             return Err(BankError::new(
                 ErrorCode::TrialBalanceImbalance,
-                format!("EOD trial balance failed on business day {}", opts.business_day),
+                format!(
+                    "EOD trial balance failed on business day {}",
+                    opts.business_day
+                ),
             ));
         }
 
@@ -3107,13 +3169,13 @@ impl CoreBankEngine {
                 "cannot create snapshot in pure in-memory mode (data_dir is None)",
             )
         })?;
-        if let Some(wal) = &mut self.wal {
-            if let Err(e) = wal.sync_all() {
-                if wal.is_poisoned() {
-                    self.repl_hub.mark_wal_poisoned();
-                }
-                return Err(e);
+        if let Some(wal) = &mut self.wal
+            && let Err(e) = wal.sync_all()
+        {
+            if wal.is_poisoned() {
+                self.repl_hub.mark_wal_poisoned();
             }
+            return Err(e);
         }
 
         let cold_table_ids = self
@@ -3243,6 +3305,7 @@ impl CoreBankEngine {
     // Internal State Transition & Rollback Mechanics
     // ========================================================================
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_transfer_slice_tentative(
         &mut self,
         inputs: &[TransferInput],
@@ -3320,7 +3383,8 @@ impl CoreBankEngine {
                 let undo_mark = batch_undo.len();
                 let committed_mark = committed_slots.len();
                 let mut chain_outcomes = Vec::with_capacity(chain_end - chain_start + 1);
-                let mut chain_staged_ids: Vec<TransferId> = Vec::with_capacity(chain_end - chain_start + 1);
+                let mut chain_staged_ids: Vec<TransferId> =
+                    Vec::with_capacity(chain_end - chain_start + 1);
                 let mut failed_at: Option<(usize, BankError)> = None;
 
                 for (offset, inp) in inputs[chain_start..=chain_end].iter().enumerate() {
@@ -3331,7 +3395,10 @@ impl CoreBankEngine {
                             offset,
                             BankError::new(
                                 ErrorCode::IdempotencyConflict,
-                                format!("duplicate transfer id {} inside the same LINKED chain", inp.id),
+                                format!(
+                                    "duplicate transfer id {} inside the same LINKED chain",
+                                    inp.id
+                                ),
                             ),
                         ));
                         break;
@@ -3448,8 +3515,9 @@ impl CoreBankEngine {
                     // of a multi-leg chain (including the tail leg!) so standalone client reversals
                     // of the tail leg are also blocked!
                     for &slot in &committed_slots[committed_mark..] {
-                        self.transfers[slot as usize].flags =
-                            self.transfers[slot as usize].flags.union(TransferFlags::LINKED_MEMBER);
+                        self.transfers[slot as usize].flags = self.transfers[slot as usize]
+                            .flags
+                            .union(TransferFlags::LINKED_MEMBER);
                     }
                     outcomes.extend(chain_outcomes);
                 }
@@ -3459,6 +3527,7 @@ impl CoreBankEngine {
         outcomes
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_single_transfer_tentative(
         &mut self,
         input: &TransferInput,
@@ -3567,7 +3636,9 @@ impl CoreBankEngine {
                 ));
             }
         }
-        if origin == ExecutionOrigin::Client && crate::cluster::shard::is_reserved_coord_leg_id(input.id) {
+        if origin == ExecutionOrigin::Client
+            && crate::cluster::shard::is_reserved_coord_leg_id(input.id)
+        {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
                 "transfer id uses reserved 2PC/migration coordinator namespace",
@@ -3606,18 +3677,24 @@ impl CoreBankEngine {
         }
 
         // Standard Posted or Two-Phase Pending transfer
-        let &debit_slot = self.account_idx.get(&input.debit_account_id).ok_or_else(|| {
-            BankError::new(
-                ErrorCode::AccountNotFound,
-                format!("debit account {} not found", input.debit_account_id),
-            )
-        })?;
-        let &credit_slot = self.account_idx.get(&input.credit_account_id).ok_or_else(|| {
-            BankError::new(
-                ErrorCode::AccountNotFound,
-                format!("credit account {} not found", input.credit_account_id),
-            )
-        })?;
+        let &debit_slot = self
+            .account_idx
+            .get(&input.debit_account_id)
+            .ok_or_else(|| {
+                BankError::new(
+                    ErrorCode::AccountNotFound,
+                    format!("debit account {} not found", input.debit_account_id),
+                )
+            })?;
+        let &credit_slot = self
+            .account_idx
+            .get(&input.credit_account_id)
+            .ok_or_else(|| {
+                BankError::new(
+                    ErrorCode::AccountNotFound,
+                    format!("credit account {} not found", input.credit_account_id),
+                )
+            })?;
 
         let debit_acct = &self.accounts[debit_slot as usize];
         let credit_acct = &self.accounts[credit_slot as usize];
@@ -3673,7 +3750,10 @@ impl CoreBankEngine {
         if debit_acct.flags.contains(AccountFlags::MIGRATED) {
             return Err(BankError::new(
                 ErrorCode::AccountMigrated,
-                format!("debit account {} was migrated to another shard", debit_acct.id),
+                format!(
+                    "debit account {} was migrated to another shard",
+                    debit_acct.id
+                ),
             ));
         }
         if credit_acct.flags.contains(AccountFlags::CLOSED) {
@@ -3685,7 +3765,10 @@ impl CoreBankEngine {
         if credit_acct.flags.contains(AccountFlags::MIGRATED) {
             return Err(BankError::new(
                 ErrorCode::AccountMigrated,
-                format!("credit account {} was migrated to another shard", credit_acct.id),
+                format!(
+                    "credit account {} was migrated to another shard",
+                    credit_acct.id
+                ),
             ));
         }
 
@@ -3735,12 +3818,15 @@ impl CoreBankEngine {
 
         // Debit customer active + CIF-wide KYC daily debit limit check (F-01, F-10)
         if debit_acct.customer_id != 0 && !is_system_op {
-            let cust_slot = *self.customer_idx.get(&debit_acct.customer_id).ok_or_else(|| {
-                BankError::new(
-                    ErrorCode::CustomerNotFound,
-                    format!("customer {} not found", debit_acct.customer_id),
-                )
-            })?;
+            let cust_slot = *self
+                .customer_idx
+                .get(&debit_acct.customer_id)
+                .ok_or_else(|| {
+                    BankError::new(
+                        ErrorCode::CustomerNotFound,
+                        format!("customer {} not found", debit_acct.customer_id),
+                    )
+                })?;
             let cust = &self.customers[cust_slot as usize];
             if !cust.is_active() {
                 return Err(BankError::new(
@@ -3777,12 +3863,15 @@ impl CoreBankEngine {
 
         // Credit customer active check (F-09): frozen/closed customers cannot receive client transfers
         if credit_acct.customer_id != 0 && !is_system_op {
-            let cust_slot = *self.customer_idx.get(&credit_acct.customer_id).ok_or_else(|| {
-                BankError::new(
-                    ErrorCode::CustomerNotFound,
-                    format!("customer {} not found", credit_acct.customer_id),
-                )
-            })?;
+            let cust_slot = *self
+                .customer_idx
+                .get(&credit_acct.customer_id)
+                .ok_or_else(|| {
+                    BankError::new(
+                        ErrorCode::CustomerNotFound,
+                        format!("customer {} not found", credit_acct.customer_id),
+                    )
+                })?;
             let cust = &self.customers[cust_slot as usize];
             if !cust.is_active() {
                 return Err(BankError::new(
@@ -3798,7 +3887,10 @@ impl CoreBankEngine {
 
         let debit_cust_id = debit_acct.customer_id;
         let prev_cif_daily = if debit_cust_id != 0 && !is_system_op {
-            Some((debit_cust_id, self.customer_daily_debit.get(&debit_cust_id).copied()))
+            Some((
+                debit_cust_id,
+                self.customer_daily_debit.get(&debit_cust_id).copied(),
+            ))
         } else {
             None
         };
@@ -3848,8 +3940,10 @@ impl CoreBankEngine {
                     .filter(|(d, _)| *d == business_day)
                     .map(|(_, u)| u)
                     .unwrap_or(0);
-                self.customer_daily_debit
-                    .insert(debit_cust_id, (business_day, prev_used.saturating_add(effective_amount)));
+                self.customer_daily_debit.insert(
+                    debit_cust_id,
+                    (business_day, prev_used.saturating_add(effective_amount)),
+                );
             }
         }
         self.accounts[debit_slot as usize].updated_at_ns = ts;
@@ -4096,9 +4190,14 @@ impl CoreBankEngine {
             ));
         }
         if !is_2pc_transit_commit {
-            if debit_acct.flags.contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS) {
-                let spendable =
-                    checked_add_u128(debit_acct.balances.credits_posted, debit_acct.overdraft_limit)?;
+            if debit_acct
+                .flags
+                .contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
+            {
+                let spendable = checked_add_u128(
+                    debit_acct.balances.credits_posted,
+                    debit_acct.overdraft_limit,
+                )?;
                 if checked_add_u128(new_d, new_dp)? > spendable {
                     return Err(BankError::new(
                         ErrorCode::InsufficientFunds,
@@ -4109,7 +4208,9 @@ impl CoreBankEngine {
                     ));
                 }
             }
-            if credit_acct.flags.contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS)
+            if credit_acct
+                .flags
+                .contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS)
                 && checked_add_u128(new_c, new_cp)? > credit_acct.balances.debits_posted
             {
                 return Err(BankError::new(
@@ -4133,7 +4234,10 @@ impl CoreBankEngine {
         let orig_day = timestamp_to_business_day(orig.timestamp_ns);
         let debit_cust_id = debit_acct.customer_id;
         let prev_cif_daily = if refund_unused > 0 && debit_cust_id != 0 {
-            Some((debit_cust_id, self.customer_daily_debit.get(&debit_cust_id).copied()))
+            Some((
+                debit_cust_id,
+                self.customer_daily_debit.get(&debit_cust_id).copied(),
+            ))
         } else {
             None
         };
@@ -4199,12 +4303,20 @@ impl CoreBankEngine {
             amount: post_amount,
             pending_id: orig.id,
             timeout_secs: 0,
-            code: if input.code == 0 { orig.code } else { input.code },
+            code: if input.code == 0 {
+                orig.code
+            } else {
+                input.code
+            },
             flags: post_flags,
             status: TransferStatus::Posted,
             lsn: assigned_lsn,
             timestamp_ns: ts,
-            memo: if input.memo.is_empty() { orig.memo } else { input.memo },
+            memo: if input.memo.is_empty() {
+                orig.memo
+            } else {
+                input.memo
+            },
         };
 
         let tx_slot = self.push_transfer_indexed(tx, false, None, undo);
@@ -4329,7 +4441,10 @@ impl CoreBankEngine {
         let orig_day = timestamp_to_business_day(orig.timestamp_ns);
         let debit_cust_id = self.accounts[debit_slot as usize].customer_id;
         let prev_cif_daily = if debit_cust_id != 0 {
-            Some((debit_cust_id, self.customer_daily_debit.get(&debit_cust_id).copied()))
+            Some((
+                debit_cust_id,
+                self.customer_daily_debit.get(&debit_cust_id).copied(),
+            ))
         } else {
             None
         };
@@ -4388,12 +4503,20 @@ impl CoreBankEngine {
             amount: orig.amount,
             pending_id: orig.id,
             timeout_secs: 0,
-            code: if input.code == 0 { orig.code } else { input.code },
+            code: if input.code == 0 {
+                orig.code
+            } else {
+                input.code
+            },
             flags: input.flags,
             status: TransferStatus::VoidRecord,
             lsn: assigned_lsn,
             timestamp_ns: ts,
-            memo: if input.memo.is_empty() { orig.memo } else { input.memo },
+            memo: if input.memo.is_empty() {
+                orig.memo
+            } else {
+                input.memo
+            },
         };
 
         let tx_slot = self.push_transfer_indexed(tx, false, None, undo);
@@ -4433,7 +4556,10 @@ impl CoreBankEngine {
         } else {
             return Err(BankError::new(
                 ErrorCode::TransferNotFound,
-                format!("original transfer {} not found for reversal", input.pending_id),
+                format!(
+                    "original transfer {} not found for reversal",
+                    input.pending_id
+                ),
             ));
         };
 
@@ -4595,9 +4721,13 @@ impl CoreBankEngine {
             self.transfers[orig_slot as usize].status = TransferStatus::Reversed;
         }
 
-        self.accounts[rev_debit_slot as usize].balances.debits_posted += rev_amount;
+        self.accounts[rev_debit_slot as usize]
+            .balances
+            .debits_posted += rev_amount;
         self.accounts[rev_debit_slot as usize].updated_at_ns = ts;
-        self.accounts[rev_credit_slot as usize].balances.credits_posted += rev_amount;
+        self.accounts[rev_credit_slot as usize]
+            .balances
+            .credits_posted += rev_amount;
         self.accounts[rev_credit_slot as usize].updated_at_ns = ts;
 
         self.reversals.insert(orig.id, input.id);
@@ -4821,12 +4951,14 @@ impl CoreBankEngine {
                 if let Some(list) = self.account_transfers.get_mut(&t.debit_account_id) {
                     list.push(slot);
                 } else {
-                    self.account_transfers.insert(t.debit_account_id, vec![slot]);
+                    self.account_transfers
+                        .insert(t.debit_account_id, vec![slot]);
                 }
                 if let Some(list) = self.account_transfers.get_mut(&t.credit_account_id) {
                     list.push(slot);
                 } else {
-                    self.account_transfers.insert(t.credit_account_id, vec![slot]);
+                    self.account_transfers
+                        .insert(t.credit_account_id, vec![slot]);
                 }
             }
             self.transfers.push(t);
@@ -4988,10 +5120,16 @@ impl CoreBankEngine {
 
     fn apply_committed_transfer_replay(&mut self, tx: Transfer) -> BankResult<()> {
         let debit_slot = *self.account_idx.get(&tx.debit_account_id).ok_or_else(|| {
-            BankError::new(ErrorCode::CorruptRecord, "replay transfer missing debit account")
+            BankError::new(
+                ErrorCode::CorruptRecord,
+                "replay transfer missing debit account",
+            )
         })?;
         let credit_slot = *self.account_idx.get(&tx.credit_account_id).ok_or_else(|| {
-            BankError::new(ErrorCode::CorruptRecord, "replay transfer missing credit account")
+            BankError::new(
+                ErrorCode::CorruptRecord,
+                "replay transfer missing credit account",
+            )
         })?;
 
         let is_post = tx.flags.contains(TransferFlags::POST_PENDING);
@@ -5001,18 +5139,30 @@ impl CoreBankEngine {
 
         if is_post {
             let orig_slot = *self.transfer_idx.get(&tx.pending_id).ok_or_else(|| {
-                BankError::new(ErrorCode::CorruptRecord, "replay POST_PENDING missing original")
+                BankError::new(
+                    ErrorCode::CorruptRecord,
+                    "replay POST_PENDING missing original",
+                )
             })?;
             let orig_amount = self.transfers[orig_slot as usize].amount;
-            let orig_day = timestamp_to_business_day(self.transfers[orig_slot as usize].timestamp_ns);
-            self.accounts[debit_slot as usize].balances.debits_pending =
-                checked_sub_u128(self.accounts[debit_slot as usize].balances.debits_pending, orig_amount)?;
-            self.accounts[credit_slot as usize].balances.credits_pending =
-                checked_sub_u128(self.accounts[credit_slot as usize].balances.credits_pending, orig_amount)?;
-            self.accounts[debit_slot as usize].balances.debits_posted =
-                checked_add_u128(self.accounts[debit_slot as usize].balances.debits_posted, tx.amount)?;
-            self.accounts[credit_slot as usize].balances.credits_posted =
-                checked_add_u128(self.accounts[credit_slot as usize].balances.credits_posted, tx.amount)?;
+            let orig_day =
+                timestamp_to_business_day(self.transfers[orig_slot as usize].timestamp_ns);
+            self.accounts[debit_slot as usize].balances.debits_pending = checked_sub_u128(
+                self.accounts[debit_slot as usize].balances.debits_pending,
+                orig_amount,
+            )?;
+            self.accounts[credit_slot as usize].balances.credits_pending = checked_sub_u128(
+                self.accounts[credit_slot as usize].balances.credits_pending,
+                orig_amount,
+            )?;
+            self.accounts[debit_slot as usize].balances.debits_posted = checked_add_u128(
+                self.accounts[debit_slot as usize].balances.debits_posted,
+                tx.amount,
+            )?;
+            self.accounts[credit_slot as usize].balances.credits_posted = checked_add_u128(
+                self.accounts[credit_slot as usize].balances.credits_posted,
+                tx.amount,
+            )?;
             let orig_counted_daily = !self.transfers[orig_slot as usize]
                 .flags
                 .contains(TransferFlags::SYSTEM_EXEMPT_LIMITS)
@@ -5038,20 +5188,29 @@ impl CoreBankEngine {
             self.pending_transfers.remove(&tx.pending_id);
         } else if is_void {
             let orig_slot = *self.transfer_idx.get(&tx.pending_id).ok_or_else(|| {
-                BankError::new(ErrorCode::CorruptRecord, "replay VOID_PENDING missing original")
+                BankError::new(
+                    ErrorCode::CorruptRecord,
+                    "replay VOID_PENDING missing original",
+                )
             })?;
             let orig_amount = self.transfers[orig_slot as usize].amount;
-            let orig_day = timestamp_to_business_day(self.transfers[orig_slot as usize].timestamp_ns);
+            let orig_day =
+                timestamp_to_business_day(self.transfers[orig_slot as usize].timestamp_ns);
             let orig_counted_daily = !self.transfers[orig_slot as usize]
                 .flags
                 .contains(TransferFlags::SYSTEM_EXEMPT_LIMITS)
                 && !transfer_code::is_system_reserved(self.transfers[orig_slot as usize].code)
                 && self.transfers[orig_slot as usize].code != transfer_code::LOAN_DISBURSEMENT;
-            self.accounts[debit_slot as usize].balances.debits_pending =
-                checked_sub_u128(self.accounts[debit_slot as usize].balances.debits_pending, orig_amount)?;
-            self.accounts[credit_slot as usize].balances.credits_pending =
-                checked_sub_u128(self.accounts[credit_slot as usize].balances.credits_pending, orig_amount)?;
-            if orig_counted_daily && self.accounts[debit_slot as usize].daily_debit_day == orig_day {
+            self.accounts[debit_slot as usize].balances.debits_pending = checked_sub_u128(
+                self.accounts[debit_slot as usize].balances.debits_pending,
+                orig_amount,
+            )?;
+            self.accounts[credit_slot as usize].balances.credits_pending = checked_sub_u128(
+                self.accounts[credit_slot as usize].balances.credits_pending,
+                orig_amount,
+            )?;
+            if orig_counted_daily && self.accounts[debit_slot as usize].daily_debit_day == orig_day
+            {
                 let debit_cust_id = self.accounts[debit_slot as usize].customer_id;
                 let da = &mut self.accounts[debit_slot as usize];
                 da.daily_debit_used = da.daily_debit_used.saturating_sub(orig_amount);
@@ -5065,24 +5224,36 @@ impl CoreBankEngine {
             self.transfers[orig_slot as usize].status = TransferStatus::PendingVoided;
             self.pending_transfers.remove(&tx.pending_id);
         } else if is_reversal {
-            self.accounts[debit_slot as usize].balances.debits_posted =
-                checked_add_u128(self.accounts[debit_slot as usize].balances.debits_posted, tx.amount)?;
-            self.accounts[credit_slot as usize].balances.credits_posted =
-                checked_add_u128(self.accounts[credit_slot as usize].balances.credits_posted, tx.amount)?;
+            self.accounts[debit_slot as usize].balances.debits_posted = checked_add_u128(
+                self.accounts[debit_slot as usize].balances.debits_posted,
+                tx.amount,
+            )?;
+            self.accounts[credit_slot as usize].balances.credits_posted = checked_add_u128(
+                self.accounts[credit_slot as usize].balances.credits_posted,
+                tx.amount,
+            )?;
             if let Some(&orig_slot) = self.transfer_idx.get(&tx.pending_id) {
                 self.transfers[orig_slot as usize].status = TransferStatus::Reversed;
             }
             self.reversals.insert(tx.pending_id, tx.id);
         } else if is_pending {
-            self.accounts[debit_slot as usize].balances.debits_pending =
-                checked_add_u128(self.accounts[debit_slot as usize].balances.debits_pending, tx.amount)?;
-            self.accounts[credit_slot as usize].balances.credits_pending =
-                checked_add_u128(self.accounts[credit_slot as usize].balances.credits_pending, tx.amount)?;
+            self.accounts[debit_slot as usize].balances.debits_pending = checked_add_u128(
+                self.accounts[debit_slot as usize].balances.debits_pending,
+                tx.amount,
+            )?;
+            self.accounts[credit_slot as usize].balances.credits_pending = checked_add_u128(
+                self.accounts[credit_slot as usize].balances.credits_pending,
+                tx.amount,
+            )?;
         } else {
-            self.accounts[debit_slot as usize].balances.debits_posted =
-                checked_add_u128(self.accounts[debit_slot as usize].balances.debits_posted, tx.amount)?;
-            self.accounts[credit_slot as usize].balances.credits_posted =
-                checked_add_u128(self.accounts[credit_slot as usize].balances.credits_posted, tx.amount)?;
+            self.accounts[debit_slot as usize].balances.debits_posted = checked_add_u128(
+                self.accounts[debit_slot as usize].balances.debits_posted,
+                tx.amount,
+            )?;
+            self.accounts[credit_slot as usize].balances.credits_posted = checked_add_u128(
+                self.accounts[credit_slot as usize].balances.credits_posted,
+                tx.amount,
+            )?;
         }
 
         // Exact parity with live execution via persisted `SYSTEM_EXEMPT_LIMITS` bit (R2-P0-13, R2-P1-02)
@@ -5185,7 +5356,10 @@ impl CoreBankEngine {
     ) -> BankResult<()> {
         for (acct_id, rem_nano, tx) in postings {
             let &slot = self.account_idx.get(&acct_id).ok_or_else(|| {
-                BankError::new(ErrorCode::CorruptRecord, "capitalize replay missing account")
+                BankError::new(
+                    ErrorCode::CorruptRecord,
+                    "capitalize replay missing account",
+                )
             })?;
             self.accounts[slot as usize].accrued_interest_nano = rem_nano;
             self.apply_committed_transfer_replay(tx)?;
@@ -5200,7 +5374,10 @@ impl CoreBankEngine {
     ) -> BankResult<()> {
         for (acct_id, tx) in sweeps {
             let &slot = self.account_idx.get(&acct_id).ok_or_else(|| {
-                BankError::new(ErrorCode::CorruptRecord, "maintenance fee replay missing account")
+                BankError::new(
+                    ErrorCode::CorruptRecord,
+                    "maintenance fee replay missing account",
+                )
             })?;
             self.accounts[slot as usize].last_fee_day = business_day;
             self.apply_committed_transfer_replay(tx)?;
@@ -5553,7 +5730,11 @@ impl BankClient {
         rx.recv().map_err(|_| shutdown_err())
     }
 
-    pub fn list_customers_page(&self, offset: usize, limit: usize) -> BankResult<(Vec<Customer>, bool)> {
+    pub fn list_customers_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> BankResult<(Vec<Customer>, bool)> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(EngineCommand::ListCustomersPage {
             offset,
@@ -5995,7 +6176,8 @@ impl BankService {
             .spawn(move || {
                 let mut engine = engine;
                 let mut pending_cmds: VecDeque<EngineCommand> = VecDeque::with_capacity(max_group);
-                let mut deferred_reads: VecDeque<EngineCommand> = VecDeque::with_capacity(max_group);
+                let mut deferred_reads: VecDeque<EngineCommand> =
+                    VecDeque::with_capacity(max_group);
                 let mut transfer_inputs: Vec<(Vec<TransferInput>, ExecutionOrigin)> =
                     Vec::with_capacity(max_group);
                 let mut transfer_replies: Vec<SyncSender<BankResult<Vec<TransferOutcome>>>> =
@@ -6098,9 +6280,7 @@ impl BankService {
                             }
 
                             let batch_results = engine.submit_transfer_groups(&transfer_inputs);
-                            for (reply, res) in
-                                transfer_replies.drain(..).zip(batch_results.into_iter())
-                            {
+                            for (reply, res) in transfer_replies.drain(..).zip(batch_results) {
                                 let _ = reply.send(res);
                             }
                             // Re-prepend deferred concurrent reads right after this write wave
@@ -6165,7 +6345,8 @@ impl BankService {
                                 origin,
                                 reply,
                             } => {
-                                let _ = reply.send(engine.create_account_with_origin(input, origin));
+                                let _ =
+                                    reply.send(engine.create_account_with_origin(input, origin));
                             }
                             EngineCommand::UpsertMigratedAccount { account, reply } => {
                                 let _ = reply.send(engine.upsert_migrated_account(account));
@@ -6214,12 +6395,11 @@ impl BankService {
                                 fee_transfer_id,
                                 reply,
                             } => {
-                                let _ = reply.send(
-                                    engine.submit_transfer_with_product_fee(
+                                let _ =
+                                    reply.send(engine.submit_transfer_with_product_fee(
                                         principal,
                                         fee_transfer_id,
-                                    ),
-                                );
+                                    ));
                             }
                             EngineCommand::GetTransfer { id, reply } => {
                                 let _ = reply.send(engine.lookup_transfer(id));
@@ -6278,11 +6458,8 @@ impl BankService {
                                 to_ts_ns,
                                 reply,
                             } => {
-                                let _ = reply.send(engine.get_statement(
-                                    account_id,
-                                    from_ts_ns,
-                                    to_ts_ns,
-                                ));
+                                let _ = reply
+                                    .send(engine.get_statement(account_id, from_ts_ns, to_ts_ns));
                             }
                             EngineCommand::TrialBalance { reply } => {
                                 let _ = reply.send(engine.trial_balance());
@@ -6318,7 +6495,8 @@ impl BankService {
                                 retain_recent,
                                 reply,
                             } => {
-                                let _ = reply.send(engine.spill_hot_transfers_to_cold(retain_recent));
+                                let _ =
+                                    reply.send(engine.spill_hot_transfers_to_cold(retain_recent));
                             }
                             EngineCommand::CompactColdStorage { reply } => {
                                 let _ = reply.send(engine.compact_cold_tables());
@@ -6334,8 +6512,9 @@ impl BankService {
                                 after_lsn,
                                 reply,
                             } => {
-                                let _ = reply
-                                    .send(engine.get_hot_transfers_after_lsn(account_id, after_lsn));
+                                let _ = reply.send(
+                                    engine.get_hot_transfers_after_lsn(account_id, after_lsn),
+                                );
                             }
                             EngineCommand::Shutdown { checkpoint, reply } => {
                                 engine.repl_hub.close();

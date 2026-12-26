@@ -101,7 +101,8 @@ fn main() {
             "--coord-dir" => {
                 i += 1;
                 coord_dir = Some(PathBuf::from(
-                    args.get(i).unwrap_or_else(|| die("--coord-dir requires path")),
+                    args.get(i)
+                        .unwrap_or_else(|| die("--coord-dir requires path")),
                 ));
                 i += 1;
             }
@@ -131,14 +132,16 @@ fn main() {
             "--tls-cert" => {
                 i += 1;
                 tls_cert = Some(PathBuf::from(
-                    args.get(i).unwrap_or_else(|| die("--tls-cert requires path")),
+                    args.get(i)
+                        .unwrap_or_else(|| die("--tls-cert requires path")),
                 ));
                 i += 1;
             }
             "--tls-key" => {
                 i += 1;
                 tls_key = Some(PathBuf::from(
-                    args.get(i).unwrap_or_else(|| die("--tls-key requires path")),
+                    args.get(i)
+                        .unwrap_or_else(|| die("--tls-key requires path")),
                 ));
                 i += 1;
             }
@@ -169,9 +172,9 @@ fn main() {
     let strategy = match strategy_name.as_str() {
         "modulo" => ShardStrategy::Modulo,
         "hash" => ShardStrategy::Hash,
-        "virtual-buckets" | "virtual_buckets" | "vbucket" => {
-            ShardStrategy::VirtualBuckets { num_buckets: virtual_buckets }
-        }
+        "virtual-buckets" | "virtual_buckets" | "vbucket" => ShardStrategy::VirtualBuckets {
+            num_buckets: virtual_buckets,
+        },
         other => die(format!("unknown strategy '{other}'")),
     };
 
@@ -183,14 +186,12 @@ fn main() {
     if (client_id.is_some() || tls_sni.is_some()) && tls_ca.is_none() {
         die::<_, ()>("--tls-ca is required whenever --tls-cert/--tls-server-name is specified");
     }
-    let tls_cfg = if let Some(ca) = tls_ca.as_deref() {
-        Some(build_client_tls_config(Some(ca), client_id).unwrap_or_else(die))
-    } else {
-        None
-    };
+    let tls_cfg = tls_ca
+        .as_deref()
+        .map(|ca| build_client_tls_config(Some(ca), client_id).unwrap_or_else(die));
     let env_non_empty = |k: &str| env::var(k).ok().filter(|s| !s.is_empty());
-    let auth_token = env_non_empty("ANVIL_SHARD_ADMIN_TOKEN")
-        .or_else(|| env_non_empty("ANVIL_ADMIN_TOKEN"));
+    let auth_token =
+        env_non_empty("ANVIL_SHARD_ADMIN_TOKEN").or_else(|| env_non_empty("ANVIL_ADMIN_TOKEN"));
 
     let endpoints: Vec<ShardEndpoint> = shard_groups_raw
         .iter()
@@ -223,7 +224,9 @@ fn main() {
             if rest.len() < 3 {
                 die("usage: create-account <id> <ledger_id> <type> [name]")
             }
-            let id: u128 = rest[0].parse().unwrap_or_else(|_| die("invalid account id"));
+            let id: u128 = rest[0]
+                .parse()
+                .unwrap_or_else(|_| die("invalid account id"));
             let ledger_id: u32 = rest[1].parse().unwrap_or_else(|_| die("invalid ledger_id"));
             let account_type = AccountType::from_str(&rest[2]).unwrap_or_else(die);
             let name = FixedStr::from_str_trunc(rest.get(3).map(|s| s.as_str()).unwrap_or(""));
@@ -305,13 +308,18 @@ fn main() {
                     l.currency.format_amount(l.total_credits_posted),
                     l.transit_gl_posted_net,
                     l.transit_gl_pending_net,
-                    l.currency.format_signed(l.assets_net.saturating_add(l.expenses_net)),
+                    l.currency
+                        .format_signed(l.assets_net.saturating_add(l.expenses_net)),
                     l.currency.format_signed(
                         l.liabilities_net
                             .saturating_add(l.equity_net)
                             .saturating_add(l.revenue_net),
                     ),
-                    if l.is_globally_balanced() { "BALANCED" } else { "IMBALANCED!" }
+                    if l.is_globally_balanced() {
+                        "BALANCED"
+                    } else {
+                        "IMBALANCED!"
+                    }
                 );
             }
         }
@@ -338,7 +346,10 @@ fn main() {
                 .unwrap_or_else(|| die("usage: add-shard <HOST:PORT[+FOLLOWER,...]>"));
             let ep = parse_shard_group(group, &tls_cfg, &tls_sni, &auth_token);
             let idx = cluster.add_shard(ep).unwrap_or_else(die);
-            println!("Added shard #{idx} online (total shards={}).", cluster.shard_count());
+            println!(
+                "Added shard #{idx} online (total shards={}).",
+                cluster.shard_count()
+            );
         }
         "rebalance" => {
             let rep = cluster.rebalance().unwrap_or_else(die);
@@ -356,7 +367,9 @@ fn main() {
                 die("usage: migrate-bucket <bucket> <target_shard>")
             }
             let bucket: u16 = rest[0].parse().unwrap_or_else(|_| die("invalid bucket"));
-            let target: usize = rest[1].parse().unwrap_or_else(|_| die("invalid target_shard"));
+            let target: usize = rest[1]
+                .parse()
+                .unwrap_or_else(|_| die("invalid target_shard"));
             let rep = cluster.migrate_bucket(bucket, target).unwrap_or_else(die);
             println!("{rep:#?}");
         }

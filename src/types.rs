@@ -89,12 +89,36 @@ pub struct Currency {
 }
 
 impl Currency {
-    pub const IDR: Self = Self { code: *b"IDR", numeric: 360, decimals: 2 };
-    pub const USD: Self = Self { code: *b"USD", numeric: 840, decimals: 2 };
-    pub const EUR: Self = Self { code: *b"EUR", numeric: 978, decimals: 2 };
-    pub const SGD: Self = Self { code: *b"SGD", numeric: 702, decimals: 2 };
-    pub const JPY: Self = Self { code: *b"JPY", numeric: 392, decimals: 0 };
-    pub const GBP: Self = Self { code: *b"GBP", numeric: 826, decimals: 2 };
+    pub const IDR: Self = Self {
+        code: *b"IDR",
+        numeric: 360,
+        decimals: 2,
+    };
+    pub const USD: Self = Self {
+        code: *b"USD",
+        numeric: 840,
+        decimals: 2,
+    };
+    pub const EUR: Self = Self {
+        code: *b"EUR",
+        numeric: 978,
+        decimals: 2,
+    };
+    pub const SGD: Self = Self {
+        code: *b"SGD",
+        numeric: 702,
+        decimals: 2,
+    };
+    pub const JPY: Self = Self {
+        code: *b"JPY",
+        numeric: 392,
+        decimals: 0,
+    };
+    pub const GBP: Self = Self {
+        code: *b"GBP",
+        numeric: 826,
+        decimals: 2,
+    };
 
     pub fn new(code: &str, numeric: u16, decimals: u8) -> BankResult<Self> {
         let bytes = code.as_bytes();
@@ -519,9 +543,9 @@ pub fn mul_div(a: u128, b: u128, d: u128, mode: RoundingMode) -> BankResult<u128
         ));
     }
     let prod = U256::mul_u128(a, b);
-    let (q256, rem) = prod.div_rem_u128(d).ok_or_else(|| {
-        BankError::new(ErrorCode::ArithmeticOverflow, "division by zero in U256")
-    })?;
+    let (q256, rem) = prod
+        .div_rem_u128(d)
+        .ok_or_else(|| BankError::new(ErrorCode::ArithmeticOverflow, "division by zero in U256"))?;
     if q256.hi != 0 {
         return Err(BankError::new(
             ErrorCode::ArithmeticOverflow,

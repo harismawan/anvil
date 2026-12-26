@@ -178,8 +178,14 @@ fn test_double_entry_invariants_and_cross_currency_isolation() {
         }
     ));
     assert!(out[1].is_ok());
-    assert_eq!(engine.get_account(2002).unwrap().posted_balance().unwrap(), -500);
-    assert_eq!(engine.get_account(2001).unwrap().posted_balance().unwrap(), 10_500);
+    assert_eq!(
+        engine.get_account(2002).unwrap().posted_balance().unwrap(),
+        -500
+    );
+    assert_eq!(
+        engine.get_account(2001).unwrap().posted_balance().unwrap(),
+        10_500
+    );
 
     let integrity = engine.verify_integrity().unwrap();
     assert!(integrity.ok);
@@ -263,8 +269,14 @@ fn test_two_phase_pending_partial_post_void_and_expiry() {
         }
     ));
     assert_eq!(engine.get_account(2001).unwrap().balances.debits_pending, 0);
-    assert_eq!(engine.get_account(2001).unwrap().posted_balance().unwrap(), 7_250);
-    assert_eq!(engine.get_account(2002).unwrap().posted_balance().unwrap(), 2_750);
+    assert_eq!(
+        engine.get_account(2001).unwrap().posted_balance().unwrap(),
+        7_250
+    );
+    assert_eq!(
+        engine.get_account(2002).unwrap().posted_balance().unwrap(),
+        2_750
+    );
 
     // 4. Re-posting the same pending transfer MUST fail
     let dup_post = engine
@@ -385,8 +397,14 @@ fn test_linked_atomic_batch_rollback_and_reversal() {
         }
     ));
     // Zero partial mutations!
-    assert_eq!(engine.get_account(2001).unwrap().posted_balance().unwrap(), 10_000);
-    assert_eq!(engine.get_account(2002).unwrap().posted_balance().unwrap(), 0);
+    assert_eq!(
+        engine.get_account(2001).unwrap().posted_balance().unwrap(),
+        10_000
+    );
+    assert_eq!(
+        engine.get_account(2002).unwrap().posted_balance().unwrap(),
+        0
+    );
     assert!(engine.get_transfer(201).is_none());
     assert!(engine.get_transfer(202).is_none());
 
@@ -406,8 +424,14 @@ fn test_linked_atomic_batch_rollback_and_reversal() {
         }])
         .unwrap();
     assert!(ok[0].is_ok());
-    assert_eq!(engine.get_account(2001).unwrap().posted_balance().unwrap(), 7_500);
-    assert_eq!(engine.get_account(2002).unwrap().posted_balance().unwrap(), 2_500);
+    assert_eq!(
+        engine.get_account(2001).unwrap().posted_balance().unwrap(),
+        7_500
+    );
+    assert_eq!(
+        engine.get_account(2002).unwrap().posted_balance().unwrap(),
+        2_500
+    );
 
     // Reverse transfer 300
     let rev = engine
@@ -425,9 +449,18 @@ fn test_linked_atomic_batch_rollback_and_reversal() {
         }])
         .unwrap();
     assert!(rev[0].is_ok());
-    assert_eq!(engine.get_account(2001).unwrap().posted_balance().unwrap(), 10_000);
-    assert_eq!(engine.get_account(2002).unwrap().posted_balance().unwrap(), 0);
-    assert_eq!(engine.get_transfer(300).unwrap().status, TransferStatus::Reversed);
+    assert_eq!(
+        engine.get_account(2001).unwrap().posted_balance().unwrap(),
+        10_000
+    );
+    assert_eq!(
+        engine.get_account(2002).unwrap().posted_balance().unwrap(),
+        0
+    );
+    assert_eq!(
+        engine.get_transfer(300).unwrap().status,
+        TransferStatus::Reversed
+    );
 
     // Double reversal MUST fail
     let rev2 = engine
@@ -514,11 +547,14 @@ fn test_strict_idempotency_and_kyc_daily_limit_and_overflow() {
         flags: TransferFlags::NONE,
         memo: FixedStr::empty(),
     };
-    let r1 = engine.submit_transfers(&[tx.clone()]).unwrap();
+    let r1 = engine.submit_transfers(std::slice::from_ref(&tx)).unwrap();
     assert!(matches!(r1[0], TransferOutcome::Committed { .. }));
-    let r2 = engine.submit_transfers(&[tx.clone()]).unwrap();
+    let r2 = engine.submit_transfers(std::slice::from_ref(&tx)).unwrap();
     assert!(matches!(r2[0], TransferOutcome::IdempotentExists { .. }));
-    assert_eq!(engine.get_account(2050).unwrap().posted_balance().unwrap(), 8_000);
+    assert_eq!(
+        engine.get_account(2050).unwrap().posted_balance().unwrap(),
+        8_000
+    );
 
     // Same ID with DIFFERENT amount -> IdempotencyConflict!
     let mut conflict = tx;
@@ -667,7 +703,10 @@ fn test_concurrent_group_commit_zero_sum_stress() {
     let integrity = service.client().verify_integrity().unwrap();
     assert!(integrity.ok);
     assert_eq!(integrity.trial_balance.ledgers[0].assets_net, 32_000_000);
-    assert_eq!(integrity.trial_balance.ledgers[0].liabilities_net, 32_000_000);
+    assert_eq!(
+        integrity.trial_balance.ledgers[0].liabilities_net,
+        32_000_000
+    );
     service.shutdown(false).unwrap();
 }
 

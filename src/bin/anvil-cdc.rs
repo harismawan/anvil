@@ -94,23 +94,26 @@ fn main() {
             }
             "--anvil-tls-ca" => {
                 i += 1;
-                anvil_tls_ca = Some(PathBuf::from(
-                    args.get(i).unwrap_or_else(|| die("--anvil-tls-ca requires a PEM path")),
-                ));
+                anvil_tls_ca =
+                    Some(PathBuf::from(args.get(i).unwrap_or_else(|| {
+                        die("--anvil-tls-ca requires a PEM path")
+                    })));
                 i += 1;
             }
             "--anvil-tls-cert" => {
                 i += 1;
-                anvil_tls_cert = Some(PathBuf::from(
-                    args.get(i).unwrap_or_else(|| die("--anvil-tls-cert requires a PEM path")),
-                ));
+                anvil_tls_cert =
+                    Some(PathBuf::from(args.get(i).unwrap_or_else(|| {
+                        die("--anvil-tls-cert requires a PEM path")
+                    })));
                 i += 1;
             }
             "--anvil-tls-key" => {
                 i += 1;
-                anvil_tls_key = Some(PathBuf::from(
-                    args.get(i).unwrap_or_else(|| die("--anvil-tls-key requires a PEM path")),
-                ));
+                anvil_tls_key =
+                    Some(PathBuf::from(args.get(i).unwrap_or_else(|| {
+                        die("--anvil-tls-key requires a PEM path")
+                    })));
                 i += 1;
             }
             "--anvil-tls-server-name" => {
@@ -168,23 +171,21 @@ fn main() {
         }
     }
 
-    if (anvil_tls_cert.is_some()
-        || anvil_tls_key.is_some()
-        || anvil_tls_server_name.is_some())
+    if (anvil_tls_cert.is_some() || anvil_tls_key.is_some() || anvil_tls_server_name.is_some())
         && anvil_tls_ca.is_none()
     {
-        die::<_, ()>("--anvil-tls-ca is required when using --anvil-tls-cert, --anvil-tls-key, or --anvil-tls-server-name");
+        die::<_, ()>(
+            "--anvil-tls-ca is required when using --anvil-tls-cert, --anvil-tls-key, or --anvil-tls-server-name",
+        );
     }
     let anvil_client_id = match (anvil_tls_cert.as_deref(), anvil_tls_key.as_deref()) {
         (Some(c), Some(k)) => Some((c, k)),
         (None, None) => None,
         _ => die("--anvil-tls-cert and --anvil-tls-key must be provided together"),
     };
-    let anvil_tls = if let Some(ref ca) = anvil_tls_ca {
-        Some(build_client_tls_config(Some(ca.as_path()), anvil_client_id).unwrap_or_else(die))
-    } else {
-        None
-    };
+    let anvil_tls = anvil_tls_ca
+        .as_ref()
+        .map(|ca| build_client_tls_config(Some(ca.as_path()), anvil_client_id).unwrap_or_else(die));
 
     let env_non_empty = |k: &str| env::var(k).ok().filter(|s| !s.is_empty());
     let mut anvil_endpoints: Vec<NetEndpoint> = Vec::new();
@@ -200,7 +201,9 @@ fn main() {
     }
     let dsn = pg_dsn
         .or_else(|| env_non_empty("ANVIL_PG_DSN"))
-        .unwrap_or_else(|| die("PostgreSQL DSN required via ANVIL_PG_DSN, --pg-dsn-file, or --pg-dsn"));
+        .unwrap_or_else(|| {
+            die("PostgreSQL DSN required via ANVIL_PG_DSN, --pg-dsn-file, or --pg-dsn")
+        });
     let pg_cfg = PgConfig::parse_dsn(&dsn).unwrap_or_else(die);
     // Reconcile calls `Metrics` + `TrialBalance` (Client/Admin scope), while CDC streaming
     // calls `FetchWalFrames` + `AckCdcLsn` (Replication/Admin scope) (N-P1-06).
@@ -218,7 +221,8 @@ fn main() {
     install_shutdown_handlers();
 
     if reconcile_once {
-        let mut pg = connect_pg_with_retry(&pg_cfg, 10, Duration::from_millis(500)).unwrap_or_else(die);
+        let mut pg =
+            connect_pg_with_retry(&pg_cfg, 10, Duration::from_millis(500)).unwrap_or_else(die);
         if init_schema {
             pg.init_schema().unwrap_or_else(die);
         }
@@ -230,7 +234,10 @@ fn main() {
         )
         .unwrap_or_else(die);
         let rep = reconcile_anvil_with_postgres(shard_id, &mut anvil, &mut pg).unwrap_or_else(die);
-        println!("=== Cross-System Reconciliation (Shard {}) ===", rep.shard_id);
+        println!(
+            "=== Cross-System Reconciliation (Shard {}) ===",
+            rep.shard_id
+        );
         println!(
             "Anvil Hot Core: lsn={}  head_hash={}",
             rep.anvil_lsn, rep.anvil_head_hash
@@ -240,9 +247,15 @@ fn main() {
             rep.pg_checkpoint_lsn, rep.pg_head_hash
         );
         println!("PG Double-Entry Balanced: {}", rep.pg_double_entry_balanced);
-        println!("Caught Up & Hash Match:   {}", rep.caught_up_and_hash_matched);
+        println!(
+            "Caught Up & Hash Match:   {}",
+            rep.caught_up_and_hash_matched
+        );
         println!("Balances Match Exactly:   {}", rep.balances_matched);
-        println!("OVERALL RECONCILE:        {}", if rep.ok { "PASS" } else { "MISMATCH" });
+        println!(
+            "OVERALL RECONCILE:        {}",
+            if rep.ok { "PASS" } else { "MISMATCH" }
+        );
         if !rep.ok {
             process::exit(1);
         }
@@ -326,7 +339,10 @@ fn connect_pg_with_retry(
         }
     }
     Err(last_err.unwrap_or_else(|| {
-        anvil::BankError::new(anvil::ErrorCode::StorageIo, "failed to connect to PostgreSQL")
+        anvil::BankError::new(
+            anvil::ErrorCode::StorageIo,
+            "failed to connect to PostgreSQL",
+        )
     }))
 }
 

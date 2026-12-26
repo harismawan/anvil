@@ -34,12 +34,14 @@ use crate::domain::account::{Account, AccountFlags, AccountType, CreateAccountIn
 use crate::domain::customer::{CreateCustomerInput, Customer, CustomerStatus, KycTier};
 use crate::domain::eod::TrialBalanceReport;
 use crate::domain::product::{CreateProductInput, Product};
-use crate::domain::transfer::{Transfer, TransferFlags, TransferInput, TransferStatus, transfer_code};
+use crate::domain::transfer::{
+    Transfer, TransferFlags, TransferInput, TransferStatus, transfer_code,
+};
 use crate::engine::{BankClient, EngineMetrics, ExecutionOrigin, TransferOutcome};
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::{FastMap, Sha256, crc32c, crc32c_update};
-use crate::protocol::{NetEndpoint, canonical_socket_addr};
 use crate::protocol::binary::BinaryClient;
+use crate::protocol::{NetEndpoint, canonical_socket_addr};
 use crate::storage::codec::{BinReader, BinWriter};
 use crate::storage::wal::{acquire_dir_lock, fsync_dir};
 use crate::types::{
@@ -88,8 +90,8 @@ pub const fn transit_gl_account_id(ledger_id: LedgerId) -> AccountId {
 
 #[inline]
 pub const fn splitmix_account_id(account_id: AccountId) -> u64 {
-    let mut x = (account_id as u64)
-        ^ ((account_id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut x =
+        (account_id as u64) ^ ((account_id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -534,7 +536,10 @@ impl ShardEndpoint {
         match self {
             Self::Local(c) => {
                 if replica_idx != 0 {
-                    return Err(BankError::new(ErrorCode::InvalidInput, "invalid replica index"));
+                    return Err(BankError::new(
+                        ErrorCode::InvalidInput,
+                        "invalid replica index",
+                    ));
                 }
                 c.metrics()
             }
@@ -546,7 +551,10 @@ impl ShardEndpoint {
             }
             Self::Remote { config, .. } => {
                 if replica_idx >= config.addrs.len() {
-                    return Err(BankError::new(ErrorCode::InvalidInput, "invalid replica index"));
+                    return Err(BankError::new(
+                        ErrorCode::InvalidInput,
+                        "invalid replica index",
+                    ));
                 }
                 let mut cli = Self::connect_remote_idx(
                     config,
@@ -563,7 +571,10 @@ impl ShardEndpoint {
         match self {
             Self::Local(c) => {
                 if replica_idx != 0 {
-                    return Err(BankError::new(ErrorCode::InvalidInput, "invalid replica index"));
+                    return Err(BankError::new(
+                        ErrorCode::InvalidInput,
+                        "invalid replica index",
+                    ));
                 }
                 c.promote_to_primary(new_term)
             }
@@ -575,7 +586,10 @@ impl ShardEndpoint {
             }
             Self::Remote { config, .. } => {
                 if replica_idx >= config.addrs.len() {
-                    return Err(BankError::new(ErrorCode::InvalidInput, "invalid replica index"));
+                    return Err(BankError::new(
+                        ErrorCode::InvalidInput,
+                        "invalid replica index",
+                    ));
                 }
                 let mut cli = Self::connect_remote_idx(
                     config,
@@ -592,7 +606,10 @@ impl ShardEndpoint {
         match self {
             Self::Local(c) => {
                 if replica_idx != 0 {
-                    return Err(BankError::new(ErrorCode::InvalidInput, "invalid replica index"));
+                    return Err(BankError::new(
+                        ErrorCode::InvalidInput,
+                        "invalid replica index",
+                    ));
                 }
                 c.demote_to_follower(new_term)
             }
@@ -604,7 +621,10 @@ impl ShardEndpoint {
             }
             Self::Remote { config, .. } => {
                 if replica_idx >= config.addrs.len() {
-                    return Err(BankError::new(ErrorCode::InvalidInput, "invalid replica index"));
+                    return Err(BankError::new(
+                        ErrorCode::InvalidInput,
+                        "invalid replica index",
+                    ));
                 }
                 let mut cli = Self::connect_remote_idx(
                     config,
@@ -637,7 +657,10 @@ impl ShardEndpoint {
             Self::Local(_) | Self::LocalHa { .. } => self.demote_replica(replica_idx, new_term),
             Self::Remote { config, .. } => {
                 if replica_idx >= config.addrs.len() {
-                    return Err(BankError::new(ErrorCode::InvalidInput, "invalid replica index"));
+                    return Err(BankError::new(
+                        ErrorCode::InvalidInput,
+                        "invalid replica index",
+                    ));
                 }
                 let mut cli = Self::connect_remote_idx(
                     config,
@@ -824,7 +847,10 @@ impl ShardEndpoint {
     pub fn get_account(&self, id: AccountId) -> BankResult<Account> {
         if let Some(c) = self.active_local_client() {
             c.get_account(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::AccountNotFound, format!("account {id} not found"))
+                BankError::new(
+                    ErrorCode::AccountNotFound,
+                    format!("account {id} not found"),
+                )
             })
         } else {
             self.with_remote(|c| c.get_account(id))
@@ -834,7 +860,10 @@ impl ShardEndpoint {
     pub fn get_transfer(&self, id: TransferId) -> BankResult<Transfer> {
         if let Some(c) = self.active_local_client() {
             c.get_transfer(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::TransferNotFound, format!("transfer {id} not found"))
+                BankError::new(
+                    ErrorCode::TransferNotFound,
+                    format!("transfer {id} not found"),
+                )
             })
         } else {
             self.with_remote(|c| c.get_transfer(id))
@@ -868,8 +897,12 @@ impl ShardEndpoint {
             let mut out = Vec::new();
             let mut offset = 0usize;
             loop {
-                let (page, has_more) =
-                    c.list_accounts_page(offset, PAGE_LIMIT as usize, bucket_filter, required_flags)?;
+                let (page, has_more) = c.list_accounts_page(
+                    offset,
+                    PAGE_LIMIT as usize,
+                    bucket_filter,
+                    required_flags,
+                )?;
                 let n = page.len();
                 out.extend(page);
                 if !has_more || n == 0 {
@@ -1294,6 +1327,7 @@ impl CoordinatorLog {
             }
             let mut f = OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&path)?;
@@ -1357,11 +1391,12 @@ impl CoordinatorLog {
                 }
                 return Err(BankError::io(e));
             }
-            if force_sync && self.sync_on_write {
-                if let Err(e) = f.sync_data() {
-                    self.poisoned = true;
-                    return Err(BankError::io(e));
-                }
+            if force_sync
+                && self.sync_on_write
+                && let Err(e) = f.sync_data()
+            {
+                self.poisoned = true;
+                return Err(BankError::io(e));
             }
             self.file_size += buf.len() as u64;
         }
@@ -1606,7 +1641,10 @@ impl BucketGate {
         buckets.sort_unstable();
         buckets.dedup();
         if buckets.is_empty() {
-            return Ok(BucketSharedGuard { gate: self, buckets });
+            return Ok(BucketSharedGuard {
+                gate: self,
+                buckets,
+            });
         }
         let mut st = self.state.lock().unwrap();
         loop {
@@ -1626,7 +1664,10 @@ impl BucketGate {
         for &b in &buckets {
             *st.active.entry(b).or_insert(0) += 1;
         }
-        Ok(BucketSharedGuard { gate: self, buckets })
+        Ok(BucketSharedGuard {
+            gate: self,
+            buckets,
+        })
     }
 
     fn acquire_exclusive(&self, bucket: u16) -> BucketExclusiveGuard<'_> {
@@ -1703,13 +1744,13 @@ impl ShardedCluster {
                 "ShardedCluster requires at least 1 shard",
             ));
         }
-        if let ShardStrategy::VirtualBuckets { num_buckets } = strategy {
-            if num_buckets == 0 {
-                return Err(BankError::new(
-                    ErrorCode::InvalidInput,
-                    "VirtualBuckets requires num_buckets >= 1",
-                ));
-            }
+        if let ShardStrategy::VirtualBuckets { num_buckets } = strategy
+            && num_buckets == 0
+        {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "VirtualBuckets requires num_buckets >= 1",
+            ));
         }
 
         let log = CoordinatorLog::open(coord_dir.as_deref(), sync_coord_log)?;
@@ -1949,7 +1990,12 @@ impl ShardedCluster {
                     format!("shard {shard_idx} out of range"),
                 )
             })?;
-            let term = rt.topology.shards.get(shard_idx).map(|s| s.term).unwrap_or(0);
+            let term = rt
+                .topology
+                .shards
+                .get(shard_idx)
+                .map(|s| s.term)
+                .unwrap_or(0);
             let idx = ep.active_primary_idx();
             (ep, idx, term)
         };
@@ -1976,7 +2022,12 @@ impl ShardedCluster {
                             format!("shard {shard_idx} out of range"),
                         )
                     })?;
-                    let term = rt.topology.shards.get(shard_idx).map(|s| s.term).unwrap_or(0);
+                    let term = rt
+                        .topology
+                        .shards
+                        .get(shard_idx)
+                        .map(|s| s.term)
+                        .unwrap_or(0);
                     let idx = ep.active_primary_idx();
                     (ep, idx, term)
                 };
@@ -2232,7 +2283,10 @@ impl ShardedCluster {
             if target_shard >= rt.shards.len() {
                 return Err(BankError::new(
                     ErrorCode::InvalidInput,
-                    format!("target_shard {target_shard} out of range (count={})", rt.shards.len()),
+                    format!(
+                        "target_shard {target_shard} out of range (count={})",
+                        rt.shards.len()
+                    ),
                 ));
             }
             if rt.topology.active_migration.is_some() {
@@ -2419,7 +2473,8 @@ impl ShardedCluster {
                     }
                 }
 
-                let drain_via_debit = (acct.account_type.is_debit_normal() && plan.posted_balance < 0)
+                let drain_via_debit = (acct.account_type.is_debit_normal()
+                    && plan.posted_balance < 0)
                     || (!acct.account_type.is_debit_normal() && plan.posted_balance > 0);
                 let (src_debit, src_credit, dst_debit, dst_credit) = if drain_via_debit {
                     (acct.id, transit_id, transit_id, acct.id)
@@ -2466,10 +2521,16 @@ impl ShardedCluster {
                     });
                     (
                         h1.join().unwrap_or_else(|_| {
-                            Err(BankError::new(ErrorCode::ProtocolError, "migration prepare thread panicked"))
+                            Err(BankError::new(
+                                ErrorCode::ProtocolError,
+                                "migration prepare thread panicked",
+                            ))
                         }),
                         h2.join().unwrap_or_else(|_| {
-                            Err(BankError::new(ErrorCode::ProtocolError, "migration prepare thread panicked"))
+                            Err(BankError::new(
+                                ErrorCode::ProtocolError,
+                                "migration prepare thread panicked",
+                            ))
                         }),
                     )
                 });
@@ -2543,10 +2604,16 @@ impl ShardedCluster {
                     });
                     (
                         h1.join().unwrap_or_else(|_| {
-                            Err(BankError::new(ErrorCode::ProtocolError, "migration post thread panicked"))
+                            Err(BankError::new(
+                                ErrorCode::ProtocolError,
+                                "migration post thread panicked",
+                            ))
                         }),
                         h2.join().unwrap_or_else(|_| {
-                            Err(BankError::new(ErrorCode::ProtocolError, "migration post thread panicked"))
+                            Err(BankError::new(
+                                ErrorCode::ProtocolError,
+                                "migration post thread panicked",
+                            ))
                         }),
                     )
                 });
@@ -2659,8 +2726,7 @@ impl ShardedCluster {
             let rep = self.migrate_bucket(bucket, dst as usize)?;
             moved_buckets += 1;
             migrated_accounts += rep.migrated_accounts;
-            total_balance_moved =
-                checked_add_u128(total_balance_moved, rep.total_balance_moved)?;
+            total_balance_moved = checked_add_u128(total_balance_moved, rep.total_balance_moved)?;
         }
 
         let (new_epoch, counts) = {
@@ -2686,12 +2752,13 @@ impl ShardedCluster {
     }
 
     pub fn force_failover_shard(&self, shard_idx: usize) -> BankResult<FailoverEvent> {
-        self.failover_shard_internal(shard_idx, true)?.ok_or_else(|| {
-            BankError::new(
-                ErrorCode::ShardUnavailable,
-                format!("shard {shard_idx} has no reachable standby follower to promote"),
-            )
-        })
+        self.failover_shard_internal(shard_idx, true)?
+            .ok_or_else(|| {
+                BankError::new(
+                    ErrorCode::ShardUnavailable,
+                    format!("shard {shard_idx} has no reachable standby follower to promote"),
+                )
+            })
     }
 
     fn failover_shard_internal(
@@ -2738,10 +2805,8 @@ impl ShardedCluster {
             Ok(m) => {
                 max_seen_term = max_seen_term.max(m.term);
                 // Active primary is healthy ONLY if still Primary, NOT WAL-poisoned, and term >= topo term!
-                let healthy = !force
-                    && m.role_is_primary
-                    && !m.wal_poisoned
-                    && m.term >= current_topo_term;
+                let healthy =
+                    !force && m.role_is_primary && !m.wal_poisoned && m.term >= current_topo_term;
                 (healthy, m.term)
             }
             Err(_) => (false, 0),
@@ -2921,6 +2986,7 @@ impl ShardedCluster {
     /// - Fences any recovered crashed old Primary still claiming `Primary` with `term <= active_term`
     /// - Retargets any lagging/stale/dormant Follower (`term < active_term` or `last_lsn < active_lsn`)
     ///   to follow the active Primary via `WireOpcode::FollowLeader`.
+    ///
     /// Never demotes a strictly higher-term externally promoted Primary.
     pub fn reconcile_shard_standbys(&self, shard_idx: usize) -> BankResult<usize> {
         let (ep, per_shard_lock) = {
@@ -3251,7 +3317,7 @@ impl ShardedCluster {
                     let origin = prev_loc.origin_shard as usize;
                     if origin == d_shard && origin == c_shard {
                         let out = self.with_shard_failover(origin, |ep| {
-                            ep.submit_transfers(&[input.clone()])
+                            ep.submit_transfers(std::slice::from_ref(&input))
                         })?;
                         let outcome = out.into_iter().next().unwrap();
                         match &outcome {
@@ -3367,18 +3433,22 @@ impl ShardedCluster {
             // CRITICAL (D-P0-02): In VirtualBuckets clusters, persist write-ahead `ALOC(Intent)`
             // durably (`force_sync = true`, propagating `?`) BEFORE dispatching to `d_shard`!
             if is_elastic {
-                self.coord_log.lock().unwrap().append_local(&LocalRoutedRecord {
-                    tx_id: input.id,
-                    state: LocalTxState::Intent,
-                    origin_shard: d_shard as u32,
-                    fingerprint: fp,
-                    lsn: 0,
-                    amount: 0,
-                    status: TransferStatus::Pending,
-                })?;
+                self.coord_log
+                    .lock()
+                    .unwrap()
+                    .append_local(&LocalRoutedRecord {
+                        tx_id: input.id,
+                        state: LocalTxState::Intent,
+                        origin_shard: d_shard as u32,
+                        fingerprint: fp,
+                        lsn: 0,
+                        amount: 0,
+                        status: TransferStatus::Pending,
+                    })?;
             }
-            let out =
-                self.with_shard_failover(d_shard, |ep| ep.submit_transfers(&[input.clone()]))?;
+            let out = self.with_shard_failover(d_shard, |ep| {
+                ep.submit_transfers(std::slice::from_ref(&input))
+            })?;
             let outcome = out.into_iter().next().unwrap();
             if is_elastic {
                 match &outcome {
@@ -3394,26 +3464,32 @@ impl ShardedCluster {
                         amount,
                         status,
                     } => {
-                        self.coord_log.lock().unwrap().append_local(&LocalRoutedRecord {
-                            tx_id: *id,
-                            state: LocalTxState::Committed,
-                            origin_shard: d_shard as u32,
-                            fingerprint: fp,
-                            lsn: *lsn,
-                            amount: *amount,
-                            status: *status,
-                        })?;
+                        self.coord_log
+                            .lock()
+                            .unwrap()
+                            .append_local(&LocalRoutedRecord {
+                                tx_id: *id,
+                                state: LocalTxState::Committed,
+                                origin_shard: d_shard as u32,
+                                fingerprint: fp,
+                                lsn: *lsn,
+                                amount: *amount,
+                                status: *status,
+                            })?;
                     }
                     TransferOutcome::Rejected { .. } => {
-                        self.coord_log.lock().unwrap().append_local(&LocalRoutedRecord {
-                            tx_id: input.id,
-                            state: LocalTxState::Rejected,
-                            origin_shard: d_shard as u32,
-                            fingerprint: fp,
-                            lsn: 0,
-                            amount: 0,
-                            status: TransferStatus::VoidRecord,
-                        })?;
+                        self.coord_log
+                            .lock()
+                            .unwrap()
+                            .append_local(&LocalRoutedRecord {
+                                tx_id: input.id,
+                                state: LocalTxState::Rejected,
+                                origin_shard: d_shard as u32,
+                                fingerprint: fp,
+                                lsn: 0,
+                                amount: 0,
+                                status: TransferStatus::VoidRecord,
+                            })?;
                     }
                 }
             }
@@ -3486,10 +3562,16 @@ impl ShardedCluster {
             });
             (
                 h1.join().unwrap_or_else(|_| {
-                    Err(BankError::new(ErrorCode::ProtocolError, "2PC prepare thread panicked"))
+                    Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "2PC prepare thread panicked",
+                    ))
                 }),
                 h2.join().unwrap_or_else(|_| {
-                    Err(BankError::new(ErrorCode::ProtocolError, "2PC prepare thread panicked"))
+                    Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "2PC prepare thread panicked",
+                    ))
                 }),
             )
         });
@@ -3547,8 +3629,7 @@ impl ShardedCluster {
         let mut aborted = 0usize;
 
         for mut rec in unresolved {
-            let buckets =
-                self.buckets_for_accounts(&[rec.debit_account_id, rec.credit_account_id]);
+            let buckets = self.buckets_for_accounts(&[rec.debit_account_id, rec.credit_account_id]);
             // Acquire BucketGate when unfenced so 2PC recovery never races live migration (R2-P1-09)
             let Ok(_bg) = self.bucket_gate.acquire_shared(&buckets) else {
                 continue;
@@ -3593,28 +3674,34 @@ impl ShardedCluster {
             let origin = latest.origin_shard as usize;
             if let Ok(tx) = self.with_shard_failover(origin, |ep| ep.get_transfer(latest.tx_id)) {
                 if tx.canonical_fingerprint() == latest.fingerprint {
-                    self.coord_log.lock().unwrap().append_local(&LocalRoutedRecord {
-                        tx_id: tx.id,
-                        state: LocalTxState::Committed,
-                        origin_shard: latest.origin_shard,
-                        fingerprint: latest.fingerprint,
-                        lsn: tx.lsn,
-                        amount: tx.amount,
-                        status: tx.status,
-                    })?;
+                    self.coord_log
+                        .lock()
+                        .unwrap()
+                        .append_local(&LocalRoutedRecord {
+                            tx_id: tx.id,
+                            state: LocalTxState::Committed,
+                            origin_shard: latest.origin_shard,
+                            fingerprint: latest.fingerprint,
+                            lsn: tx.lsn,
+                            amount: tx.amount,
+                            status: tx.status,
+                        })?;
                     committed += 1;
                 } else {
                     // Existing transfer on origin shard has a DIFFERENT fingerprint than this
                     // stale Intent -> clear as Rejected so retries properly report IdempotencyConflict!
-                    self.coord_log.lock().unwrap().append_local(&LocalRoutedRecord {
-                        tx_id: latest.tx_id,
-                        state: LocalTxState::Rejected,
-                        origin_shard: latest.origin_shard,
-                        fingerprint: latest.fingerprint,
-                        lsn: 0,
-                        amount: 0,
-                        status: TransferStatus::VoidRecord,
-                    })?;
+                    self.coord_log
+                        .lock()
+                        .unwrap()
+                        .append_local(&LocalRoutedRecord {
+                            tx_id: latest.tx_id,
+                            state: LocalTxState::Rejected,
+                            origin_shard: latest.origin_shard,
+                            fingerprint: latest.fingerprint,
+                            lsn: 0,
+                            amount: 0,
+                            status: TransferStatus::VoidRecord,
+                        })?;
                 }
             }
         }
@@ -3673,10 +3760,16 @@ impl ShardedCluster {
             });
             (
                 h1.join().unwrap_or_else(|_| {
-                    Err(BankError::new(ErrorCode::ProtocolError, "2PC commit thread panicked"))
+                    Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "2PC commit thread panicked",
+                    ))
                 }),
                 h2.join().unwrap_or_else(|_| {
-                    Err(BankError::new(ErrorCode::ProtocolError, "2PC commit thread panicked"))
+                    Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "2PC commit thread panicked",
+                    ))
                 }),
             )
         });
@@ -3743,10 +3836,16 @@ impl ShardedCluster {
             });
             (
                 h1.join().unwrap_or_else(|_| {
-                    Err(BankError::new(ErrorCode::ProtocolError, "2PC abort thread panicked"))
+                    Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "2PC abort thread panicked",
+                    ))
                 }),
                 h2.join().unwrap_or_else(|_| {
-                    Err(BankError::new(ErrorCode::ProtocolError, "2PC abort thread panicked"))
+                    Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "2PC abort thread panicked",
+                    ))
                 }),
             )
         });
@@ -3771,7 +3870,8 @@ impl ShardedCluster {
                     ..
                 }) => {
                     // CRITICAL (R2-P1-09): Verify it was `PendingVoided`, NEVER swallow `PendingPosted`!
-                    let orig = self.with_shard_failover(shard_idx, |ep| ep.get_transfer(prep_id))?;
+                    let orig =
+                        self.with_shard_failover(shard_idx, |ep| ep.get_transfer(prep_id))?;
                     if orig.status != TransferStatus::PendingVoided {
                         return Err(BankError::new(
                             ErrorCode::IntegrityViolation,

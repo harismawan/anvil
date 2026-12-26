@@ -57,9 +57,24 @@ fn test_binary_tcp_and_http_rest_e2e() {
     bin.register_ledger(1, Currency::IDR).unwrap();
 
     for (id, ty, flags, name) in [
-        (1001, AccountType::Asset, AccountFlags::IS_SYSTEM_GL, "GL_VAULT"),
-        (4001, AccountType::Revenue, AccountFlags::IS_SYSTEM_GL, "GL_FEE"),
-        (5001, AccountType::Expense, AccountFlags::IS_SYSTEM_GL, "GL_INT_EXP"),
+        (
+            1001,
+            AccountType::Asset,
+            AccountFlags::IS_SYSTEM_GL,
+            "GL_VAULT",
+        ),
+        (
+            4001,
+            AccountType::Revenue,
+            AccountFlags::IS_SYSTEM_GL,
+            "GL_FEE",
+        ),
+        (
+            5001,
+            AccountType::Expense,
+            AccountFlags::IS_SYSTEM_GL,
+            "GL_INT_EXP",
+        ),
     ] {
         bin.create_account(&CreateAccountInput {
             id,
@@ -161,10 +176,16 @@ fn test_binary_tcp_and_http_rest_e2e() {
     let (st, body) = http_request(http_addr, "GET", "/v1/accounts/20001", None);
     assert_eq!(st, 200);
     assert_eq!(
-        parse_json(&body).unwrap().get_str("posted_balance").unwrap(),
+        parse_json(&body)
+            .unwrap()
+            .get_str("posted_balance")
+            .unwrap(),
         "3999000"
     );
-    assert_eq!(bin.get_account(20001).unwrap().posted_balance().unwrap(), 3_999_000);
+    assert_eq!(
+        bin.get_account(20001).unwrap().posted_balance().unwrap(),
+        3_999_000
+    );
 
     // 5. Run EOD via Binary TCP and check statement + integrity via HTTP REST
     let mut eod_opts = EodOptions::month_end(20_100);
@@ -179,7 +200,12 @@ fn test_binary_tcp_and_http_rest_e2e() {
 
     let (st, int_body) = http_request(http_addr, "GET", "/v1/integrity", None);
     assert_eq!(st, 200);
-    assert!(parse_json(&int_body).unwrap().get_bool("ok", false).unwrap());
+    assert!(
+        parse_json(&int_body)
+            .unwrap()
+            .get_bool("ok", false)
+            .unwrap()
+    );
 
     // 6. Loan Schedule Preview via HTTP REST
     let (st, sched_body) = http_request(

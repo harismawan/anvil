@@ -138,10 +138,10 @@ impl ClusterTopology {
         for (dst, list) in owned.iter().enumerate() {
             let need = targets[dst].saturating_sub(list.len());
             for _ in 0..need {
-                if let Some((bucket, src)) = excess_iter.next() {
-                    if src != dst as u32 {
-                        moves.push((bucket, src, dst as u32));
-                    }
+                if let Some((bucket, src)) = excess_iter.next()
+                    && src != dst as u32
+                {
+                    moves.push((bucket, src, dst as u32));
                 }
             }
         }
@@ -207,18 +207,17 @@ impl ClusterTopology {
                 "non-virtual-bucket topology must not contain bucket_owners",
             ));
         }
-        if let Some(m) = &self.active_migration {
-            if self.strategy_kind != 2
+        if let Some(m) = &self.active_migration
+            && (self.strategy_kind != 2
                 || (m.bucket as usize) >= self.bucket_owners.len()
                 || (m.source_shard as usize) >= n
                 || (m.target_shard as usize) >= n
-                || m.source_shard == m.target_shard
-            {
-                return Err(BankError::new(
-                    ErrorCode::CorruptRecord,
-                    "topology active_migration contains out-of-bounds bucket or shard index",
-                ));
-            }
+                || m.source_shard == m.target_shard)
+        {
+            return Err(BankError::new(
+                ErrorCode::CorruptRecord,
+                "topology active_migration contains out-of-bounds bucket or shard index",
+            ));
         }
         Ok(())
     }
@@ -289,7 +288,10 @@ impl ClusterTopology {
             for _ in 0..rep_cnt {
                 let bytes = r.read_len_bytes()?;
                 let s = std::str::from_utf8(bytes).map_err(|_| {
-                    BankError::new(ErrorCode::CorruptRecord, "non-UTF8 replica address in topology")
+                    BankError::new(
+                        ErrorCode::CorruptRecord,
+                        "non-UTF8 replica address in topology",
+                    )
                 })?;
                 replicas.push(s.to_string());
             }

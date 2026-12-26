@@ -35,11 +35,10 @@ path = "src/bin/anvil-cdc.rs"
 
 [dependencies]
 # Essential low-level OS & audited TLS 1.3 / mTLS dependencies only:
-# - libc: POSIX signals (SA_RESTART), CSPRNG (getrandom), exclusive locks
-# - rustls (+ ring backend, PEM loader, Mozilla roots): audited native TLS 1.3 & mTLS
+# - libc: POSIX signals (SA_RESTART), CSPRNG (getrandom)
+# - rustls (+ ring backend, built-in PEM loader via rustls-pki-types, Mozilla roots)
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
 webpki-roots = "1"
 
 [profile.release]
@@ -47,7 +46,14 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = false
+strip = true
+
+# Fast release validation profile for PR CI (avoids fat-LTO on every PR;
+# tagged releases in release.yml still use `[profile.release]` + LLVM PGO).
+[profile.ci-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
 
 [profile.bench]
 opt-level = 3

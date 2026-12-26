@@ -196,7 +196,10 @@ impl HashingFileWriter {
         self.writer.write_all(&crc.to_le_bytes())?;
         self.writer.write_all(&sha)?;
         self.writer.flush()?;
-        let file = self.writer.into_inner().map_err(|e| BankError::io(e.into_error()))?;
+        let file = self
+            .writer
+            .into_inner()
+            .map_err(|e| BankError::io(e.into_error()))?;
         file.sync_all()?;
         Ok(())
     }
@@ -321,7 +324,7 @@ impl ColdTable {
         dir: &Path,
         table_id: u64,
         expected_records: usize,
-        mut iter: I,
+        iter: I,
     ) -> BankResult<Self>
     where
         I: Iterator<Item = BankResult<Transfer>>,
@@ -365,7 +368,7 @@ impl ColdTable {
         let mut frame_scratch = Vec::with_capacity(260);
         let mut prev_id: Option<TransferId> = None;
 
-        while let Some(res) = iter.next() {
+        for res in iter {
             let tx = res?;
             if let Some(pid) = prev_id
                 && tx.id <= pid
@@ -380,7 +383,7 @@ impl ColdTable {
             min_lsn = min_lsn.min(tx.lsn);
             max_lsn = max_lsn.max(tx.lsn);
             let offset = out.written;
-            if (record_count as usize) % FENCE_STRIDE == 0 {
+            if (record_count as usize).is_multiple_of(FENCE_STRIDE) {
                 tx_fences.push((tx.id, offset));
             }
             tx_bloom.insert_u128(tx.id);
@@ -580,18 +583,27 @@ impl ColdTable {
         {
             return Err(BankError::new(
                 ErrorCode::CorruptRecord,
-                format!("corrupt non-monotonic SSTable section offsets in '{}'", path.display()),
+                format!(
+                    "corrupt non-monotonic SSTable section offsets in '{}'",
+                    path.display()
+                ),
             ));
         }
         let expected_acct_index_bytes = acct_index_count
             .checked_mul(ACCT_INDEX_ENTRY_SIZE as u64)
             .ok_or_else(|| {
-                BankError::new(ErrorCode::CorruptRecord, "SSTable acct_index_count overflow")
+                BankError::new(
+                    ErrorCode::CorruptRecord,
+                    "SSTable acct_index_count overflow",
+                )
             })?;
         if tx_fence_offset - acct_index_offset != expected_acct_index_bytes {
             return Err(BankError::new(
                 ErrorCode::CorruptRecord,
-                format!("corrupt SSTable acct_index size mismatch in '{}'", path.display()),
+                format!(
+                    "corrupt SSTable acct_index size mismatch in '{}'",
+                    path.display()
+                ),
             ));
         }
 
@@ -600,7 +612,10 @@ impl ColdTable {
             if acct_index_offset != 0 || acct_index_count != 0 {
                 return Err(BankError::new(
                     ErrorCode::CorruptRecord,
-                    format!("corrupt empty SSTable with non-zero data/index in '{}'", path.display()),
+                    format!(
+                        "corrupt empty SSTable with non-zero data/index in '{}'",
+                        path.display()
+                    ),
                 ));
             }
         } else if record_count
@@ -634,9 +649,7 @@ impl ColdTable {
         if (tf_len as u64) != expected_tf_len {
             return Err(BankError::new(
                 ErrorCode::CorruptRecord,
-                format!(
-                    "corrupt SSTable tx_fences count {tf_len} != expected {expected_tf_len}"
-                ),
+                format!("corrupt SSTable tx_fences count {tf_len} != expected {expected_tf_len}"),
             ));
         }
         let mut tx_fences = Vec::with_capacity(tf_len);
@@ -671,9 +684,7 @@ impl ColdTable {
         if (af_len as u64) != expected_af_len {
             return Err(BankError::new(
                 ErrorCode::CorruptRecord,
-                format!(
-                    "corrupt SSTable acct_fences count {af_len} != expected {expected_af_len}"
-                ),
+                format!("corrupt SSTable acct_fences count {af_len} != expected {expected_af_len}"),
             ));
         }
         let mut acct_fences = Vec::with_capacity(af_len);
@@ -1102,19 +1113,19 @@ impl ColdStore {
         if self.tables.len() <= 1 {
             return Ok(None);
         }
-        let expected_records: usize = self
-            .tables
-            .iter()
-            .fold(0usize, |acc, t| {
-                acc.saturating_add(usize::try_from(t.record_count).unwrap_or(usize::MAX))
-            });
+        let expected_records: usize = self.tables.iter().fold(0usize, |acc, t| {
+            acc.saturating_add(usize::try_from(t.record_count).unwrap_or(usize::MAX))
+        });
 
         let mut iters: Vec<ColdTableIter> = Vec::with_capacity(self.tables.len());
         let mut heap: BinaryHeap<MergeHeapItem> = BinaryHeap::with_capacity(self.tables.len());
         for (idx, tbl) in self.tables.iter().enumerate() {
             let mut it = ColdTableIter::new(tbl)?;
             if let Some(tx) = it.next_transfer()? {
-                heap.push(MergeHeapItem { tx, source_idx: idx });
+                heap.push(MergeHeapItem {
+                    tx,
+                    source_idx: idx,
+                });
             }
             iters.push(it);
         }
@@ -1161,12 +1172,8 @@ impl ColdStore {
             heap,
             last_emitted_id: None,
         };
-        let compacted = ColdTable::build_from_sorted_stream(
-            &self.dir,
-            new_tid,
-            expected_records,
-            merge_iter,
-        )?;
+        let compacted =
+            ColdTable::build_from_sorted_stream(&self.dir, new_tid, expected_records, merge_iter)?;
         self.next_table_id = next_tid;
 
         let old_tables = std::mem::replace(&mut self.tables, vec![compacted]);
@@ -1224,7 +1231,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp_dir(tag: &str) -> PathBuf {
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let p = std::env::temp_dir().join(format!("anvil_sst_{tag}_{ts}"));
         let _ = fs::remove_dir_all(&p);
         p

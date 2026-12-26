@@ -32,6 +32,7 @@ impl CustomerType {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> BankResult<Self> {
         match s.to_ascii_uppercase().as_str() {
             "INDIVIDUAL" => Ok(Self::Individual),
@@ -42,6 +43,14 @@ impl CustomerType {
                 format!("unknown customer_type '{s}'"),
             )),
         }
+    }
+}
+
+impl std::str::FromStr for CustomerType {
+    type Err = crate::error::BankError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str(s)
     }
 }
 
@@ -77,6 +86,7 @@ impl KycTier {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> BankResult<Self> {
         match s.to_ascii_uppercase().as_str() {
             "UNVERIFIED" => Ok(Self::Unverified),
@@ -88,6 +98,14 @@ impl KycTier {
                 format!("unknown kyc_tier '{s}'"),
             )),
         }
+    }
+}
+
+impl std::str::FromStr for KycTier {
+    type Err = crate::error::BankError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str(s)
     }
 }
 
@@ -120,6 +138,7 @@ impl CustomerStatus {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> BankResult<Self> {
         match s.to_ascii_uppercase().as_str() {
             "ACTIVE" => Ok(Self::Active),
@@ -130,6 +149,14 @@ impl CustomerStatus {
                 format!("unknown customer status '{s}'"),
             )),
         }
+    }
+}
+
+impl std::str::FromStr for CustomerStatus {
+    type Err = crate::error::BankError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str(s)
     }
 }
 

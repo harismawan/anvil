@@ -424,13 +424,12 @@ fn emit_wal_record_sql(shard_id: u32, rec: &WalRecord, sql: &mut String) -> Bank
             let min_bal = r.read_u128()?;
             let max_debit = r.read_u128()?;
             let ts = r.read_u64()?;
-            let nano_reset = if flags.contains(AccountFlags::CLOSED)
-                || flags.contains(AccountFlags::MIGRATED)
-            {
-                "accrued_interest_nano = 0, "
-            } else {
-                ""
-            };
+            let nano_reset =
+                if flags.contains(AccountFlags::CLOSED) || flags.contains(AccountFlags::MIGRATED) {
+                    "accrued_interest_nano = 0, "
+                } else {
+                    ""
+                };
             // Gate on monotonic checkpoint LSN instead of wall-clock timestamp (R2-P1-13).
             let _ = writeln!(
                 sql,

@@ -297,7 +297,9 @@ fn main() {
             retain_recent: hot_retain,
         },
         other => {
-            eprintln!("error: --retention-mode must be 'cold-sstable' or 'hybrid-cdc', got '{other}'");
+            eprintln!(
+                "error: --retention-mode must be 'cold-sstable' or 'hybrid-cdc', got '{other}'"
+            );
             process::exit(2);
         }
     };
@@ -357,7 +359,9 @@ fn main() {
     });
 
     if let Some(ref ids) = allowed_replicas {
-        service.replication_hub().set_allowed_replicas(Some(ids.clone()));
+        service
+            .replication_hub()
+            .set_allowed_replicas(Some(ids.clone()));
     }
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -377,16 +381,12 @@ fn main() {
         eprintln!("error: --leader-tls-ca is required when configuring leader TLS/mTLS");
         process::exit(2);
     }
-    let leader_tls = if let Some(ca) = leader_tls_ca.as_deref() {
-        Some(
-            build_client_tls_config(Some(ca), leader_client_id).unwrap_or_else(|e| {
-                eprintln!("fatal: failed to load leader TLS config: {e}");
-                process::exit(1);
-            }),
-        )
-    } else {
-        None
-    };
+    let leader_tls = leader_tls_ca.as_deref().map(|ca| {
+        build_client_tls_config(Some(ca), leader_client_id).unwrap_or_else(|e| {
+            eprintln!("fatal: failed to load leader TLS config: {e}");
+            process::exit(1);
+        })
+    });
 
     // Spawn lifecycle-managed replicator even on Primary nodes (sleeps dormant until
     // demoted + retargeted via `WireOpcode::FollowLeader`, D-P1-01).
@@ -405,7 +405,10 @@ fn main() {
             }
             Ok(None) => {}
             Err(e) => {
-                eprintln!("warning: ignoring unreadable leader.addr in {}: {e}", dir.display());
+                eprintln!(
+                    "warning: ignoring unreadable leader.addr in {}: {e}",
+                    dir.display()
+                );
             }
         }
     }
@@ -430,7 +433,9 @@ fn main() {
     );
 
     if tls_client_ca.is_some() && (tls_cert.is_none() || tls_key.is_none()) {
-        eprintln!("error: --tls-client-ca requires both --tls-cert and --tls-key (refusing cleartext fail-open)");
+        eprintln!(
+            "error: --tls-client-ca requires both --tls-cert and --tls-key (refusing cleartext fail-open)"
+        );
         process::exit(2);
     }
     let tls_server_cfg = match (&tls_cert, &tls_key) {
@@ -455,23 +460,31 @@ fn main() {
             .filter(|s| !s.is_empty()),
     };
 
-    let mut bin_cfg = BinaryServerConfig::default();
-    bin_cfg.auth = auth.clone();
-    bin_cfg.tls = tls_server_cfg.clone();
-    bin_cfg.replicator = replicator.as_ref().map(|r| r.handle());
+    let bin_cfg = BinaryServerConfig {
+        auth: auth.clone(),
+        tls: tls_server_cfg.clone(),
+        replicator: replicator.as_ref().map(|r| r.handle()),
+        ..BinaryServerConfig::default()
+    };
 
-    let bin_server =
-        BinaryServer::start_with_config(&bin_addr, service.client(), Arc::clone(&shutdown), bin_cfg)
-            .unwrap_or_else(|e| {
-                eprintln!("fatal: failed to bind binary TCP server on {bin_addr}: {e}");
-                process::exit(1);
-            });
+    let bin_server = BinaryServer::start_with_config(
+        &bin_addr,
+        service.client(),
+        Arc::clone(&shutdown),
+        bin_cfg,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("fatal: failed to bind binary TCP server on {bin_addr}: {e}");
+        process::exit(1);
+    });
 
-    let mut http_cfg = HttpServerConfig::default();
-    http_cfg.auth = auth.clone();
-    http_cfg.tls = tls_server_cfg.clone();
     // If a dedicated admin listener is configured, disable admin routes on the public HTTP port!
-    http_cfg.allow_admin_routes = admin_http_addr.is_none();
+    let http_cfg = HttpServerConfig {
+        auth: auth.clone(),
+        tls: tls_server_cfg.clone(),
+        allow_admin_routes: admin_http_addr.is_none(),
+        ..HttpServerConfig::default()
+    };
 
     let http_server = HttpServer::start_with_config(
         &http_addr,
@@ -485,10 +498,12 @@ fn main() {
     });
 
     let admin_http_server = admin_http_addr.as_deref().map(|addr| {
-        let mut admin_cfg = HttpServerConfig::default();
-        admin_cfg.auth = auth.clone();
-        admin_cfg.tls = tls_server_cfg.clone();
-        admin_cfg.allow_admin_routes = true;
+        let admin_cfg = HttpServerConfig {
+            auth: auth.clone(),
+            tls: tls_server_cfg.clone(),
+            allow_admin_routes: true,
+            ..HttpServerConfig::default()
+        };
         HttpServer::start_with_config(addr, service.client(), Arc::clone(&shutdown), admin_cfg)
             .unwrap_or_else(|e| {
                 eprintln!("fatal: failed to bind admin HTTP server on {addr}: {e}");

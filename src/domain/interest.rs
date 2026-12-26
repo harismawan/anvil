@@ -216,8 +216,16 @@ mod tests {
         let sched = generate_loan_schedule(1_200_000_000, 120_000, 12).unwrap();
         assert_eq!(sched.installments.len(), 12);
         assert_eq!(sched.installments.last().unwrap().closing_principal, 0);
-        let sum_principal: u128 = sched.installments.iter().map(|i| i.principal_component).sum();
-        let sum_interest: u128 = sched.installments.iter().map(|i| i.interest_component).sum();
+        let sum_principal: u128 = sched
+            .installments
+            .iter()
+            .map(|i| i.principal_component)
+            .sum();
+        let sum_interest: u128 = sched
+            .installments
+            .iter()
+            .map(|i| i.interest_component)
+            .sum();
         assert_eq!(sum_principal, 1_200_000_000);
         assert_eq!(sum_interest, sched.total_interest);
         assert_eq!(sum_principal + sum_interest, sched.total_payment);

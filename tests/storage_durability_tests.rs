@@ -104,7 +104,9 @@ fn test_hybrid_cdc_eviction_preserves_idempotency_and_blocks_partial_statement()
     let bob_before = engine.get_account(2002).unwrap().posted_balance().unwrap();
 
     // F-02 (1): Retrying evicted tx10 MUST return IdempotentExists (ZERO double-spend!)
-    let retry_ok = engine.submit_transfers(&[tx10.clone()]).unwrap();
+    let retry_ok = engine
+        .submit_transfers(std::slice::from_ref(&tx10))
+        .unwrap();
     assert!(matches!(
         retry_ok[0],
         TransferOutcome::IdempotentExists { id: 10, .. }
@@ -145,12 +147,15 @@ fn test_hybrid_cdc_eviction_preserves_idempotency_and_blocks_partial_statement()
         TransferOutcome::IdempotentExists { id: 10, .. }
     ));
     assert_eq!(
-        reopened.get_account(2002).unwrap().posted_balance().unwrap(),
+        reopened
+            .get_account(2002)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
         bob_before
     );
     let _ = fs::remove_dir_all(&dir);
 }
-
 
 #[test]
 fn test_prelock_sst_protection_snapshot_header_tamper_and_wal_zero_hole() {
@@ -219,8 +224,10 @@ fn test_prelock_sst_protection_snapshot_header_tamper_and_wal_zero_hole() {
     let wal_dir = tmp_dir("s09_zero_hole");
     let wal_cfg = WalConfig::new(&wal_dir);
     let (mut wal, _, _) = Wal::open(wal_cfg.clone(), 0, [0u8; 32]).unwrap();
-    wal.append(WalRecordType::RegisterLedger, 100, b"payload1").unwrap();
-    wal.append(WalRecordType::RegisterLedger, 200, b"payload2").unwrap();
+    wal.append(WalRecordType::RegisterLedger, 100, b"payload1")
+        .unwrap();
+    wal.append(WalRecordType::RegisterLedger, 200, b"payload2")
+        .unwrap();
     drop(wal);
 
     let seg1 = wal_dir.join("wal-00000001.log");
@@ -232,7 +239,9 @@ fn test_prelock_sst_protection_snapshot_header_tamper_and_wal_zero_hole() {
     }
     fs::write(&seg1, &bytes).unwrap();
     let hole_err = match Wal::open(wal_cfg, 0, [0u8; 32]) {
-        Ok(_) => panic!("mid-segment zeroed header hole should have been rejected as CorruptRecord"),
+        Ok(_) => {
+            panic!("mid-segment zeroed header hole should have been rejected as CorruptRecord")
+        }
         Err(e) => e,
     };
     assert_eq!(hole_err.code, ErrorCode::CorruptRecord);
@@ -242,7 +251,6 @@ fn test_prelock_sst_protection_snapshot_header_tamper_and_wal_zero_hole() {
 // ============================================================================
 // Surface 3: Replication Term Persistence, Quorum Anti-Spoofing & 2PC Safety
 // ============================================================================
-
 
 #[test]
 fn test_paginated_customers_wire_limit_cold_rollback_and_evicted_settled_amount() {
@@ -413,7 +421,10 @@ fn test_paginated_customers_wire_limit_cold_rollback_and_evicted_settled_amount(
     let last_lsn = eng.metrics().last_lsn;
     eng.ack_cdc_lsn(last_lsn).unwrap();
     assert!(eng.metrics().evicted_transfer_count >= 3);
-    assert!(eng.get_transfer(3).is_none(), "id=3 must be evicted from hot RAM");
+    assert!(
+        eng.get_transfer(3).is_none(),
+        "id=3 must be evicted from hot RAM"
+    );
 
     // Persist Snapshot v5 and cold-restart!
     eng.create_snapshot().unwrap();
@@ -451,7 +462,6 @@ fn test_paginated_customers_wire_limit_cold_rollback_and_evicted_settled_amount(
 //    SSRF IP Allowlist & Untrusted SNI Override Rejection
 // ============================================================================
 
-
 #[test]
 fn test_wal_disk_streaming_sha256_and_active_segment_corruption_detection() {
     let dir = tmp_dir("wal_read_after_sha");
@@ -463,10 +473,18 @@ fn test_wal_disk_streaming_sha256_and_active_segment_corruption_detection() {
     };
     {
         let (mut wal, _, _) = Wal::open(cfg.clone(), 0, [0u8; 32]).unwrap();
-        wal.append(anvil::storage::wal::WalRecordType::RegisterLedger, 100, b"rec1")
-            .unwrap();
-        wal.append(anvil::storage::wal::WalRecordType::RegisterLedger, 200, b"rec2")
-            .unwrap();
+        wal.append(
+            anvil::storage::wal::WalRecordType::RegisterLedger,
+            100,
+            b"rec1",
+        )
+        .unwrap();
+        wal.append(
+            anvil::storage::wal::WalRecordType::RegisterLedger,
+            200,
+            b"rec2",
+        )
+        .unwrap();
     }
 
     // Reopen WAL so in-memory repl_ring is empty (forces disk slow path in `read_raw_frames_after`).
@@ -510,4 +528,3 @@ fn test_wal_disk_streaming_sha256_and_active_segment_corruption_detection() {
     drop(wal);
     let _ = fs::remove_dir_all(&dir);
 }
-

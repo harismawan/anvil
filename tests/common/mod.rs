@@ -5,8 +5,8 @@ use anvil::hash::crc32c_update;
 use anvil::protocol::binary::WireOpcode;
 use anvil::{
     AccountFlags, AccountType, Amount, CoreBankEngine, CreateAccountInput, CreateCustomerInput,
-    Currency, EngineConfig, FixedStr, KycTier, LocalRoutedRecord, Lsn, TransferFlags,
-    TransferId, TransferInput, TransferStatus, crc32c, CustomerType, transfer_code,
+    Currency, CustomerType, EngineConfig, FixedStr, KycTier, LocalRoutedRecord, Lsn, TransferFlags,
+    TransferId, TransferInput, TransferStatus, crc32c, transfer_code,
 };
 use std::fs;
 use std::io::{Read, Write};

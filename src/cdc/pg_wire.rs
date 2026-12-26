@@ -13,6 +13,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+type RawPgQueryResult = BankResult<(BankResult<Vec<Vec<Option<String>>>>, u8)>;
+
 const PG_PROTOCOL_V3: i32 = 196_608; // (3 << 16) | 0
 const PG_SSL_REQUEST_CODE: i32 = 80_877_103; // (1234 << 16) | 5679
 const MAX_PG_MESSAGE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB safety cap
@@ -204,12 +206,16 @@ impl PgConnection {
     /// Open TCP connection, negotiate TLS if configured, and execute full
     /// PostgreSQL v3.0 startup & authentication handshake.
     pub fn connect(cfg: &PgConfig) -> BankResult<Self> {
-        let mut tcp = connect_tcp_timeout((cfg.host.as_str(), cfg.port), cfg.timeout).map_err(|e| {
-            BankError::new(
-                ErrorCode::StorageIo,
-                format!("failed to connect to PostgreSQL at {}:{}: {e}", cfg.host, cfg.port),
-            )
-        })?;
+        let mut tcp =
+            connect_tcp_timeout((cfg.host.as_str(), cfg.port), cfg.timeout).map_err(|e| {
+                BankError::new(
+                    ErrorCode::StorageIo,
+                    format!(
+                        "failed to connect to PostgreSQL at {}:{}: {e}",
+                        cfg.host, cfg.port
+                    ),
+                )
+            })?;
         tcp.set_nodelay(true)?;
         tcp.set_read_timeout(Some(cfg.timeout))?;
         tcp.set_write_timeout(Some(cfg.timeout))?;
@@ -228,17 +234,15 @@ impl PgConnection {
                 tcp.read_exact(&mut resp)?;
                 match resp[0] {
                     b'S' => {
-                        let tls_cfg =
-                            build_client_tls_config(cfg.ssl_root_cert.as_deref(), None)?;
+                        let tls_cfg = build_client_tls_config(cfg.ssl_root_cert.as_deref(), None)?;
                         let server_name = parse_server_name(&cfg.host)?;
-                        let client = rustls::ClientConnection::new(tls_cfg, server_name).map_err(
-                            |e| {
+                        let client =
+                            rustls::ClientConnection::new(tls_cfg, server_name).map_err(|e| {
                                 BankError::new(
                                     ErrorCode::ProtocolError,
                                     format!("PostgreSQL TLS init failed: {e}"),
                                 )
-                            },
-                        )?;
+                            })?;
                         let hs_timeout = cfg.timeout.min(Duration::from_secs(10));
                         complete_client_tls_handshake(tcp, client, hs_timeout, cfg.timeout)
                             .map_err(|e| {
@@ -497,7 +501,7 @@ impl PgConnection {
         res
     }
 
-    fn query_rows_raw(&mut self, sql: &str) -> BankResult<(BankResult<Vec<Vec<Option<String>>>>, u8)> {
+    fn query_rows_raw(&mut self, sql: &str) -> RawPgQueryResult {
         if sql.as_bytes().contains(&0) {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
@@ -513,11 +517,7 @@ impl PgConnection {
         res
     }
 
-    fn query_rows_raw_inner(
-        &mut self,
-        sql: &str,
-        deadline: Instant,
-    ) -> BankResult<(BankResult<Vec<Vec<Option<String>>>>, u8)> {
+    fn query_rows_raw_inner(&mut self, sql: &str, deadline: Instant) -> RawPgQueryResult {
         let mut msg = Vec::with_capacity(sql.len() + 1);
         msg.extend_from_slice(sql.as_bytes());
         msg.push(0);
@@ -567,7 +567,10 @@ impl PgConnection {
 
     fn write_frontend_msg(&mut self, tag: u8, body: &[u8]) -> BankResult<()> {
         let total = i32::try_from(body.len() + 4).map_err(|_| {
-            BankError::new(ErrorCode::BatchTooLarge, "PostgreSQL frontend message exceeds i32")
+            BankError::new(
+                ErrorCode::BatchTooLarge,
+                "PostgreSQL frontend message exceeds i32",
+            )
         })?;
         let mut frame = Vec::with_capacity(5 + body.len());
         frame.push(tag);
@@ -854,7 +857,10 @@ impl ScramClientState {
         self.expected_server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
         self.processed_server_first = true;
 
-        Ok(format!("{client_final_no_proof},p={}", base64_encode(&proof)))
+        Ok(format!(
+            "{client_final_no_proof},p={}",
+            base64_encode(&proof)
+        ))
     }
 
     pub fn verify_server_final(&self, server_final: &str) -> BankResult<()> {
@@ -933,11 +939,11 @@ pub fn md5_digest(data: &[u8]) -> [u8; 16] {
     let mut c0: u32 = 0x98ba_dcfe;
     let mut d0: u32 = 0x1032_5476;
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for i in 0..16 {
+        for (i, slot) in m.iter_mut().enumerate() {
             let j = i * 4;
-            m[i] = u32::from_le_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+            *slot = u32::from_le_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
@@ -996,7 +1002,7 @@ pub fn base64_encode(input: &[u8]) -> String {
 /// non-zero trailing pad bits, S-08).
 pub fn base64_decode(input: &str) -> BankResult<Vec<u8>> {
     let bytes = input.trim().as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(BankError::new(
             ErrorCode::ProtocolError,
             "invalid base64 length",
@@ -1017,7 +1023,7 @@ pub fn base64_decode(input: &str) -> BankResult<Vec<u8>> {
     };
     let num_chunks = bytes.len() / 4;
     let mut out = Vec::with_capacity(num_chunks * 3);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == num_chunks;
         let v0 = val(chunk[0])? as u32;
         let v1 = val(chunk[1])? as u32;
@@ -1077,10 +1083,12 @@ mod tests {
     #[test]
     fn test_scram_sha256_rfc7677_vector() {
         let mut st = ScramClientState::with_user("user", "rOprNGfwEbeRWgbNEkqO");
-        assert_eq!(st.client_first_message(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
+        assert_eq!(
+            st.client_first_message(),
+            "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+        );
 
-        let server_first =
-            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
         let client_final = st.process_server_first(server_first, "pencil").unwrap();
         assert_eq!(
             client_final,
@@ -1092,8 +1100,14 @@ mod tests {
 
     #[test]
     fn test_md5_rfc1321_vectors() {
-        assert_eq!(hex_encode(&md5_digest(b"")), "d41d8cd98f00b204e9800998ecf8427e");
-        assert_eq!(hex_encode(&md5_digest(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex_encode(&md5_digest(b"")),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+        assert_eq!(
+            hex_encode(&md5_digest(b"abc")),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
         assert_eq!(
             hex_encode(&md5_digest(b"message digest")),
             "f96b697d7cb7938d525a2f31aaf161d0"

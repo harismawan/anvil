@@ -312,9 +312,8 @@ impl<'a> BinReader<'a> {
             ));
         }
         let bytes = self.read_exact(len)?;
-        let s = std::str::from_utf8(bytes).map_err(|_| {
-            BankError::new(ErrorCode::CorruptRecord, "invalid UTF-8 in FixedStr")
-        })?;
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| BankError::new(ErrorCode::CorruptRecord, "invalid UTF-8 in FixedStr"))?;
         FixedStr::from_str_checked(s)
     }
 

@@ -262,8 +262,7 @@ fn read_frame_inner(
             Ok(_) => unreachable!(),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut =>
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 return Err(FrameReadErr::IdleTimeout);
             }
@@ -747,7 +746,10 @@ fn handle_authenticate(
     let mut r = BinReader::new(payload);
     let tok_bytes = r.read_len_bytes()?;
     let tok = std::str::from_utf8(tok_bytes).map_err(|_| {
-        BankError::new(ErrorCode::Unauthorized, "authentication token must be UTF-8")
+        BankError::new(
+            ErrorCode::Unauthorized,
+            "authentication token must be UTF-8",
+        )
     })?;
     if !auth.is_enabled() {
         *session_token = Some(tok.to_string());
@@ -824,7 +826,10 @@ fn dispatch_wire_command(
         WireOpcode::GetCustomer => {
             let id = r.read_u128()?;
             let c = bank.get_customer(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::CustomerNotFound, format!("customer {id} not found"))
+                BankError::new(
+                    ErrorCode::CustomerNotFound,
+                    format!("customer {id} not found"),
+                )
             })?;
             out.write_customer(&c);
             Ok(())
@@ -857,7 +862,10 @@ fn dispatch_wire_command(
         WireOpcode::GetProduct => {
             let id = r.read_u32()?;
             let p = bank.get_product(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::ProductNotFound, format!("product {id} not found"))
+                BankError::new(
+                    ErrorCode::ProductNotFound,
+                    format!("product {id} not found"),
+                )
             })?;
             out.write_product(&p);
             Ok(())
@@ -876,7 +884,10 @@ fn dispatch_wire_command(
         WireOpcode::GetAccount => {
             let id = r.read_u128()?;
             let a = bank.get_account(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::AccountNotFound, format!("account {id} not found"))
+                BankError::new(
+                    ErrorCode::AccountNotFound,
+                    format!("account {id} not found"),
+                )
             })?;
             out.write_account(&a);
             Ok(())
@@ -922,7 +933,10 @@ fn dispatch_wire_command(
         WireOpcode::GetTransfer => {
             let id = r.read_u128()?;
             let t = bank.get_transfer(id)?.ok_or_else(|| {
-                BankError::new(ErrorCode::TransferNotFound, format!("transfer {id} not found"))
+                BankError::new(
+                    ErrorCode::TransferNotFound,
+                    format!("transfer {id} not found"),
+                )
             })?;
             out.write_transfer(&t);
             Ok(())
@@ -1067,7 +1081,8 @@ fn dispatch_wire_command(
             let overdraft_limit = read_opt_u128(&mut r)?;
             let min_balance = read_opt_u128(&mut r)?;
             let max_single_debit = read_opt_u128(&mut r)?;
-            let a = bank.update_account(id, flags, overdraft_limit, min_balance, max_single_debit)?;
+            let a =
+                bank.update_account(id, flags, overdraft_limit, min_balance, max_single_debit)?;
             out.write_account(&a);
             Ok(())
         }
@@ -1186,7 +1201,10 @@ fn dispatch_wire_command(
             let new_term = r.read_u64()?;
             let addr_bytes = r.read_len_bytes()?;
             let addr_str = std::str::from_utf8(addr_bytes).map_err(|_| {
-                BankError::new(ErrorCode::InvalidInput, "FollowLeader address must be UTF-8")
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    "FollowLeader address must be UTF-8",
+                )
             })?;
             let leader_ep = NetEndpoint::parse(addr_str)?;
             bank.demote_to_follower(new_term)?;
@@ -1525,7 +1543,10 @@ impl BinaryClient {
         BinReader::new(&payload).read_account()
     }
 
-    pub fn submit_transfers(&mut self, inputs: &[TransferInput]) -> BankResult<Vec<TransferOutcome>> {
+    pub fn submit_transfers(
+        &mut self,
+        inputs: &[TransferInput],
+    ) -> BankResult<Vec<TransferOutcome>> {
         self.req_buf.clear();
         self.req_buf.write_u32(inputs.len() as u32);
         for inp in inputs {
@@ -1637,8 +1658,16 @@ impl BinaryClient {
             snapshots_created: r.read_u64()?,
             role_is_primary: r.read_bool()?,
             term: r.read_u64()?,
-            wal_poisoned: if r.remaining() >= 9 { r.read_bool()? } else { false },
-            min_sync_replicas: if r.remaining() >= 8 { r.read_u64()? as usize } else { 0 },
+            wal_poisoned: if r.remaining() >= 9 {
+                r.read_bool()?
+            } else {
+                false
+            },
+            min_sync_replicas: if r.remaining() >= 8 {
+                r.read_u64()? as usize
+            } else {
+                0
+            },
         })
     }
 
@@ -2071,7 +2100,11 @@ fn read_transfer_outcome(r: &mut BinReader<'_>) -> BankResult<TransferOutcome> {
             let raw_code = r.read_u16()?;
             let code = ErrorCode::from_u16(raw_code).unwrap_or(ErrorCode::ProtocolError);
             let msg = String::from_utf8_lossy(r.read_len_bytes()?).into_owned();
-            Ok(TransferOutcome::Rejected { id, code, message: msg })
+            Ok(TransferOutcome::Rejected {
+                id,
+                code,
+                message: msg,
+            })
         }
         v => Err(BankError::new(
             ErrorCode::ProtocolError,

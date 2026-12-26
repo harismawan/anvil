@@ -54,6 +54,7 @@ impl AccountType {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> BankResult<Self> {
         match s.to_ascii_uppercase().as_str() {
             "ASSET" => Ok(Self::Asset),
@@ -66,6 +67,14 @@ impl AccountType {
                 format!("unknown account_type '{s}'"),
             )),
         }
+    }
+}
+
+impl std::str::FromStr for AccountType {
+    type Err = crate::error::BankError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str(s)
     }
 }
 
@@ -225,13 +234,20 @@ impl Account {
     /// Maximum additional debit amount permitted right now without violating
     /// `DEBITS_MUST_NOT_EXCEED_CREDITS` or `min_balance`.
     pub fn max_debitable_amount(&self, bypass_min_balance: bool) -> BankResult<Amount> {
-        if !self.flags.contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS) {
+        if !self
+            .flags
+            .contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
+        {
             return Ok(Amount::MAX);
         }
         let spendable = checked_add_u128(self.balances.credits_posted, self.overdraft_limit)?;
         let committed_debits =
             checked_add_u128(self.balances.debits_posted, self.balances.debits_pending)?;
-        let floor = if bypass_min_balance { 0 } else { self.min_balance };
+        let floor = if bypass_min_balance {
+            0
+        } else {
+            self.min_balance
+        };
         let required = checked_add_u128(committed_debits, floor)?;
         Ok(spendable.saturating_sub(required))
     }
@@ -239,12 +255,18 @@ impl Account {
     /// Maximum additional credit amount permitted right now without violating
     /// `CREDITS_MUST_NOT_EXCEED_DEBITS`.
     pub fn max_creditable_amount(&self) -> BankResult<Amount> {
-        if !self.flags.contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS) {
+        if !self
+            .flags
+            .contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS)
+        {
             return Ok(Amount::MAX);
         }
         let committed_credits =
             checked_add_u128(self.balances.credits_posted, self.balances.credits_pending)?;
-        Ok(self.balances.debits_posted.saturating_sub(committed_credits))
+        Ok(self
+            .balances
+            .debits_posted
+            .saturating_sub(committed_credits))
     }
 
     /// Validate account status & balance constraints before applying a new debit
@@ -301,7 +323,10 @@ impl Account {
             ));
         }
 
-        if self.flags.contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS) {
+        if self
+            .flags
+            .contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
+        {
             let spendable = checked_add_u128(self.balances.credits_posted, self.overdraft_limit)?;
             if new_total_debits > spendable {
                 return Err(BankError::new(
@@ -367,7 +392,9 @@ impl Account {
             ));
         }
 
-        if self.flags.contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS)
+        if self
+            .flags
+            .contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS)
             && new_total_credits > self.balances.debits_posted
         {
             return Err(BankError::new(
@@ -409,8 +436,12 @@ impl CreateAccountInput {
                 "account id must be non-zero",
             ));
         }
-        if self.flags.contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
-            && self.flags.contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS)
+        if self
+            .flags
+            .contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
+            && self
+                .flags
+                .contains(AccountFlags::CREDITS_MUST_NOT_EXCEED_DEBITS)
         {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
@@ -420,7 +451,10 @@ impl CreateAccountInput {
         if self.flags.has_unknown_bits() {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
-                format!("account flags 0x{:x} contain undefined bits", self.flags.bits()),
+                format!(
+                    "account flags 0x{:x} contain undefined bits",
+                    self.flags.bits()
+                ),
             ));
         }
         if self.flags.contains(AccountFlags::CLOSED) {
@@ -445,9 +479,13 @@ impl CreateAccountInput {
             && self.product_id == existing.product_id
             && self.account_type == existing.account_type
             && self.flags == existing.flags
-            && self.overdraft_limit.is_none_or(|v| v == existing.overdraft_limit)
+            && self
+                .overdraft_limit
+                .is_none_or(|v| v == existing.overdraft_limit)
             && self.min_balance.is_none_or(|v| v == existing.min_balance)
-            && self.max_single_debit.is_none_or(|v| v == existing.max_single_debit)
+            && self
+                .max_single_debit
+                .is_none_or(|v| v == existing.max_single_debit)
             && self.code == existing.code
             && self.name == existing.name
     }

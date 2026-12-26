@@ -255,7 +255,7 @@ pub fn read_snapshot_file(path: &Path) -> BankResult<StateSnapshot> {
         ));
     }
     let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
-    if version < 1 || version > SNAPSHOT_VERSION {
+    if !(1..=SNAPSHOT_VERSION).contains(&version) {
         return Err(BankError::new(
             ErrorCode::CorruptSnapshot,
             format!("unsupported snapshot version {version}"),
@@ -269,7 +269,10 @@ pub fn read_snapshot_file(path: &Path) -> BankResult<StateSnapshot> {
     let payload_len = usize::try_from(raw_payload_len).map_err(|_| {
         BankError::new(
             ErrorCode::CorruptSnapshot,
-            format!("snapshot '{}' payload_len {raw_payload_len} overflows usize", path.display()),
+            format!(
+                "snapshot '{}' payload_len {raw_payload_len} overflows usize",
+                path.display()
+            ),
         )
     })?;
     let stored_crc = u32::from_le_bytes(raw[64..68].try_into().unwrap());
@@ -294,7 +297,10 @@ pub fn read_snapshot_file(path: &Path) -> BankResult<StateSnapshot> {
         if computed_crc != stored_crc {
             return Err(BankError::new(
                 ErrorCode::ChecksumMismatch,
-                format!("snapshot '{}' header+payload CRC32C mismatch", path.display()),
+                format!(
+                    "snapshot '{}' header+payload CRC32C mismatch",
+                    path.display()
+                ),
             ));
         }
         let mut h = Sha256::new();
@@ -303,7 +309,10 @@ pub fn read_snapshot_file(path: &Path) -> BankResult<StateSnapshot> {
         if h.finalize() != stored_sha256 {
             return Err(BankError::new(
                 ErrorCode::CorruptSnapshot,
-                format!("snapshot '{}' header+payload SHA-256 mismatch", path.display()),
+                format!(
+                    "snapshot '{}' header+payload SHA-256 mismatch",
+                    path.display()
+                ),
             ));
         }
     } else {

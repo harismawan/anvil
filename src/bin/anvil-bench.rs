@@ -16,17 +16,34 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn main() {
+    let pgo_mode = std::env::args().skip(1).any(|a| a == "--pgo");
     println!("=========================================================================");
-    println!("  ANVIL CORE BANKING — PERFORMANCE, TIERED STORAGE & CLUSTER BENCHMARK");
+    println!(
+        "  ANVIL CORE BANKING — PERFORMANCE, TIERED STORAGE & CLUSTER BENCHMARK{}",
+        if pgo_mode { " (PGO)" } else { "" }
+    );
     println!("=========================================================================\n");
 
-    bench_in_memory_batches(100_000, 1_000);
-    bench_in_memory_single_latency(50_000);
-    bench_durable_wal_batches(50_000, 1_000, SyncPolicy::Fdatasync);
-    bench_tcp_group_commit(8, 250, 20, SyncPolicy::Fdatasync);
-    bench_beyond_ram_tiered_cold_storage(40_000, 5_000);
-    bench_replicated_sync_quorum_ha(20_000, 200);
-    bench_horizontal_sharding_scale_out(4, 20_000, 200);
+    if pgo_mode {
+        // Compact representative workload exercising every hot path (engine, WAL,
+        // Binary TCP group-commit, Cold SSTable spill/compaction, SyncQuorum HA, 4-shard 2PC)
+        // for fast LLVM Profile-Guided Optimization training.
+        bench_in_memory_batches(40_000, 1_000);
+        bench_in_memory_single_latency(15_000);
+        bench_durable_wal_batches(20_000, 1_000, SyncPolicy::Fdatasync);
+        bench_tcp_group_commit(4, 150, 15, SyncPolicy::Fdatasync);
+        bench_beyond_ram_tiered_cold_storage(30_000, 4_000);
+        bench_replicated_sync_quorum_ha(6_000, 200);
+        bench_horizontal_sharding_scale_out(4, 6_000, 200);
+    } else {
+        bench_in_memory_batches(100_000, 1_000);
+        bench_in_memory_single_latency(50_000);
+        bench_durable_wal_batches(50_000, 1_000, SyncPolicy::Fdatasync);
+        bench_tcp_group_commit(8, 250, 20, SyncPolicy::Fdatasync);
+        bench_beyond_ram_tiered_cold_storage(40_000, 5_000);
+        bench_replicated_sync_quorum_ha(20_000, 200);
+        bench_horizontal_sharding_scale_out(4, 20_000, 200);
+    }
 }
 
 fn seed_accounts(engine: &mut CoreBankEngine, num_accounts: usize) {
@@ -232,7 +249,9 @@ fn bench_durable_wal_batches(total_transfers: usize, batch_size: usize, sync: Sy
     let audit = Wal::verify_directory(&dir, 0, GENESIS_HASH).unwrap();
     assert_eq!(audit.last_lsn, expected_lsn);
 
-    println!("[3] Durable WAL Batch Engine (sync={sync:?}, batch={batch_size}, total={total_transfers}):");
+    println!(
+        "[3] Durable WAL Batch Engine (sync={sync:?}, batch={batch_size}, total={total_transfers}):"
+    );
     println!(
         "    Elapsed:    {:.2} ms ({batches} fsynced CRC32C+SHA256 batches)",
         elapsed.as_secs_f64() * 1000.0
@@ -264,7 +283,8 @@ fn bench_tcp_group_commit(
 
     let service = BankService::start(engine, 16_384, 256).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
-    let server = BinaryServer::start("127.0.0.1:0", service.client(), Arc::clone(&shutdown)).unwrap();
+    let server =
+        BinaryServer::start("127.0.0.1:0", service.client(), Arc::clone(&shutdown)).unwrap();
     let addr = server.local_addr();
 
     let total_transfers = workers * batches_per_worker * batch_size;
@@ -405,10 +425,13 @@ fn bench_beyond_ram_tiered_cold_storage(total_transfers: usize, max_hot: usize) 
     assert!(reopened.verify_integrity().unwrap().ok);
     drop(reopened);
 
-    let est_full_ram_bytes = m.cold_transfer_count * (std::mem::size_of::<anvil::Transfer>() as u64);
+    let est_full_ram_bytes =
+        m.cold_transfer_count * (std::mem::size_of::<anvil::Transfer>() as u64);
     let compression_ratio = (est_full_ram_bytes as f64) / (m.cold_index_memory_bytes.max(1) as f64);
 
-    println!("[5] Beyond-RAM Tiered Cold SSTable Engine (max_hot={max_hot}, total={total_transfers}):");
+    println!(
+        "[5] Beyond-RAM Tiered Cold SSTable Engine (max_hot={max_hot}, total={total_transfers}):"
+    );
     println!(
         "    Throughput:   {:.0} durable transfers/sec (incl. automatic hot->cold spills + compaction)",
         (total_transfers as f64) / elapsed.as_secs_f64()
@@ -464,8 +487,10 @@ fn bench_replicated_sync_quorum_ha(total_transfers: usize, batch_size: usize) {
     let p_bin = BinaryServer::start("127.0.0.1:0", p_svc.client(), Arc::clone(&stop)).unwrap();
     let leader_addr = p_bin.local_addr();
 
-    let r1 = FollowerReplicator::start(101, leader_addr, f1_svc.client(), Arc::clone(&stop)).unwrap();
-    let r2 = FollowerReplicator::start(102, leader_addr, f2_svc.client(), Arc::clone(&stop)).unwrap();
+    let r1 =
+        FollowerReplicator::start(101, leader_addr, f1_svc.client(), Arc::clone(&stop)).unwrap();
+    let r2 =
+        FollowerReplicator::start(102, leader_addr, f2_svc.client(), Arc::clone(&stop)).unwrap();
 
     // Seed accounts through Primary (automatically replicated to quorum!)
     let cli = p_svc.client();
@@ -609,9 +634,13 @@ fn bench_horizontal_sharding_scale_out(
 
     let coord_dir = temp_bench_dir("shard_coord");
     let endpoints: Vec<ShardEndpoint> = addrs.iter().copied().map(ShardEndpoint::remote).collect();
-    let cluster =
-        ShardedCluster::new(endpoints, ShardStrategy::Modulo, Some(coord_dir.clone()), true)
-            .unwrap();
+    let cluster = ShardedCluster::new(
+        endpoints,
+        ShardStrategy::Modulo,
+        Some(coord_dir.clone()),
+        true,
+    )
+    .unwrap();
     cluster.register_ledger(1, Currency::IDR).unwrap();
 
     // Seed 100 accounts + local Vault GL per shard
@@ -770,7 +799,9 @@ fn bench_horizontal_sharding_scale_out(
     }
     let _ = fs::remove_dir_all(&coord_dir);
 
-    println!("[7] Horizontal {num_shards}-Shard Scale-Out + Cross-Shard ACID 2PC (Binary TCP, fdatasync):");
+    println!(
+        "[7] Horizontal {num_shards}-Shard Scale-Out + Cross-Shard ACID 2PC (Binary TCP, fdatasync):"
+    );
     println!(
         "    Intra-Shard:  {:.0} aggregate durable TPS across {num_shards} shards ({total_intra} txs in {:.2} ms)",
         (total_intra as f64) / intra_elapsed.as_secs_f64(),

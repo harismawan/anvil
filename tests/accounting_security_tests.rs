@@ -1,5 +1,7 @@
 //! Core Accounting, Ledger Invariants, Holds, Linked Chains & Privilege Security Tests.
 
+#![allow(clippy::field_reassign_with_default)]
+
 mod common;
 
 use anvil::storage::wal::{GENESIS_HASH, WalConfig};
@@ -8,10 +10,10 @@ use anvil::{
     BinaryServerConfig, CoreBankEngine, CreateAccountInput, CreateCustomerInput,
     CreateProductInput, Currency, CustomerStatus, CustomerType, DayCountConvention,
     EOD_WAL_CHUNK_SIZE, EngineConfig, EodOptions, ErrorCode, ExecutionOrigin, FixedStr,
-    FollowerReplicator, HttpServer, HttpServerConfig, KycTier, MAX_SAFE_ACCOUNT_BALANCE,
-    NodeRole, ProductCategory, RemoteShardConfig, ReplicationPolicy, RouterServer,
-    RouterServerConfig, ShardEndpoint, ShardStrategy, ShardedCluster, SyncPolicy, TransferFlags,
-    TransferInput, TransferOutcome, Wal, compile_wal_batch_to_pg_sql, transfer_code,
+    FollowerReplicator, HttpServer, HttpServerConfig, KycTier, MAX_SAFE_ACCOUNT_BALANCE, NodeRole,
+    ProductCategory, RemoteShardConfig, ReplicationPolicy, RouterServer, RouterServerConfig,
+    ShardEndpoint, ShardStrategy, ShardedCluster, SyncPolicy, TransferFlags, TransferInput,
+    TransferOutcome, Wal, compile_wal_batch_to_pg_sql, transfer_code,
 };
 use common::{send_http, setup_basic_bank, tmp_dir};
 use std::fs;
@@ -172,7 +174,9 @@ fn test_accounting_privilege_and_kyc_limit_guards() {
         flags: TransferFlags::REVERSAL,
         memo: FixedStr::empty(),
     };
-    let rev1 = engine.submit_transfers(&[rev1_input.clone()]).unwrap();
+    let rev1 = engine
+        .submit_transfers(std::slice::from_ref(&rev1_input))
+        .unwrap();
     assert!(rev1[0].is_ok());
     // F-08: Idempotent retry of canonical REVERSAL succeeds!
     let rev1_retry = engine.submit_transfers(&[rev1_input]).unwrap();
@@ -303,7 +307,6 @@ fn test_accounting_privilege_and_kyc_limit_guards() {
     assert!(engine.verify_integrity().unwrap().ok);
 }
 
-
 #[test]
 fn test_xor_colliding_account_ids_and_chunked_eod_over_4096_accounts() {
     let dir = tmp_dir("f04_a01_eod");
@@ -360,7 +363,10 @@ fn test_xor_colliding_account_ids_and_chunked_eod_over_4096_accounts() {
     // F-04: Pair of 128-bit AccountIds with identical 64-bit XOR fold!
     let xor_a: u128 = (1u128 << 64) | 2;
     let xor_b: u128 = (2u128 << 64) | 1;
-    assert_eq!((xor_a ^ (xor_a >> 64)) as u64, (xor_b ^ (xor_b >> 64)) as u64);
+    assert_eq!(
+        (xor_a ^ (xor_a >> 64)) as u64,
+        (xor_b ^ (xor_b >> 64)) as u64
+    );
 
     // A-01: Create 4,500 accounts (> EOD_WAL_CHUNK_SIZE = 4,096!) including xor_a and xor_b!
     let total_accts = EOD_WAL_CHUNK_SIZE + 404; // 4,500
@@ -431,8 +437,14 @@ fn test_xor_colliding_account_ids_and_chunked_eod_over_4096_accounts() {
         "EOD was not chunked into <= 4096 account WAL frames!"
     );
     // Both XOR-colliding accounts MUST balance identically (+10 interest, -10 fee = 10_000)
-    assert_eq!(engine.get_account(xor_a).unwrap().posted_balance().unwrap(), 10_000);
-    assert_eq!(engine.get_account(xor_b).unwrap().posted_balance().unwrap(), 10_000);
+    assert_eq!(
+        engine.get_account(xor_a).unwrap().posted_balance().unwrap(),
+        10_000
+    );
+    assert_eq!(
+        engine.get_account(xor_b).unwrap().posted_balance().unwrap(),
+        10_000
+    );
     assert!(engine.verify_integrity().unwrap().ok);
 
     // Cold WAL replay of all chunked EOD frames MUST succeed bit-for-bit!
@@ -440,11 +452,19 @@ fn test_xor_colliding_account_ids_and_chunked_eod_over_4096_accounts() {
     let reopened = CoreBankEngine::open(cfg).unwrap();
     assert!(reopened.verify_integrity().unwrap().ok);
     assert_eq!(
-        reopened.get_account(xor_a).unwrap().posted_balance().unwrap(),
+        reopened
+            .get_account(xor_a)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
         10_000
     );
     assert_eq!(
-        reopened.get_account(xor_b).unwrap().posted_balance().unwrap(),
+        reopened
+            .get_account(xor_b)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
         10_000
     );
     let _ = fs::remove_dir_all(&dir);
@@ -453,7 +473,6 @@ fn test_xor_colliding_account_ids_and_chunked_eod_over_4096_accounts() {
 // ============================================================================
 // Surface 2: Storage Lock Ordering, Snapshot Header Integrity & WAL Holes
 // ============================================================================
-
 
 #[test]
 fn test_linked_chain_fee_evasion_and_reversal_compliance() {
@@ -479,8 +498,22 @@ fn test_linked_chain_fee_evasion_and_reversal_compliance() {
     .unwrap();
 
     for (id, cid, ty, flags, max_debit, name) in [
-        (100, 0, AccountType::Asset, AccountFlags::IS_SYSTEM_GL, None, "VAULT"),
-        (101, 0, AccountType::Revenue, AccountFlags::IS_SYSTEM_GL, None, "FEE_GL"),
+        (
+            100,
+            0,
+            AccountType::Asset,
+            AccountFlags::IS_SYSTEM_GL,
+            None,
+            "VAULT",
+        ),
+        (
+            101,
+            0,
+            AccountType::Revenue,
+            AccountFlags::IS_SYSTEM_GL,
+            None,
+            "FEE_GL",
+        ),
         (
             2001,
             1,
@@ -565,14 +598,22 @@ fn test_linked_chain_fee_evasion_and_reversal_compliance() {
         flags: TransferFlags::NONE,
         memo: FixedStr::from_str_trunc("F1"),
     };
-    let res1 = eng.submit_transfers(&[leg_p.clone(), leg_f.clone()]).unwrap();
+    let res1 = eng
+        .submit_transfers(&[leg_p.clone(), leg_f.clone()])
+        .unwrap();
     assert!(matches!(res1[0], TransferOutcome::Committed { .. }));
     assert!(matches!(res1[1], TransferOutcome::Committed { .. }));
 
     // Identical full-chain retry MUST return IdempotentExists for BOTH legs with same LSN!
     let retry_ok = eng.submit_transfers(&[leg_p, leg_f.clone()]).unwrap();
-    assert!(matches!(retry_ok[0], TransferOutcome::IdempotentExists { .. }));
-    assert!(matches!(retry_ok[1], TransferOutcome::IdempotentExists { .. }));
+    assert!(matches!(
+        retry_ok[0],
+        TransferOutcome::IdempotentExists { .. }
+    ));
+    assert!(matches!(
+        retry_ok[1],
+        TransferOutcome::IdempotentExists { .. }
+    ));
 
     // R2-P0-05 ATTACK: Mixed LINKED chain reusing committed fee tx=11 with NEW principal tx=20 (50_000)!
     let attack_p = TransferInput {
@@ -605,8 +646,14 @@ fn test_linked_chain_fee_evasion_and_reversal_compliance() {
         "expected LinkedTransferFailed + IdempotencyConflict rollback, got: {attack_res:?}"
     );
     // Verify tx=20 was completely rolled back (Alice still 489_500, Bob still 10_000, tx=20 absent)!
-    assert_eq!(eng.get_account(2001).unwrap().posted_balance().unwrap(), 489_500);
-    assert_eq!(eng.get_account(2002).unwrap().posted_balance().unwrap(), 10_000);
+    assert_eq!(
+        eng.get_account(2001).unwrap().posted_balance().unwrap(),
+        489_500
+    );
+    assert_eq!(
+        eng.get_account(2002).unwrap().posted_balance().unwrap(),
+        10_000
+    );
     assert!(eng.get_transfer(20).is_none());
 
     // R2-P1-14: Client CANNOT reverse a LINKED leg (tx=10) standalone!
@@ -715,7 +762,6 @@ fn test_linked_chain_fee_evasion_and_reversal_compliance() {
 //    Durable Migration Fence, Lossless Nano/EOD/CLOSED Migration,
 //    and ZERO Double-Spend on Cross-Migration Retries (2PC->Local & Local->2PC)
 // ============================================================================
-
 
 #[test]
 fn test_client_account_minting_blocked_and_admin_plane_isolation() {
@@ -838,7 +884,9 @@ fn test_client_account_minting_blocked_and_admin_plane_isolation() {
         "POST",
         "/v1/accounts",
         Some("client-tok"),
-        Some(r#"{"id":9003,"ledger_id":1,"account_type":"LIABILITY","flags":1,"overdraft_limit":"1000000","name":"OD"}"#),
+        Some(
+            r#"{"id":9003,"ledger_id":1,"account_type":"LIABILITY","flags":1,"overdraft_limit":"1000000","name":"OD"}"#,
+        ),
     );
     assert_eq!(st, 403);
     // Vector B2: Client CANNOT weaken Deposit product guardrails (overdraft/min_balance/max_single_debit)
@@ -849,7 +897,13 @@ fn test_client_account_minting_blocked_and_admin_plane_isolation() {
         r#"{"id":9007,"ledger_id":1,"product_id":10,"max_single_debit":"99999","name":"WEAK_MAX"}"#,
         r#"{"id":9008,"ledger_id":1,"product_id":20,"account_type":"ASSET","flags":0,"name":"CLIENT_LOAN"}"#,
     ] {
-        let (st, body) = send_http(haddr, "POST", "/v1/accounts", Some("client-tok"), Some(bad_body));
+        let (st, body) = send_http(
+            haddr,
+            "POST",
+            "/v1/accounts",
+            Some("client-tok"),
+            Some(bad_body),
+        );
         assert_eq!(st, 403, "expected 403 for {bad_body}, got {st}: {body}");
     }
 
@@ -895,7 +949,10 @@ fn test_client_account_minting_blocked_and_admin_plane_isolation() {
     assert_eq!(st, 201, "legit client account creation failed: {ok_body}");
     let acct = bc.get_account(9011).unwrap().unwrap();
     assert_eq!(acct.account_type, AccountType::Liability);
-    assert!(acct.flags.contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS));
+    assert!(
+        acct.flags
+            .contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
+    );
 
     // Also verify RouterServer -> Remote Shard (where Router uses admin token!) enforces R3-P0-01!
     let mut shard_bcfg = BinaryServerConfig::default();
@@ -911,8 +968,7 @@ fn test_client_account_minting_blocked_and_admin_plane_isolation() {
         ShardedCluster::new(
             vec![
                 ShardEndpoint::remote_with_config(
-                    RemoteShardConfig::single(shard_bsrv.local_addr())
-                        .with_auth_token("shard-adm"),
+                    RemoteShardConfig::single(shard_bsrv.local_addr()).with_auth_token("shard-adm"),
                 )
                 .unwrap(),
             ],
@@ -933,7 +989,9 @@ fn test_client_account_minting_blocked_and_admin_plane_isolation() {
         "POST",
         "/v1/accounts",
         Some("client-tok"),
-        Some(r#"{"id":9012,"ledger_id":1,"account_type":"LIABILITY","product_id":10,"overdraft_limit":"999999","name":"ROUTER_MINT"}"#),
+        Some(
+            r#"{"id":9012,"ledger_id":1,"account_type":"LIABILITY","product_id":10,"overdraft_limit":"999999","name":"ROUTER_MINT"}"#,
+        ),
     );
     assert_eq!(st, 403);
     // Plane isolation on RouterServer too: admin token on client-only router cannot mint Asset!
@@ -957,7 +1015,6 @@ fn test_client_account_minting_blocked_and_admin_plane_isolation() {
 // 2. R3-P0-02: Same-Batch `[PENDING, POST_PENDING/VOID_PENDING]` & `[Posted, REVERSAL]`
 //    Serializes Creation-Time Status in WAL (Zero PG CDC Silent Balance Drift!)
 // ============================================================================
-
 
 #[test]
 fn test_same_batch_pending_settlement_wal_creation_status_and_cdc_parity() {
@@ -1111,9 +1168,26 @@ fn test_same_batch_pending_settlement_wal_creation_status_and_cdc_parity() {
 
     // Cold restart WAL replay reproduces exact balances & integrity!
     let reopened = CoreBankEngine::open(cfg).unwrap();
-    assert_eq!(reopened.get_account(2001).unwrap().posted_balance().unwrap(), 9_500);
-    assert_eq!(reopened.get_account(2002).unwrap().posted_balance().unwrap(), 500);
-    assert_eq!(reopened.get_account(2001).unwrap().balances.debits_pending, 0);
+    assert_eq!(
+        reopened
+            .get_account(2001)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        9_500
+    );
+    assert_eq!(
+        reopened
+            .get_account(2002)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        500
+    );
+    assert_eq!(
+        reopened.get_account(2001).unwrap().balances.debits_pending,
+        0
+    );
     assert!(reopened.verify_integrity().unwrap().ok);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1122,7 +1196,6 @@ fn test_same_batch_pending_settlement_wal_creation_status_and_cdc_parity() {
 // 3. R3-P0-03 & R3-P2-03: LOAN_DISBURSEMENT System-Reserved, Direct Client
 //    Loan Debit Blocked, & `disburse_loan` Enforces CustomerStatus::Active
 // ============================================================================
-
 
 #[test]
 fn test_loan_disbursement_privilege_and_active_customer_guards() {
@@ -1277,7 +1350,6 @@ fn test_loan_disbursement_privilege_and_active_customer_guards() {
 //    Crash Restart, and SyncQuorum Follower Failover
 // ============================================================================
 
-
 #[test]
 fn test_durable_aborted_pending_tombstones_survive_restart_and_failover() {
     let dir_p = tmp_dir("tomb_p");
@@ -1424,7 +1496,6 @@ fn test_durable_aborted_pending_tombstones_survive_restart_and_failover() {
 //    MIGRATED Immutability, & Product GL Validation
 // ============================================================================
 
-
 #[test]
 fn test_migrated_account_upsert_linked_tail_duplicate_id_and_product_gl_guards() {
     let dir = tmp_dir("ledger_misc");
@@ -1443,7 +1514,13 @@ fn test_migrated_account_upsert_linked_tail_duplicate_id_and_product_gl_guards()
     })
     .unwrap();
     for (id, cid, ty, flags, name) in [
-        (100, 0, AccountType::Asset, AccountFlags::IS_SYSTEM_GL, "VAULT"),
+        (
+            100,
+            0,
+            AccountType::Asset,
+            AccountFlags::IS_SYSTEM_GL,
+            "VAULT",
+        ),
         (
             2001,
             1,
@@ -1644,9 +1721,15 @@ fn test_migrated_account_upsert_linked_tail_duplicate_id_and_product_gl_guards()
     )
     .unwrap();
     assert_eq!(
-        eng.update_account(2009, Some(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS), None, None, None)
-            .unwrap_err()
-            .code,
+        eng.update_account(
+            2009,
+            Some(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS),
+            None,
+            None,
+            None
+        )
+        .unwrap_err()
+        .code,
         ErrorCode::AccountMigrated
     );
     assert_eq!(
@@ -1693,7 +1776,6 @@ fn test_migrated_account_upsert_linked_tail_duplicate_id_and_product_gl_guards()
 //    Intent Crash Recovery (Zero Double-Spend), and 3-Node SyncQuorum Auto-Retarget
 //    via `WireOpcode::FollowLeader`!
 // ============================================================================
-
 
 #[test]
 fn test_same_batch_abort_tombstones_system_holds_and_loan_reversal_guards() {
@@ -2170,4 +2252,3 @@ fn test_same_batch_abort_tombstones_system_holds_and_loan_reversal_guards() {
 
     assert!(engine.verify_integrity().unwrap().ok);
 }
-

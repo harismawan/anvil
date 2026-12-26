@@ -8,15 +8,18 @@
 
 use anvil::{
     AccountFlags, AccountType, CoreBankEngine, CreateAccountInput, Currency, EngineConfig,
-    ErrorCode, FixedStr, SyncPolicy, TransferFlags, TransferInput, TransferOutcome,
-    TransferStatus, transfer_code,
+    ErrorCode, FixedStr, SyncPolicy, TransferFlags, TransferInput, TransferOutcome, TransferStatus,
+    transfer_code,
 };
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn tmp_dir(tag: &str) -> PathBuf {
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let p = std::env::temp_dir().join(format!("anvil_tiered_{tag}_{ts}"));
     let _ = fs::remove_dir_all(&p);
     p
@@ -35,7 +38,12 @@ fn test_beyond_ram_spill_cold_idempotency_reversal_statement_and_recovery() {
     engine.register_ledger(1, Currency::IDR).unwrap();
 
     for (id, ty, flags, name) in [
-        (1001, AccountType::Asset, AccountFlags::IS_SYSTEM_GL, "VAULT"),
+        (
+            1001,
+            AccountType::Asset,
+            AccountFlags::IS_SYSTEM_GL,
+            "VAULT",
+        ),
         (
             2001,
             AccountType::Liability,
@@ -122,8 +130,16 @@ fn test_beyond_ram_spill_cold_idempotency_reversal_statement_and_recovery() {
 
     let m = engine.metrics();
     assert_eq!(m.transfer_count, 802);
-    assert!(m.cold_transfer_count >= 600, "expected >=600 cold transfers, got {}", m.cold_transfer_count);
-    assert!(m.hot_transfer_count <= 200, "expected hot RAM bounded <=200, got {}", m.hot_transfer_count);
+    assert!(
+        m.cold_transfer_count >= 600,
+        "expected >=600 cold transfers, got {}",
+        m.cold_transfer_count
+    );
+    assert!(
+        m.hot_transfer_count <= 200,
+        "expected hot RAM bounded <=200, got {}",
+        m.hot_transfer_count
+    );
     // Open PENDING transfer id=2 MUST still be hot!
     assert!(engine.get_transfer(2).is_some());
     // Early settled transfer id=10 MUST have been evicted from hot RAM, yet transparently readable!
@@ -146,7 +162,10 @@ fn test_beyond_ram_spill_cold_idempotency_reversal_statement_and_recovery() {
             memo: FixedStr::from_str_trunc("Stream tx"),
         }])
         .unwrap();
-    assert!(matches!(retry_ok[0], TransferOutcome::IdempotentExists { id: 10, .. }));
+    assert!(matches!(
+        retry_ok[0],
+        TransferOutcome::IdempotentExists { id: 10, .. }
+    ));
 
     let retry_conflict = engine
         .submit_transfers(&[TransferInput {
@@ -244,7 +263,10 @@ fn test_beyond_ram_spill_cold_idempotency_reversal_statement_and_recovery() {
     let _ = engine.compact_cold_tables().unwrap();
     let _ = engine.create_snapshot().unwrap();
     let pruned = engine.prune_wal().unwrap();
-    assert!(pruned >= 1, "expected at least 1 superseded WAL segment to be pruned");
+    assert!(
+        pruned >= 1,
+        "expected at least 1 superseded WAL segment to be pruned"
+    );
 
     let expected_metrics = engine.metrics();
     assert!(engine.verify_integrity().unwrap().ok);
@@ -254,8 +276,18 @@ fn test_beyond_ram_spill_cold_idempotency_reversal_statement_and_recovery() {
     let reopened = CoreBankEngine::open(cfg.clone()).unwrap();
     assert_eq!(reopened.metrics().last_lsn, expected_metrics.last_lsn);
     assert_eq!(reopened.metrics().head_hash, expected_metrics.head_hash);
-    assert_eq!(reopened.metrics().transfer_count, expected_metrics.transfer_count);
-    assert_eq!(reopened.get_account(2002).unwrap().posted_balance().unwrap(), 84_900);
+    assert_eq!(
+        reopened.metrics().transfer_count,
+        expected_metrics.transfer_count
+    );
+    assert_eq!(
+        reopened
+            .get_account(2002)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        84_900
+    );
     assert_eq!(
         reopened.lookup_transfer(10).unwrap().unwrap().status,
         TransferStatus::Reversed

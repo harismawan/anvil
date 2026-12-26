@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 //! Network Security, TLS 1.3/mTLS, Slowloris, HTTP Smuggling, RBAC, SSRF & Parser Tests.
 
 mod common;
@@ -63,7 +65,8 @@ fn test_http_smuggling_bounded_headers_rbac_and_binary_wire_error_codes() {
     };
 
     // N-01: Unauthenticated request -> 401 Unauthorized; Client token on admin -> 403 Forbidden!
-    let r_unauth = send_raw_http(b"GET /v1/ledgers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let r_unauth =
+        send_raw_http(b"GET /v1/ledgers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert!(r_unauth.starts_with("HTTP/1.1 401"), "got: {r_unauth}");
 
     let r_forbid = send_raw_http(
@@ -102,30 +105,38 @@ fn test_http_smuggling_bounded_headers_rbac_and_binary_wire_error_codes() {
     assert!(r_plus_cl.starts_with("HTTP/1.1 400"), "got: {r_plus_cl}");
 
     // (d) Whitespace before `:` -> 400
-    let r_ws_hdr = send_raw_http(
-        b"GET /health HTTP/1.1\r\nHost : localhost\r\nConnection: close\r\n\r\n",
-    );
+    let r_ws_hdr =
+        send_raw_http(b"GET /health HTTP/1.1\r\nHost : localhost\r\nConnection: close\r\n\r\n");
     assert!(r_ws_hdr.starts_with("HTTP/1.1 400"), "got: {r_ws_hdr}");
 
     // Server must still be alive & healthy after all DoS/smuggling attacks!
-    let r_health = send_raw_http(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let r_health =
+        send_raw_http(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert!(r_health.starts_with("HTTP/1.1 200"), "got: {r_health}");
 
     // N-01 & N-07 & NW-P1-02: BinaryServer RBAC + exact ErrorCode round-trip!
     let mut bcli = BinaryClient::connect(bin_addr).unwrap();
     // Unauthenticated protected opcode -> ErrorCode::Unauthorized immediately (pre-payload close!)
-    assert_eq!(bcli.get_account(999).unwrap_err().code, ErrorCode::Unauthorized);
+    assert_eq!(
+        bcli.get_account(999).unwrap_err().code,
+        ErrorCode::Unauthorized
+    );
     // Reconnect and authenticate as client -> admin opcode returns Forbidden; missing account returns AccountNotFound!
     let mut bcli = BinaryClient::connect(bin_addr).unwrap();
     bcli.authenticate("client-secret-123").unwrap();
-    assert_eq!(bcli.promote_to_primary(2).unwrap_err().code, ErrorCode::Forbidden);
-    assert_eq!(bcli.get_account(999).unwrap_err().code, ErrorCode::AccountNotFound);
+    assert_eq!(
+        bcli.promote_to_primary(2).unwrap_err().code,
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        bcli.get_account(999).unwrap_err().code,
+        ErrorCode::AccountNotFound
+    );
 
     http_srv.stop();
     bin_srv.stop();
     svc.shutdown(false).unwrap();
 }
-
 
 #[test]
 fn test_fastmap_hash_flooding_resistance_and_strict_json_parsing() {
@@ -160,7 +171,6 @@ fn test_fastmap_hash_flooding_resistance_and_strict_json_parsing() {
     let plus = parse_json(r#"{"amount":"+100"}"#).unwrap();
     assert!(plus.get_u128("amount").is_err());
 }
-
 
 #[test]
 fn test_native_tls13_binary_server_and_client_e2e() {
@@ -275,9 +285,8 @@ fn test_native_tls13_binary_server_and_client_e2e() {
         admin_token: Some("tls-admin-tok".to_string()),
         replication_token: None,
     };
-    let srv =
-        BinaryServer::start_with_config("127.0.0.1:0", svc.client(), Arc::clone(&stop), cfg)
-            .unwrap();
+    let srv = BinaryServer::start_with_config("127.0.0.1:0", svc.client(), Arc::clone(&stop), cfg)
+        .unwrap();
     let addr = srv.local_addr();
 
     // Plaintext client connecting to TLS 1.3 port MUST fail cleanly!
@@ -349,7 +358,11 @@ fn test_auth_config_fail_closed_and_constant_time_token_comparison() {
         admin_token: None,
         replication_token: None,
     };
-    assert!(api_only.authorize(AuthScope::Client, Some("api-only-secret")).is_ok());
+    assert!(
+        api_only
+            .authorize(AuthScope::Client, Some("api-only-secret"))
+            .is_ok()
+    );
     assert_eq!(
         api_only
             .authorize(AuthScope::Admin, Some("api-only-secret"))
@@ -371,15 +384,26 @@ fn test_auth_config_fail_closed_and_constant_time_token_comparison() {
         admin_token: Some("admin-root-secret".to_string()),
         replication_token: None,
     };
-    assert!(admin_only.authorize(AuthScope::Client, Some("admin-root-secret")).is_ok());
-    assert!(admin_only.authorize(AuthScope::Admin, Some("admin-root-secret")).is_ok());
+    assert!(
+        admin_only
+            .authorize(AuthScope::Client, Some("admin-root-secret"))
+            .is_ok()
+    );
+    assert!(
+        admin_only
+            .authorize(AuthScope::Admin, Some("admin-root-secret"))
+            .is_ok()
+    );
     assert!(
         admin_only
             .authorize(AuthScope::Replication, Some("admin-root-secret"))
             .is_ok()
     );
     assert_eq!(
-        admin_only.authorize(AuthScope::Client, None).unwrap_err().code,
+        admin_only
+            .authorize(AuthScope::Client, None)
+            .unwrap_err()
+            .code,
         ErrorCode::Unauthorized
     );
 
@@ -394,7 +418,6 @@ fn test_auth_config_fail_closed_and_constant_time_token_comparison() {
 //    AccountFlags Immutability, Loan Disbursement Guard, Product GL/Rate Cap,
 //    Admin Isolation & Strict HTTP/1.1 Parsing
 // ============================================================================
-
 
 #[test]
 fn test_rbac_route_isolation_account_flags_loan_disburse_and_product_gl() {
@@ -434,9 +457,24 @@ fn test_rbac_route_isolation_account_flags_loan_disburse_and_product_gl() {
             AccountFlags::IS_SYSTEM_GL.union(AccountFlags::SYSTEM_TRANSIT),
             "TRANSIT_1",
         ),
-        (101, AccountType::Expense, AccountFlags::IS_SYSTEM_GL, "INT_EXP"),
-        (102, AccountType::Revenue, AccountFlags::IS_SYSTEM_GL, "FEE_REV"),
-        (103, AccountType::Revenue, AccountFlags::IS_SYSTEM_GL, "LOAN_INT_REV"),
+        (
+            101,
+            AccountType::Expense,
+            AccountFlags::IS_SYSTEM_GL,
+            "INT_EXP",
+        ),
+        (
+            102,
+            AccountType::Revenue,
+            AccountFlags::IS_SYSTEM_GL,
+            "FEE_REV",
+        ),
+        (
+            103,
+            AccountType::Revenue,
+            AccountFlags::IS_SYSTEM_GL,
+            "LOAN_INT_REV",
+        ),
     ] {
         admin_cli
             .create_account(&CreateAccountInput {
@@ -596,7 +634,13 @@ fn test_rbac_route_isolation_account_flags_loan_disburse_and_product_gl() {
     // Even Admin CANNOT strip SYSTEM_TRANSIT / IS_SYSTEM_GL or set MIGRATED with non-zero balance!
     assert_eq!(
         admin_cli
-            .update_account(transit_id, Some(AccountFlags::IS_SYSTEM_GL), None, None, None)
+            .update_account(
+                transit_id,
+                Some(AccountFlags::IS_SYSTEM_GL),
+                None,
+                None,
+                None
+            )
             .unwrap_err()
             .code,
         ErrorCode::ReservedSystemAccount
@@ -653,15 +697,23 @@ fn test_rbac_route_isolation_account_flags_loan_disburse_and_product_gl() {
             r#"{{"transfer_id":100,"loan_account_id":"{transit_id}","target_account_id":2001,"amount":500000}}"#
         )),
     );
-    assert!(st == 400 || st == 403 || st == 422, "expected 400/403/422, got {st}");
+    assert!(
+        st == 400 || st == 403 || st == 422,
+        "expected 400/403/422, got {st}"
+    );
     let (st, _) = send_http(
         haddr,
         "POST",
         "/v1/loans/disburse",
         Some("admin-tok"),
-        Some(r#"{"transfer_id":101,"loan_account_id":100,"target_account_id":2001,"amount":500000}"#),
+        Some(
+            r#"{"transfer_id":101,"loan_account_id":100,"target_account_id":2001,"amount":500000}"#,
+        ),
     );
-    assert!(st == 400 || st == 403 || st == 422, "expected 400/403/422, got {st}");
+    assert!(
+        st == 400 || st == 403 || st == 422,
+        "expected 400/403/422, got {st}"
+    );
 
     // Legitimate Loan Product + Loan Asset Account disbursement succeeds under Admin!
     admin_cli
@@ -706,7 +758,9 @@ fn test_rbac_route_isolation_account_flags_loan_disburse_and_product_gl() {
         "POST",
         "/v1/loans/disburse",
         Some("admin-tok"),
-        Some(r#"{"transfer_id":102,"loan_account_id":2500,"target_account_id":2001,"amount":50000}"#),
+        Some(
+            r#"{"transfer_id":102,"loan_account_id":2500,"target_account_id":2001,"amount":50000}"#,
+        ),
     );
     assert_eq!(st, 200, "legit loan disburse failed: {body}");
 
@@ -730,7 +784,10 @@ fn test_rbac_route_isolation_account_flags_loan_disburse_and_product_gl() {
     let (st, _) = send_http(haddr, "GET", "/v1/integrity", Some("client-tok"), None);
     assert_eq!(st, 403);
     assert_eq!(
-        client_cli.register_ledger(2, Currency::USD).unwrap_err().code,
+        client_cli
+            .register_ledger(2, Currency::USD)
+            .unwrap_err()
+            .code,
         ErrorCode::Forbidden
     );
     assert_eq!(
@@ -847,7 +904,6 @@ fn test_rbac_route_isolation_account_flags_loan_disburse_and_product_gl() {
 // 3. R2-P0-05 & R2-P1-14: Linked-Chain Fee-Evasion Attack & Reversal/Post Compliance
 // ============================================================================
 
-
 #[test]
 fn test_router_ssrf_ip_allowlist_and_invalid_shard_id_rejection() {
     let svc0 = BankService::start(
@@ -878,13 +934,8 @@ fn test_router_ssrf_ip_allowlist_and_invalid_shard_id_rejection() {
     rcfg.recovery_interval = None;
     rcfg.health_check_interval = None;
 
-    let router = RouterServer::start(
-        "127.0.0.1:0",
-        Arc::clone(&cluster),
-        Arc::clone(&stop),
-        rcfg,
-    )
-    .unwrap();
+    let router =
+        RouterServer::start("127.0.0.1:0", Arc::clone(&cluster), Arc::clone(&stop), rcfg).unwrap();
     let raddr = router.local_addr();
 
     // (a) R2-P1-03: Client passing `shard_id: 99999` -> 403 (MUST NOT panic!)
@@ -925,7 +976,10 @@ fn test_router_ssrf_ip_allowlist_and_invalid_shard_id_rejection() {
         Some("adm-tok"),
         Some(r#"{"addr":"127.0.0.1:7000","tls_server_name":"evil.example.com"}"#),
     );
-    assert_eq!(st, 400, "expected SNI override rejection 400, got {st}: {body}");
+    assert_eq!(
+        st, 400,
+        "expected SNI override rejection 400, got {st}: {body}"
+    );
 
     router.stop();
     svc0.shutdown(false).unwrap();
@@ -953,9 +1007,8 @@ fn test_http_parser_hardening_binary_unauth_eviction_and_wal_pruning_checks() {
 
     let mut hcfg = HttpServerConfig::default();
     hcfg.auth = auth;
-    let hsrv =
-        HttpServer::start_with_config("127.0.0.1:0", svc.client(), Arc::clone(&stop), hcfg)
-            .unwrap();
+    let hsrv = HttpServer::start_with_config("127.0.0.1:0", svc.client(), Arc::clone(&stop), hcfg)
+        .unwrap();
 
     // N-P1-01: Failed `Authenticate` MUST immediately disconnect the socket (no brute-force loop!)
     let mut bad_cli = BinaryClient::connect(bsrv.local_addr()).unwrap();
@@ -968,7 +1021,10 @@ fn test_http_parser_hardening_binary_unauth_eviction_and_wal_pruning_checks() {
     assert_eq!(err2.code, ErrorCode::ShardUnavailable);
     assert!(bad_cli.is_desynced());
     // N-P1-03: Once `desynced == true`, subsequent calls refuse immediately without touching socket!
-    assert_eq!(bad_cli.ping().unwrap_err().code, ErrorCode::ShardUnavailable);
+    assert_eq!(
+        bad_cli.ping().unwrap_err().code,
+        ErrorCode::ShardUnavailable
+    );
 
     // N-P2-07: Duplicate Authorization where first header is non-Bearer MUST return 400!
     let (st, _) = send_raw_http_full(
@@ -1022,7 +1078,10 @@ fn test_http_parser_hardening_binary_unauth_eviction_and_wal_pruning_checks() {
         svc.client().prune_wal().unwrap_err().code,
         ErrorCode::HashChainBroken
     );
-    assert!(seg1.exists(), "corrupted WAL segment MUST NOT be deleted by prune_wal!");
+    assert!(
+        seg1.exists(),
+        "corrupted WAL segment MUST NOT be deleted by prune_wal!"
+    );
 
     hsrv.stop();
     bsrv.stop();
@@ -1046,13 +1105,9 @@ fn test_tls_slowloris_preauth_payload_caps_prebody_rbac_and_router_tchar_headers
     // 1. BinaryServer: NW-P1-02 pre-payload rejection of unauth protected opcode & oversized payload!
     let mut bin_cfg = BinaryServerConfig::default();
     bin_cfg.auth = auth.clone();
-    let bin_srv = BinaryServer::start_with_config(
-        "127.0.0.1:0",
-        svc.client(),
-        Arc::clone(&stop),
-        bin_cfg,
-    )
-    .unwrap();
+    let bin_srv =
+        BinaryServer::start_with_config("127.0.0.1:0", svc.client(), Arc::clone(&stop), bin_cfg)
+            .unwrap();
     let bin_addr = bin_srv.local_addr();
 
     // Send 24-byte header declaring SubmitTransfers + 16 MiB payload, sending ZERO payload bytes!
@@ -1095,13 +1150,9 @@ fn test_tls_slowloris_preauth_payload_caps_prebody_rbac_and_router_tchar_headers
     // 2. HttpServer: NW-P1-03 pre-body RBAC rejection & GET-with-body rejection!
     let mut http_cfg = HttpServerConfig::default();
     http_cfg.auth = auth.clone();
-    let http_srv = HttpServer::start_with_config(
-        "127.0.0.1:0",
-        svc.client(),
-        Arc::clone(&stop),
-        http_cfg,
-    )
-    .unwrap();
+    let http_srv =
+        HttpServer::start_with_config("127.0.0.1:0", svc.client(), Arc::clone(&stop), http_cfg)
+            .unwrap();
     let http_addr = http_srv.local_addr();
 
     // Unauth POST /v1/transfers declaring Content-Length: 4_000_000, sending ZERO body bytes -> immediate 401!
@@ -1111,7 +1162,10 @@ fn test_tls_slowloris_preauth_payload_caps_prebody_rbac_and_router_tchar_headers
         b"POST /v1/transfers HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4000000\r\n\r\n",
     );
     assert!(t0.elapsed() < Duration::from_secs(1));
-    assert!(r_unauth_body.starts_with("HTTP/1.1 401"), "got: {r_unauth_body}");
+    assert!(
+        r_unauth_body.starts_with("HTTP/1.1 401"),
+        "got: {r_unauth_body}"
+    );
 
     // Public GET /health declaring Content-Length: 4_000_000, sending ZERO body bytes -> immediate 400!
     let t1 = Instant::now();
@@ -1134,8 +1188,7 @@ fn test_tls_slowloris_preauth_payload_caps_prebody_rbac_and_router_tchar_headers
     );
     let mut r_cfg = RouterServerConfig::default();
     r_cfg.auth = auth.clone();
-    let router_srv =
-        RouterServer::start("127.0.0.1:0", cluster, Arc::clone(&stop), r_cfg).unwrap();
+    let router_srv = RouterServer::start("127.0.0.1:0", cluster, Arc::clone(&stop), r_cfg).unwrap();
     let router_addr = router_srv.local_addr();
 
     let t2 = Instant::now();
@@ -1152,7 +1205,10 @@ fn test_tls_slowloris_preauth_payload_caps_prebody_rbac_and_router_tchar_headers
         b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\n",
     );
     assert!(t3.elapsed() < Duration::from_secs(1));
-    assert!(rr_get_body.starts_with("HTTP/1.1 400"), "got: {rr_get_body}");
+    assert!(
+        rr_get_body.starts_with("HTTP/1.1 400"),
+        "got: {rr_get_body}"
+    );
 
     // NW-P2-01: RFC 9110 delimiter bytes in RouterServer header names MUST return 400!
     for bad_hdr in [
@@ -1160,7 +1216,9 @@ fn test_tls_slowloris_preauth_payload_caps_prebody_rbac_and_router_tchar_headers
         "\"Content-Length\": 5",
         "Authorization=x: Bearer p4-api-tok",
     ] {
-        let req = format!("GET /health HTTP/1.1\r\nHost: localhost\r\n{bad_hdr}\r\nConnection: close\r\n\r\n");
+        let req = format!(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\n{bad_hdr}\r\nConnection: close\r\n\r\n"
+        );
         let resp = send_raw_http_text(router_addr, req.as_bytes());
         assert!(
             resp.starts_with("HTTP/1.1 400"),
@@ -1273,7 +1331,8 @@ fn test_tls_slowloris_preauth_payload_caps_prebody_rbac_and_router_tchar_headers
         // our step-by-step `NetStream::read` MUST sever the socket right around ~600 ms!
         let mut sock = TcpStream::connect(tls_addr).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        sock.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let sni = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
         let mut cli_conn = rustls::ClientConnection::new(cli_tls, sni).unwrap();
         while cli_conn.is_handshaking() || cli_conn.wants_write() {
@@ -1296,7 +1355,8 @@ fn test_tls_slowloris_preauth_payload_caps_prebody_rbac_and_router_tchar_headers
                 break;
             }
             // Also peek with short timeout to detect server FIN even before kernel triggers EPIPE
-            sock.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+            sock.set_read_timeout(Some(Duration::from_millis(1)))
+                .unwrap();
             let mut probe = [0u8; 16];
             match sock.read(&mut probe) {
                 Ok(0) => {
@@ -1339,9 +1399,18 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
 
     // 1. Fail-fast syntax/unspecified/port-0 validation in resolve_socket_addr (ZERO 10s spin!)
     let t_bad = Instant::now();
-    for bad in ["0.0.0.0:7000", "[::]:7000", "127.0.0.1:0", "localhost:0", "0:7000", "not-an-endpoint"] {
+    for bad in [
+        "0.0.0.0:7000",
+        "[::]:7000",
+        "127.0.0.1:0",
+        "localhost:0",
+        "0:7000",
+        "not-an-endpoint",
+    ] {
         assert_eq!(
-            resolve_socket_addr(bad, 20, Duration::from_millis(500)).unwrap_err().code,
+            resolve_socket_addr(bad, 20, Duration::from_millis(500))
+                .unwrap_err()
+                .code,
             ErrorCode::InvalidInput,
             "expected fast InvalidInput for '{bad}'"
         );
@@ -1354,8 +1423,18 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
 
     // 2. Start 2 remote shard servers + HTTP server to verify /health, per-connect SSRF allowlist,
     //    DNS SAN TLS SNI preservation, and POST /v1/admin/shards DNS + alias deduplication!
-    let svc0 = BankService::start(CoreBankEngine::open(EngineConfig::in_memory()).unwrap(), 256, 16).unwrap();
-    let svc1 = BankService::start(CoreBankEngine::open(EngineConfig::in_memory()).unwrap(), 256, 16).unwrap();
+    let svc0 = BankService::start(
+        CoreBankEngine::open(EngineConfig::in_memory()).unwrap(),
+        256,
+        16,
+    )
+    .unwrap();
+    let svc1 = BankService::start(
+        CoreBankEngine::open(EngineConfig::in_memory()).unwrap(),
+        256,
+        16,
+    )
+    .unwrap();
     let srv0 = BinaryServer::start_with_config(
         "127.0.0.1:0",
         svc0.client(),
@@ -1385,7 +1464,8 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
     assert!(h_body.contains(r#""wal_poisoned":false"#), "body={h_body}");
 
     // Per-connect anti-SSRF IP allowlist blocks `localhost:<port>` when loopback isn't allowlisted!
-    let localhost_ep0 = NetEndpoint::parse(&format!("localhost:{}", srv0.local_addr().port())).unwrap();
+    let localhost_ep0 =
+        NetEndpoint::parse(&format!("localhost:{}", srv0.local_addr().port())).unwrap();
     let deny_allowlist = [IpAddr::from([10, 20, 30, 40])];
     let ssrf_err = BinaryClient::connect_endpoint(
         &localhost_ep0,
@@ -1411,11 +1491,25 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
     .unwrap();
     if let Ok(ca_out) = std::process::Command::new("openssl")
         .args([
-            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-keyout", ca_key.to_str().unwrap(), "-out", ca_cert.to_str().unwrap(),
-            "-days", "1", "-nodes", "-subj", "/CN=AnvilDnsSniCA",
-            "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=AnvilDnsSniCA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
         ])
         .output()
         && ca_out.status.success()
@@ -1423,9 +1517,18 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
         assert!(
             std::process::Command::new("openssl")
                 .args([
-                    "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                    "-keyout", srv_key.to_str().unwrap(), "-out", srv_csr.to_str().unwrap(),
-                    "-nodes", "-subj", "/CN=localhost",
+                    "req",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-keyout",
+                    srv_key.to_str().unwrap(),
+                    "-out",
+                    srv_csr.to_str().unwrap(),
+                    "-nodes",
+                    "-subj",
+                    "/CN=localhost",
                 ])
                 .output()
                 .unwrap()
@@ -1435,10 +1538,21 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
         assert!(
             std::process::Command::new("openssl")
                 .args([
-                    "x509", "-req", "-in", srv_csr.to_str().unwrap(),
-                    "-CA", ca_cert.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(),
-                    "-CAcreateserial", "-out", srv_cert.to_str().unwrap(),
-                    "-days", "1", "-extfile", ext_cfg.to_str().unwrap(),
+                    "x509",
+                    "-req",
+                    "-in",
+                    srv_csr.to_str().unwrap(),
+                    "-CA",
+                    ca_cert.to_str().unwrap(),
+                    "-CAkey",
+                    ca_key.to_str().unwrap(),
+                    "-CAcreateserial",
+                    "-out",
+                    srv_cert.to_str().unwrap(),
+                    "-days",
+                    "1",
+                    "-extfile",
+                    ext_cfg.to_str().unwrap(),
                 ])
                 .output()
                 .unwrap()
@@ -1479,10 +1593,10 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
     //    - Accepts localhost:<shard1_port> (DNS hostname!) and reloads cleanly from cluster-topo.bin!
     let cluster = Arc::new(
         ShardedCluster::new(
-            vec![ShardEndpoint::remote_with_config(
-                RemoteShardConfig::single(srv0.local_addr()),
-            )
-            .unwrap()],
+            vec![
+                ShardEndpoint::remote_with_config(RemoteShardConfig::single(srv0.local_addr()))
+                    .unwrap(),
+            ],
             ShardStrategy::VirtualBuckets { num_buckets: 16 },
             Some(coord_dir.clone()),
             true,
@@ -1509,9 +1623,15 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
         "POST",
         "/v1/admin/shards",
         None,
-        Some(&format!(r#"{{"addr":"localhost:{}"}}"#, srv1.local_addr().port())),
+        Some(&format!(
+            r#"{{"addr":"localhost:{}"}}"#,
+            srv1.local_addr().port()
+        )),
     );
-    assert_eq!(st_forbid, 403, "DNS resolving outside allowed_shard_ips must return 403");
+    assert_eq!(
+        st_forbid, 403,
+        "DNS resolving outside allowed_shard_ips must return 403"
+    );
     router_deny.stop();
 
     // Now start router allowing loopback IPs (both v4 & v6)
@@ -1523,22 +1643,23 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
     rcfg_ok.health_check_interval = None;
     rcfg_ok.recovery_interval = None;
     let router_ok_stop = Arc::new(AtomicBool::new(false));
-    let router_ok = RouterServer::start(
-        "127.0.0.1:0",
-        Arc::clone(&cluster),
-        router_ok_stop,
-        rcfg_ok,
-    )
-    .unwrap();
+    let router_ok =
+        RouterServer::start("127.0.0.1:0", Arc::clone(&cluster), router_ok_stop, rcfg_ok).unwrap();
 
     let (st_unspec, _) = send_http(
         router_ok.local_addr(),
         "POST",
         "/v1/admin/shards",
         None,
-        Some(&format!(r#"{{"addr":"0.0.0.0:{}"}}"#, srv0.local_addr().port())),
+        Some(&format!(
+            r#"{{"addr":"0.0.0.0:{}"}}"#,
+            srv0.local_addr().port()
+        )),
     );
-    assert_eq!(st_unspec, 400, "0.0.0.0:<port> must be rejected as InvalidInput (400)");
+    assert_eq!(
+        st_unspec, 400,
+        "0.0.0.0:<port> must be rejected as InvalidInput (400)"
+    );
 
     for bad_addr in [
         format!("[::ffff:0.0.0.0]:{}", srv0.local_addr().port()),
@@ -1552,7 +1673,10 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
             None,
             Some(&format!(r#"{{"addr":"{bad_addr}"}}"#)),
         );
-        assert_eq!(st_bad, 400, "bypass endpoint '{bad_addr}' must be rejected (400)");
+        assert_eq!(
+            st_bad, 400,
+            "bypass endpoint '{bad_addr}' must be rejected (400)"
+        );
     }
 
     let (st_mapped_dup, _) = send_http(
@@ -1560,7 +1684,10 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
         "POST",
         "/v1/admin/shards",
         None,
-        Some(&format!(r#"{{"addr":"[::ffff:127.0.0.1]:{}"}}"#, srv0.local_addr().port())),
+        Some(&format!(
+            r#"{{"addr":"[::ffff:127.0.0.1]:{}"}}"#,
+            srv0.local_addr().port()
+        )),
     );
     assert_eq!(
         st_mapped_dup, 409,
@@ -1588,7 +1715,10 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
         "POST",
         "/v1/admin/shards",
         None,
-        Some(&format!(r#"{{"addr":"localhost:{}"}}"#, srv0.local_addr().port())),
+        Some(&format!(
+            r#"{{"addr":"localhost:{}"}}"#,
+            srv0.local_addr().port()
+        )),
     );
     assert_eq!(
         st_dup_alias, 409,
@@ -1600,7 +1730,10 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
         "POST",
         "/v1/admin/shards",
         None,
-        Some(&format!(r#"{{"addr":"localhost:{}"}}"#, srv1.local_addr().port())),
+        Some(&format!(
+            r#"{{"addr":"localhost:{}"}}"#,
+            srv1.local_addr().port()
+        )),
     );
     assert_eq!(st_added, 201, "DNS shard add failed: {body_added}");
     assert_eq!(cluster.shard_count(), 2);
@@ -1616,10 +1749,10 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
 
     // Reopen cluster from `coord_dir` with RemoteShardTemplate: must reconstruct DNS shard cleanly!
     let reopened = ShardedCluster::open_with_remote_template(
-        vec![ShardEndpoint::remote_with_config(
-            RemoteShardConfig::single(srv0.local_addr()),
-        )
-        .unwrap()],
+        vec![
+            ShardEndpoint::remote_with_config(RemoteShardConfig::single(srv0.local_addr()))
+                .unwrap(),
+        ],
         ShardStrategy::VirtualBuckets { num_buckets: 16 },
         Some(coord_dir.clone()),
         true,
@@ -1635,7 +1768,12 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
     )
     .expect("reopen must reconstruct persisted DNS shard from cluster-topo.bin");
     assert_eq!(reopened.shard_count(), 2);
-    assert!(reopened.consolidated_trial_balance().unwrap().all_globally_balanced);
+    assert!(
+        reopened
+            .consolidated_trial_balance()
+            .unwrap()
+            .all_globally_balanced
+    );
 
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     http0.stop();
@@ -1645,4 +1783,3 @@ fn test_net_endpoint_ssrf_dns_sni_and_dynamic_router_shards() {
     svc1.shutdown(false).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
-

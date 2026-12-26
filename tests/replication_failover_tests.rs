@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 //! Replication, SyncQuorum Fencing, Failover, FollowLeader & HA Failback Tests.
 
 mod common;
@@ -6,11 +8,11 @@ use anvil::cluster::shard::CoordinatorLog;
 use anvil::{
     AccountFlags, AccountType, BankService, BinaryServer, BinaryServerConfig, CoreBankEngine,
     CreateAccountInput, Currency, EngineConfig, ErrorCode, FixedStr, FollowerReplicator,
-    LocalRoutedRecord, LocalTxState, NetEndpoint, NodeRole, RemoteShardConfig,
-    RemoteShardTemplate, ReplicationHub, ReplicationPolicy, ShardEndpoint, ShardStrategy,
-    ShardedCluster, ShardedTransferResult, SyncPolicy, TransferFlags, TransferInput,
-    TransferOutcome, TransferStatus, bucket_of_account, load_persisted_leader_endpoint,
-    persist_leader_endpoint, transfer_code,
+    LocalRoutedRecord, LocalTxState, NetEndpoint, NodeRole, RemoteShardConfig, RemoteShardTemplate,
+    ReplicationHub, ReplicationPolicy, ShardEndpoint, ShardStrategy, ShardedCluster,
+    ShardedTransferResult, SyncPolicy, TransferFlags, TransferInput, TransferOutcome,
+    TransferStatus, bucket_of_account, load_persisted_leader_endpoint, persist_leader_endpoint,
+    transfer_code,
 };
 use common::{encode_coord_aloc_v1_frame, encode_coord_aloc_v2_frame, tmp_dir};
 use std::fs;
@@ -33,7 +35,10 @@ fn test_quorum_ack_clamping_and_durable_term_persistence() {
     hub.record_replica_ack(2, u64::MAX);
     assert_eq!(hub.replica_progress(), vec![(2, 10)]);
     // Cannot satisfy quorum for future LSN 11!
-    assert!(hub.wait_for_quorum(11, 1, Duration::from_millis(20)).is_err());
+    assert!(
+        hub.wait_for_quorum(11, 1, Duration::from_millis(20))
+            .is_err()
+    );
     // Bumping term clears stale ACKs from term 1!
     hub.set_term(2, 10);
     assert!(hub.replica_progress().is_empty());
@@ -43,7 +48,10 @@ fn test_quorum_ack_clamping_and_durable_term_persistence() {
     let mut cfg = EngineConfig::durable(&dir);
     cfg.sync_policy = SyncPolicy::None;
     let mut engine = CoreBankEngine::open(cfg.clone()).unwrap();
-    assert_eq!(engine.promote_to_primary(u64::MAX).unwrap_err().code, ErrorCode::InvalidInput);
+    assert_eq!(
+        engine.promote_to_primary(u64::MAX).unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
     engine.promote_to_primary(7).unwrap();
     assert_eq!(engine.role(), NodeRole::Primary { term: 7 });
     drop(engine);
@@ -53,7 +61,6 @@ fn test_quorum_ack_clamping_and_durable_term_persistence() {
     assert_eq!(reopened.role(), NodeRole::Primary { term: 7 });
     let _ = fs::remove_dir_all(&dir);
 }
-
 
 #[test]
 fn test_non_destructive_topology_term_failover_and_primary_demotion() {
@@ -77,7 +84,7 @@ fn test_non_destructive_topology_term_failover_and_primary_demotion() {
     };
 
     let (svc_s0a, srv_s0a) = start_node(&dir_s0a, false); // Primary term 1
-    let (svc_s0b, srv_s0b) = start_node(&dir_s0b, true);  // Follower term 1
+    let (svc_s0b, srv_s0b) = start_node(&dir_s0b, true); // Follower term 1
     let (svc_s1, srv_s1) = start_node(&dir_s1, false);
     let (svc_s2, srv_s2) = start_node(&dir_s2, false);
 
@@ -166,7 +173,12 @@ fn test_non_destructive_topology_term_failover_and_primary_demotion() {
     let topo = reopened.topology_snapshot();
     assert_eq!(topo.shards[0].active_primary_idx, 1);
     assert!(topo.shards[0].term >= 2);
-    assert!(reopened.consolidated_trial_balance().unwrap().all_globally_balanced);
+    assert!(
+        reopened
+            .consolidated_trial_balance()
+            .unwrap()
+            .all_globally_balanced
+    );
 
     stop.store(true, Ordering::SeqCst);
     srv_s0a.stop();
@@ -189,7 +201,6 @@ fn test_non_destructive_topology_term_failover_and_primary_demotion() {
 //    PG CDC Single-Update CTEs & LSN Guard, `pg_wire` IPv6 + SCRAM `trust` Block,
 //    Cross-Shard 2PC Compliance & Zero Daily-Debit Reset, CdcWorker TLS+Auth
 // ============================================================================
-
 
 #[test]
 fn test_migration_forward_recovery_aloc_intent_and_dynamic_follow_leader() {
@@ -316,7 +327,7 @@ fn test_migration_forward_recovery_aloc_intent_and_dynamic_follow_leader() {
     };
     let committed_777 = cluster
         .shard(0)
-        .submit_transfers(&[local_tx.clone()])
+        .submit_transfers(std::slice::from_ref(&local_tx))
         .unwrap();
     assert!(committed_777[0].is_ok());
     drop(cluster);
@@ -397,10 +408,25 @@ fn test_migration_forward_recovery_aloc_intent_and_dynamic_follow_leader() {
     let srv1_b =
         BinaryServer::start(s1_addr, svc1_b.client(), Arc::clone(&stop_s1_revived)).unwrap();
     let mig_rep = cluster3.recover_in_flight_migration().unwrap();
-    assert!(mig_rep.is_some(), "forward recovery after transient Phase-1 failure MUST succeed!");
+    assert!(
+        mig_rep.is_some(),
+        "forward recovery after transient Phase-1 failure MUST succeed!"
+    );
     assert_eq!(cluster3.shard_of(alice), 1);
-    assert_eq!(cluster3.get_account(alice).unwrap().posted_balance().unwrap(), 96_000);
-    assert!(cluster3.consolidated_trial_balance().unwrap().all_globally_balanced);
+    assert_eq!(
+        cluster3
+            .get_account(alice)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        96_000
+    );
+    assert!(
+        cluster3
+            .consolidated_trial_balance()
+            .unwrap()
+            .all_globally_balanced
+    );
 
     // Now test D-P0-02: retry `tx = 777` (Alice is now on Shard 1, Dave is still on Shard 0,
     // and `coord-2pc.log` ONLY had `ALOC(Intent)`!) -> MUST resolve against origin Shard 0
@@ -413,8 +439,22 @@ fn test_migration_forward_recovery_aloc_intent_and_dynamic_follow_leader() {
         ),
         "expected ALOC(Intent) recovery to return IdempotentExists, got: {retry_777:?}"
     );
-    assert_eq!(cluster3.get_account(alice).unwrap().posted_balance().unwrap(), 96_000);
-    assert_eq!(cluster3.get_account(dave).unwrap().posted_balance().unwrap(), 4_000);
+    assert_eq!(
+        cluster3
+            .get_account(alice)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        96_000
+    );
+    assert_eq!(
+        cluster3
+            .get_account(dave)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        4_000
+    );
 
     srv1_b.stop();
     svc1_b.shutdown(false).unwrap();
@@ -430,7 +470,10 @@ fn test_migration_forward_recovery_aloc_intent_and_dynamic_follow_leader() {
     let df2 = tmp_dir("ha3_f2");
     let c3 = tmp_dir("ha3_coord");
 
-    let start_ha_node = |dir: &Path, role: NodeRole, replica_id: u64, leader: Option<SocketAddr>| {
+    let start_ha_node = |dir: &Path,
+                         role: NodeRole,
+                         replica_id: u64,
+                         leader: Option<SocketAddr>| {
         let mut cfg = EngineConfig::durable(dir);
         cfg.sync_policy = SyncPolicy::None;
         cfg.role = role;
@@ -528,7 +571,6 @@ fn test_migration_forward_recovery_aloc_intent_and_dynamic_follow_leader() {
 //    HTTP Duplicate Non-Bearer Auth / Bare-CR Request Line / Sticky Connection Close,
 //    ColdStore `tid == 0` Rejection, and WAL Closed-Segment SHA-256 Prune Abort
 // ============================================================================
-
 
 #[test]
 fn test_aloc_v1_compat_intent_recovery_and_stale_primary_failover_fencing() {
@@ -730,7 +772,10 @@ fn test_aloc_v1_compat_intent_recovery_and_stale_primary_failover_fencing() {
 
         // DS-P1-03: `recover_in_flight` promotes committed ALOC(Intent) tx 777 to Committed!
         let (rec_c, _rec_a) = cluster2.recover_in_flight().unwrap();
-        assert!(rec_c >= 1, "recover_in_flight must promote committed ALOC(Intent) 777");
+        assert!(
+            rec_c >= 1,
+            "recover_in_flight must promote committed ALOC(Intent) 777"
+        );
         let r777 = cluster2.submit_transfer(tx777).unwrap();
         assert!(matches!(
             r777,
@@ -742,7 +787,11 @@ fn test_aloc_v1_compat_intent_recovery_and_stale_primary_failover_fencing() {
         let r888 = cluster2.submit_transfer(tx888).unwrap();
         assert!(matches!(
             r888,
-            ShardedTransferResult::Local(TransferOutcome::Committed { id: 888, amount: 2_500, .. })
+            ShardedTransferResult::Local(TransferOutcome::Committed {
+                id: 888,
+                amount: 2_500,
+                ..
+            })
         ));
         assert!(svc0.client().get_transfer(888).unwrap().is_none());
         assert!(svc1.client().get_transfer(888).unwrap().is_some());
@@ -767,12 +816,7 @@ fn test_aloc_v1_compat_intent_recovery_and_stale_primary_failover_fencing() {
 
     // Create 1-shard 3-replica cluster at topology term 1 (active_primary_idx = 0)
     let ha_cluster = ShardedCluster::new(
-        vec![ShardEndpoint::local_ha(vec![
-            r0.client(),
-            r1.client(),
-            r2.client(),
-        ])
-        .unwrap()],
+        vec![ShardEndpoint::local_ha(vec![r0.client(), r1.client(), r2.client()]).unwrap()],
         ShardStrategy::VirtualBuckets { num_buckets: 8 },
         None,
         false,
@@ -789,8 +833,14 @@ fn test_aloc_v1_compat_intent_recovery_and_stale_primary_failover_fencing() {
 
     let ev = ha_cluster.check_and_failover_shard(0).unwrap().unwrap();
     // Must fence stale Primary r1 and promote a Follower at term 7 (> max_seen_term 6)!
-    assert_eq!(ev.new_term, 7, "must NOT adopt stale term-5 Primary when max_seen_term=6");
-    assert_ne!(ev.new_primary_idx, 1, "stale Primary r1 must NOT be adopted");
+    assert_eq!(
+        ev.new_term, 7,
+        "must NOT adopt stale term-5 Primary when max_seen_term=6"
+    );
+    assert_ne!(
+        ev.new_primary_idx, 1,
+        "stale Primary r1 must NOT be adopted"
+    );
     // Verify stale Primary r1 was fenced/demoted to Follower at term 7!
     let r1_m = r1.client().metrics().unwrap();
     assert!(!r1_m.role_is_primary, "stale Primary r1 must be demoted");
@@ -805,7 +855,6 @@ fn test_aloc_v1_compat_intent_recovery_and_stale_primary_failover_fencing() {
     let _ = fs::remove_dir_all(&s0_dir);
     let _ = fs::remove_dir_all(&s1_dir);
 }
-
 
 #[test]
 fn test_ha_failback_ring_continuity_u64_max_term_sync_quorum_ack_forgery_and_idle_term() {
@@ -864,7 +913,11 @@ fn test_ha_failback_ring_continuity_u64_max_term_sync_quorum_ack_forgery_and_idl
         .fetch_frames_blocking(3, 2, 2, 16, 1024 * 1024, Duration::from_millis(50))
         .unwrap();
     assert_eq!(t3, 3);
-    assert_eq!(f3_5.len(), 3, "lagging follower C must receive contiguous LSN 3, 4, 5");
+    assert_eq!(
+        f3_5.len(),
+        3,
+        "lagging follower C must receive contiguous LSN 3, 4, 5"
+    );
     eng_c.apply_replicated_wal_frames(t3, &f3_5).unwrap();
     assert_eq!(eng_c.metrics().last_lsn, 5);
     assert_eq!(eng_c.metrics().ledger_count, 5);
@@ -878,7 +931,10 @@ fn test_ha_failback_ring_continuity_u64_max_term_sync_quorum_ack_forgery_and_idl
         ErrorCode::InvalidInput
     );
     assert_eq!(
-        eng_b.apply_replicated_wal_frames(u64::MAX, &[]).unwrap_err().code,
+        eng_b
+            .apply_replicated_wal_frames(u64::MAX, &[])
+            .unwrap_err()
+            .code,
         ErrorCode::InvalidInput
     );
 
@@ -982,7 +1038,10 @@ fn test_ha_failback_ring_continuity_u64_max_term_sync_quorum_ack_forgery_and_idl
         )
         .unwrap();
         let (rec_c, _) = cluster2.recover_in_flight().unwrap();
-        assert_eq!(rec_c, 0, "mismatched ALOC(Intent) MUST NOT be promoted to Committed");
+        assert_eq!(
+            rec_c, 0,
+            "mismatched ALOC(Intent) MUST NOT be promoted to Committed"
+        );
         // Retrying conflicting tx 999 MUST be rejected with IdempotencyConflict!
         let retry = cluster2.submit_transfer(tx_conflict).unwrap();
         assert!(matches!(
@@ -1176,7 +1235,8 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
         quorum_timeout: Duration::from_secs(3),
     };
     let svc0 = BankService::start(CoreBankEngine::open(cfg0).unwrap(), 256, 16).unwrap();
-    svc0.replication_hub().set_allowed_replicas(Some(vec![100, 101, 102]));
+    svc0.replication_hub()
+        .set_allowed_replicas(Some(vec![100, 101, 102]));
 
     let mut cfg1 = EngineConfig::durable(&dir1);
     cfg1.sync_policy = SyncPolicy::None;
@@ -1186,7 +1246,8 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
         quorum_timeout: Duration::from_secs(3),
     };
     let svc1 = BankService::start(CoreBankEngine::open(cfg1).unwrap(), 256, 16).unwrap();
-    svc1.replication_hub().set_allowed_replicas(Some(vec![100, 101, 102]));
+    svc1.replication_hub()
+        .set_allowed_replicas(Some(vec![100, 101, 102]));
 
     let mut cfg2 = EngineConfig::durable(&dir2);
     cfg2.sync_policy = SyncPolicy::None;
@@ -1196,7 +1257,8 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
         quorum_timeout: Duration::from_secs(3),
     };
     let svc2 = BankService::start(CoreBankEngine::open(cfg2).unwrap(), 256, 16).unwrap();
-    svc2.replication_hub().set_allowed_replicas(Some(vec![100, 101, 102]));
+    svc2.replication_hub()
+        .set_allowed_replicas(Some(vec![100, 101, 102]));
 
     let stop0 = Arc::new(AtomicBool::new(false));
     let stop12 = Arc::new(AtomicBool::new(false));
@@ -1214,8 +1276,9 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
     .unwrap();
     let mut bcfg0 = BinaryServerConfig::default();
     bcfg0.replicator = Some(repl0.handle());
-    let srv0 = BinaryServer::start_with_config("127.0.0.1:0", svc0.client(), Arc::clone(&stop0), bcfg0)
-        .unwrap();
+    let srv0 =
+        BinaryServer::start_with_config("127.0.0.1:0", svc0.client(), Arc::clone(&stop0), bcfg0)
+            .unwrap();
     let n0_port = srv0.local_addr().port();
     let ep0 = NetEndpoint::parse(&format!("localhost:{n0_port}")).unwrap();
 
@@ -1232,8 +1295,9 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
     .unwrap();
     let mut bcfg1 = BinaryServerConfig::default();
     bcfg1.replicator = Some(repl1.handle());
-    let srv1 = BinaryServer::start_with_config("127.0.0.1:0", svc1.client(), Arc::clone(&stop12), bcfg1)
-        .unwrap();
+    let srv1 =
+        BinaryServer::start_with_config("127.0.0.1:0", svc1.client(), Arc::clone(&stop12), bcfg1)
+            .unwrap();
     let ep1 = NetEndpoint::parse(&format!("localhost:{}", srv1.local_addr().port())).unwrap();
 
     let repl2 = FollowerReplicator::start_managed_endpoint(
@@ -1249,18 +1313,21 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
     .unwrap();
     let mut bcfg2 = BinaryServerConfig::default();
     bcfg2.replicator = Some(repl2.handle());
-    let srv2 = BinaryServer::start_with_config("127.0.0.1:0", svc2.client(), Arc::clone(&stop12), bcfg2)
-        .unwrap();
+    let srv2 =
+        BinaryServer::start_with_config("127.0.0.1:0", svc2.client(), Arc::clone(&stop12), bcfg2)
+            .unwrap();
     let ep2 = NetEndpoint::parse(&format!("localhost:{}", srv2.local_addr().port())).unwrap();
 
     // Cluster configured with DNS NetEndpoints (`localhost:<port>`)
     let cluster = ShardedCluster::new(
-        vec![ShardEndpoint::remote_with_config(RemoteShardConfig::ha_endpoints(vec![
-            ep0.clone(),
-            ep1.clone(),
-            ep2.clone(),
-        ]))
-        .unwrap()],
+        vec![
+            ShardEndpoint::remote_with_config(RemoteShardConfig::ha_endpoints(vec![
+                ep0.clone(),
+                ep1.clone(),
+                ep2.clone(),
+            ]))
+            .unwrap(),
+        ],
         ShardStrategy::VirtualBuckets { num_buckets: 8 },
         Some(coord_dir.clone()),
         true,
@@ -1282,8 +1349,12 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
         code: 0,
         name: FixedStr::empty(),
     };
-    cluster.create_account(&acct(1, AccountType::Asset)).unwrap();
-    cluster.create_account(&acct(2, AccountType::Liability)).unwrap();
+    cluster
+        .create_account(&acct(1, AccountType::Asset))
+        .unwrap();
+    cluster
+        .create_account(&acct(2, AccountType::Liability))
+        .unwrap();
     cluster
         .submit_transfer(TransferInput {
             id: 1001,
@@ -1328,7 +1399,9 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
         (&ep2, &dir1, &svc2)
     };
     assert_eq!(
-        load_persisted_leader_endpoint(survivor_dir).unwrap().as_ref(),
+        load_persisted_leader_endpoint(survivor_dir)
+            .unwrap()
+            .as_ref(),
         Some(expected_leader_ep),
         "FollowLeader must atomically persist DNS leader.addr on surviving follower"
     );
@@ -1384,7 +1457,10 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
     // Health sweep MUST detect zombie Primary n0, fence it via FollowLeader(term=2, DNS ep),
     // persist dir0/leader.addr, and bring n0 back into full sync!
     let evs2 = cluster.check_all_shards_health();
-    assert!(evs2.is_empty(), "active primary is healthy; should reconcile standby without failover");
+    assert!(
+        evs2.is_empty(),
+        "active primary is healthy; should reconcile standby without failover"
+    );
 
     let dl_rejoin = Instant::now() + Duration::from_secs(3);
     while Instant::now() < dl_rejoin {
@@ -1396,7 +1472,10 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
     }
     let m0_final = svc0_reboot.client().metrics().unwrap();
     let m_act_final = active_svc.client().metrics().unwrap();
-    assert!(!m0_final.role_is_primary, "zombie Primary n0 must be demoted to Follower");
+    assert!(
+        !m0_final.role_is_primary,
+        "zombie Primary n0 must be demoted to Follower"
+    );
     assert_eq!(m0_final.term, new_term);
     assert_eq!(m0_final.last_lsn, post_failover_lsn);
     assert_eq!(m0_final.head_hash, m_act_final.head_hash);
@@ -1419,7 +1498,10 @@ fn test_follow_leader_dns_persistence_and_recovered_zombie_primary_reconciliatio
     // (3-node failover rotation: RAM starts with `ep0` while disk still has stale `ep2`!)
     let stale_dir = tmp_dir("rejoin_stale_leader_addr");
     persist_leader_endpoint(&stale_dir, &ep2).unwrap();
-    assert_eq!(load_persisted_leader_endpoint(&stale_dir).unwrap().as_ref(), Some(&ep2));
+    assert_eq!(
+        load_persisted_leader_endpoint(&stale_dir).unwrap().as_ref(),
+        Some(&ep2)
+    );
     let stale_stop = Arc::new(AtomicBool::new(false));
     let stale_repl = FollowerReplicator::start_managed_endpoint(
         199,

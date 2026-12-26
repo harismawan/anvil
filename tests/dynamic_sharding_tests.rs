@@ -5,15 +5,17 @@
 //! 3. Dedicated `RouterServer` (`anvil-router`) with RBAC security-plane isolation,
 //!    automatic Primary -> Follower SyncQuorum failover, and Admin HTTP cluster scaling.
 
+#![allow(clippy::field_reassign_with_default)]
+
 use anvil::{
     AccountFlags, AccountType, AuthConfig, BankService, BinaryServer, BinaryServerConfig,
     ClusterTopology, CoreBankEngine, CreateAccountInput, CreateCustomerInput, CreateProductInput,
     Currency, CustomerType, DayCountConvention, EngineConfig, ErrorCode, FixedStr,
     FollowerReplicator, InFlightBucketMigration, KycTier, MigratingAccountPlan, NodeRole,
     ProductCategory, RemoteShardConfig, ReplicationPolicy, RouterServer, RouterServerConfig,
-    ShardEndpoint, ShardStrategy, ShardedCluster, ShardedTransferResult, SyncPolicy,
-    TransferFlags, TransferInput, bucket_of_account, build_client_tls_config,
-    build_server_tls_config, transfer_code, transit_gl_account_id,
+    ShardEndpoint, ShardStrategy, ShardedCluster, ShardedTransferResult, SyncPolicy, TransferFlags,
+    TransferInput, bucket_of_account, build_client_tls_config, build_server_tls_config,
+    transfer_code, transit_gl_account_id,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -184,9 +186,11 @@ fn test_mtls_and_rbac_on_remote_shard_endpoints() {
     };
 
     let srv_tls = build_server_tls_config(&srv_cert, &srv_key, Some(&ca_cert)).unwrap();
-    let cli_mtls =
-        build_client_tls_config(Some(&ca_cert), Some((cli_cert.as_path(), cli_key.as_path())))
-            .unwrap();
+    let cli_mtls = build_client_tls_config(
+        Some(&ca_cert),
+        Some((cli_cert.as_path(), cli_key.as_path())),
+    )
+    .unwrap();
     let cli_no_client_cert = build_client_tls_config(Some(&ca_cert), None).unwrap();
 
     let shard_auth = AuthConfig {
@@ -298,7 +302,10 @@ fn test_mtls_and_rbac_on_remote_shard_endpoints() {
     .unwrap();
     // Low-privilege `api_token` MUST be Forbidden on Admin DDL & privileged GL flags (R2-P0-02/04)!
     assert_eq!(
-        low_priv_cluster.register_ledger(2, Currency::USD).unwrap_err().code,
+        low_priv_cluster
+            .register_ledger(2, Currency::USD)
+            .unwrap_err()
+            .code,
         ErrorCode::Forbidden
     );
     assert_eq!(
@@ -350,21 +357,23 @@ fn test_mtls_and_rbac_on_remote_shard_endpoints() {
             name: FixedStr::from_str_trunc("BOB"),
         })
         .unwrap();
-    assert!(low_priv_cluster
-        .submit_transfer(TransferInput {
-            id: 1,
-            debit_account_id: 100,
-            credit_account_id: 200,
-            ledger_id: 1,
-            amount: 50_000,
-            pending_id: 0,
-            timeout_secs: 0,
-            code: transfer_code::CASH_DEPOSIT,
-            flags: TransferFlags::NONE,
-            memo: FixedStr::empty(),
-        })
-        .unwrap()
-        .is_committed());
+    assert!(
+        low_priv_cluster
+            .submit_transfer(TransferInput {
+                id: 1,
+                debit_account_id: 100,
+                credit_account_id: 200,
+                ledger_id: 1,
+                amount: 50_000,
+                pending_id: 0,
+                timeout_secs: 0,
+                code: transfer_code::CASH_DEPOSIT,
+                flags: TransferFlags::NONE,
+                memo: FixedStr::empty(),
+            })
+            .unwrap()
+            .is_committed()
+    );
 
     // Low-privilege token cannot call `submit_cross_shard_transfers`/`submit_system_transfers` -> Forbidden!
     let forbidden_2pc = low_priv_cluster.submit_transfer(TransferInput {
@@ -400,8 +409,14 @@ fn test_mtls_and_rbac_on_remote_shard_endpoints() {
         res,
         ShardedTransferResult::CrossShardCommitted { amount: 15_000, .. }
     ));
-    assert_eq!(cluster.get_account(200).unwrap().posted_balance().unwrap(), 35_000);
-    assert_eq!(cluster.get_account(201).unwrap().posted_balance().unwrap(), 15_000);
+    assert_eq!(
+        cluster.get_account(200).unwrap().posted_balance().unwrap(),
+        35_000
+    );
+    assert_eq!(
+        cluster.get_account(201).unwrap().posted_balance().unwrap(),
+        15_000
+    );
     let tb = cluster.consolidated_trial_balance().unwrap();
     assert!(tb.all_shards_locally_balanced);
     assert!(tb.all_globally_balanced);
@@ -674,8 +689,18 @@ fn test_online_virtual_bucket_resharding_rebalance_and_crash_recovery() {
     expected_balances.push((frozen_id, 30_000));
 
     // Dynamically expand cluster online: 2 -> 4 shards!
-    assert_eq!(cluster.add_shard(ShardEndpoint::local(svc2.client())).unwrap(), 2);
-    assert_eq!(cluster.add_shard(ShardEndpoint::local(svc3.client())).unwrap(), 3);
+    assert_eq!(
+        cluster
+            .add_shard(ShardEndpoint::local(svc2.client()))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        cluster
+            .add_shard(ShardEndpoint::local(svc3.client()))
+            .unwrap(),
+        3
+    );
     assert_eq!(cluster.shard_count(), 4);
 
     // Run concurrent live transfers between savings accounts DURING live `rebalance()`!
@@ -703,7 +728,10 @@ fn test_online_virtual_bucket_resharding_rebalance_and_crash_recovery() {
                     memo: FixedStr::from_str_trunc("live-during-rebalance"),
                 })
                 .unwrap();
-            assert!(r1.is_committed(), "live transfer failed during rebalance: {r1:?}");
+            assert!(
+                r1.is_committed(),
+                "live transfer failed during rebalance: {r1:?}"
+            );
             local_tx += 1;
 
             let r2 = bg_cluster
@@ -789,14 +817,20 @@ fn test_online_virtual_bucket_resharding_rebalance_and_crash_recovery() {
     assert!(back_rep.migrated_accounts >= 1);
     assert_eq!(cluster.shard_of(moved_acct_id), old_owner);
     assert_eq!(
-        cluster.get_account(moved_acct_id).unwrap().posted_balance().unwrap(),
+        cluster
+            .get_account(moved_acct_id)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
         50_000
     );
-    assert!(!cluster
-        .get_account(moved_acct_id)
-        .unwrap()
-        .flags
-        .contains(AccountFlags::MIGRATED));
+    assert!(
+        !cluster
+            .get_account(moved_acct_id)
+            .unwrap()
+            .flags
+            .contains(AccountFlags::MIGRATED)
+    );
 
     // Verify Consolidated Global Trial Balance across ALL 4 shards:
     // Every shard locally balanced AND ∑TRANSIT_GL == 0 globally!
@@ -1246,7 +1280,10 @@ fn test_dedicated_router_auto_failover_and_admin_scaling() {
         Some("{}"),
     );
     assert_eq!(st, 200, "rebalance failed: {reb_body}");
-    assert!(reb_body.contains(r#""per_shard_bucket_counts":[6,5,5]"#), "got: {reb_body}");
+    assert!(
+        reb_body.contains(r#""per_shard_bucket_counts":[6,5,5]"#),
+        "got: {reb_body}"
+    );
 
     // 6. Verify final Consolidated Global Trial Balance across all 3 shards!
     let (st, tb_body) = send_http(
@@ -1258,9 +1295,18 @@ fn test_dedicated_router_auto_failover_and_admin_scaling() {
     );
     assert_eq!(st, 200, "trial balance failed: {tb_body}");
     assert!(tb_body.contains(r#""shard_count":3"#), "got: {tb_body}");
-    assert!(tb_body.contains(r#""all_shards_locally_balanced":true"#), "got: {tb_body}");
-    assert!(tb_body.contains(r#""all_globally_balanced":true"#), "got: {tb_body}");
-    assert!(tb_body.contains(r#""transit_gl_posted_net":"0""#), "got: {tb_body}");
+    assert!(
+        tb_body.contains(r#""all_shards_locally_balanced":true"#),
+        "got: {tb_body}"
+    );
+    assert!(
+        tb_body.contains(r#""all_globally_balanced":true"#),
+        "got: {tb_body}"
+    );
+    assert!(
+        tb_body.contains(r#""transit_gl_posted_net":"0""#),
+        "got: {tb_body}"
+    );
 
     // Verify exact final balances of Alice (45_000) & Bob (55_000) wherever they migrated!
     let (st, a_final) = send_http(
@@ -1271,7 +1317,10 @@ fn test_dedicated_router_auto_failover_and_admin_scaling() {
         None,
     );
     assert_eq!(st, 200);
-    assert!(a_final.contains(r#""posted_balance":"45000""#), "got: {a_final}");
+    assert!(
+        a_final.contains(r#""posted_balance":"45000""#),
+        "got: {a_final}"
+    );
 
     let (st, b_final) = send_http(
         raddr,
@@ -1281,7 +1330,10 @@ fn test_dedicated_router_auto_failover_and_admin_scaling() {
         None,
     );
     assert_eq!(st, 200);
-    assert!(b_final.contains(r#""posted_balance":"55000""#), "got: {b_final}");
+    assert!(
+        b_final.contains(r#""posted_balance":"55000""#),
+        "got: {b_final}"
+    );
 
     router.stop();
     srv_s0f.stop();

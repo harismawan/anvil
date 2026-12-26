@@ -163,16 +163,36 @@ fn main() {
         }
         "metrics" => {
             let m = client.metrics().unwrap_or_else(die);
-            println!("role:                    {} (term={})", if m.role_is_primary { "PRIMARY" } else { "FOLLOWER" }, m.term);
+            println!(
+                "role:                    {} (term={})",
+                if m.role_is_primary {
+                    "PRIMARY"
+                } else {
+                    "FOLLOWER"
+                },
+                m.term
+            );
             println!("last_lsn:                {}", m.last_lsn);
             println!("head_hash:               {}", hex_encode(&m.head_hash));
             println!("ledgers:                 {}", m.ledger_count);
             println!("customers:               {}", m.customer_count);
             println!("products:                {}", m.product_count);
             println!("accounts:                {}", m.account_count);
-            println!("transfers_total:         {} (hot={} cold={} evicted_cdc={})", m.transfer_count, m.hot_transfer_count, m.cold_transfer_count, m.evicted_transfer_count);
-            println!("cold_sstables:           {} (index_ram={} bytes)", m.cold_table_count, m.cold_index_memory_bytes);
-            println!("cdc_checkpoint:          acked_lsn={} evicted_through_lsn={}", m.cdc_acked_lsn, m.evicted_through_lsn);
+            println!(
+                "transfers_total:         {} (hot={} cold={} evicted_cdc={})",
+                m.transfer_count,
+                m.hot_transfer_count,
+                m.cold_transfer_count,
+                m.evicted_transfer_count
+            );
+            println!(
+                "cold_sstables:           {} (index_ram={} bytes)",
+                m.cold_table_count, m.cold_index_memory_bytes
+            );
+            println!(
+                "cdc_checkpoint:          acked_lsn={} evicted_through_lsn={}",
+                m.cdc_acked_lsn, m.evicted_through_lsn
+            );
             println!("open_pending:            {}", m.open_pending_count);
             println!("wal_batches_committed:   {}", m.wal_batches_committed);
             println!("group_commits_merged:    {}", m.group_commits_merged);
@@ -201,7 +221,11 @@ fn main() {
                             .saturating_add(l.equity_net)
                             .saturating_add(l.revenue_net),
                     ),
-                    if l.is_balanced() { "BALANCED" } else { "IMBALANCED!" }
+                    if l.is_balanced() {
+                        "BALANCED"
+                    } else {
+                        "IMBALANCED!"
+                    }
                 );
             }
         }
@@ -224,7 +248,9 @@ fn main() {
                 eprintln!("usage: create-customer <id> <name> [kyc_tier] [daily_limit]");
                 process::exit(2);
             }
-            let id: u128 = rest[0].parse().unwrap_or_else(|_| die("invalid customer id"));
+            let id: u128 = rest[0]
+                .parse()
+                .unwrap_or_else(|_| die("invalid customer id"));
             let name = FixedStr::from_str_checked(&rest[1]).unwrap_or_else(die);
             let kyc = rest
                 .get(2)
@@ -244,7 +270,10 @@ fn main() {
                     daily_debit_limit: daily_limit,
                 })
                 .unwrap_or_else(die);
-            println!("Created customer {} ({}, kyc={:?})", c.id, c.name, c.kyc_tier);
+            println!(
+                "Created customer {} ({}, kyc={:?})",
+                c.id, c.name, c.kyc_tier
+            );
         }
         "get-customer" => {
             let id: u128 = rest
@@ -261,15 +290,21 @@ fn main() {
                 );
                 process::exit(2);
             }
-            let id: u128 = rest[0].parse().unwrap_or_else(|_| die("invalid account id"));
+            let id: u128 = rest[0]
+                .parse()
+                .unwrap_or_else(|_| die("invalid account id"));
             let ledger_id: u32 = rest[1].parse().unwrap_or_else(|_| die("invalid ledger_id"));
             let account_type = AccountType::from_str(&rest[2]).unwrap_or_else(die);
             let customer_id: u128 = match rest.get(3) {
-                Some(s) => s.parse().unwrap_or_else(|_| die(format!("invalid customer_id '{s}'"))),
+                Some(s) => s
+                    .parse()
+                    .unwrap_or_else(|_| die(format!("invalid customer_id '{s}'"))),
                 None => 0,
             };
             let product_id: u32 = match rest.get(4) {
-                Some(s) => s.parse().unwrap_or_else(|_| die(format!("invalid product_id '{s}'"))),
+                Some(s) => s
+                    .parse()
+                    .unwrap_or_else(|_| die(format!("invalid product_id '{s}'"))),
                 None => 0,
             };
             let name = FixedStr::from_str_trunc(rest.get(5).map(|s| s.as_str()).unwrap_or(""));
@@ -294,7 +329,10 @@ fn main() {
                     name,
                 })
                 .unwrap_or_else(die);
-            println!("Created account {} ({:?}, ledger={})", a.id, a.account_type, a.ledger_id);
+            println!(
+                "Created account {} ({:?}, ledger={})",
+                a.id, a.account_type, a.ledger_id
+            );
         }
         "get-account" => {
             let id: u128 = rest
@@ -303,15 +341,32 @@ fn main() {
                 .unwrap_or_else(|| die("usage: get-account <id>"));
             let a = client.get_account(id).unwrap_or_else(die);
             println!("Account {} ({}):", a.id, a.name);
-            println!("  type={:?} ledger={} customer={} product={}", a.account_type, a.ledger_id, a.customer_id, a.product_id);
-            println!("  posted_balance={} available_balance={}", a.posted_balance().unwrap_or(0), a.available_balance().unwrap_or(0));
-            println!("  debits_posted={} credits_posted={} debits_pending={} credits_pending={}",
-                a.balances.debits_posted, a.balances.credits_posted, a.balances.debits_pending, a.balances.credits_pending);
-            println!("  accrued_interest_nano={} last_accrual_day={}", a.accrued_interest_nano, a.last_accrual_day);
+            println!(
+                "  type={:?} ledger={} customer={} product={}",
+                a.account_type, a.ledger_id, a.customer_id, a.product_id
+            );
+            println!(
+                "  posted_balance={} available_balance={}",
+                a.posted_balance().unwrap_or(0),
+                a.available_balance().unwrap_or(0)
+            );
+            println!(
+                "  debits_posted={} credits_posted={} debits_pending={} credits_pending={}",
+                a.balances.debits_posted,
+                a.balances.credits_posted,
+                a.balances.debits_pending,
+                a.balances.credits_pending
+            );
+            println!(
+                "  accrued_interest_nano={} last_accrual_day={}",
+                a.accrued_interest_nano, a.last_accrual_day
+            );
         }
         "transfer" => {
             if rest.len() < 5 {
-                eprintln!("usage: transfer <tx_id> <debit_id> <credit_id> <ledger_id> <amount> [memo]");
+                eprintln!(
+                    "usage: transfer <tx_id> <debit_id> <credit_id> <ledger_id> <amount> [memo]"
+                );
                 process::exit(2);
             }
             let input = TransferInput {
@@ -333,7 +388,9 @@ fn main() {
             let day: u32 = rest
                 .first()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or_else(|| die("usage: eod <business_day> [--capitalize] [--fees] [--no-snapshot]"));
+                .unwrap_or_else(|| {
+                    die("usage: eod <business_day> [--capitalize] [--fees] [--no-snapshot]")
+                });
             let mut opts = EodOptions::standard_daily(day);
             for flag in &rest[1..] {
                 match flag.as_str() {
@@ -348,18 +405,20 @@ fn main() {
         }
         "spill" => {
             let retain: u64 = match rest.first() {
-                Some(s) => s.parse().unwrap_or_else(|_| die(format!("invalid retain_recent '{s}'"))),
+                Some(s) => s
+                    .parse()
+                    .unwrap_or_else(|_| die(format!("invalid retain_recent '{s}'"))),
                 None => 0,
             };
             let spilled = client.spill_cold_storage(retain).unwrap_or_else(die);
-            println!("Spilled {spilled} settled transfers to Cold SSTable (retained {retain} hot).");
+            println!(
+                "Spilled {spilled} settled transfers to Cold SSTable (retained {retain} hot)."
+            );
         }
-        "compact" => {
-            match client.compact_cold_storage().unwrap_or_else(die) {
-                Some(id) => println!("Compacted all Cold SSTables into cold-{id:08}.sst"),
-                None => println!("No compaction needed (<= 1 Cold SSTable)."),
-            }
-        }
+        "compact" => match client.compact_cold_storage().unwrap_or_else(die) {
+            Some(id) => println!("Compacted all Cold SSTables into cold-{id:08}.sst"),
+            None => println!("No compaction needed (<= 1 Cold SSTable)."),
+        },
         "prune-wal" => {
             let pruned = client.prune_wal().unwrap_or_else(die);
             println!("Pruned {pruned} superseded WAL segments.");
@@ -433,7 +492,12 @@ fn run_demo_seed(client: &mut BinaryClient) {
     for (id, ty, code, name) in [
         (1001u128, AccountType::Asset, 1001u16, "GL Cash Vault IDR"),
         (4001u128, AccountType::Revenue, 4001u16, "GL Fee Income IDR"),
-        (5001u128, AccountType::Expense, 5001u16, "GL Interest Expense IDR"),
+        (
+            5001u128,
+            AccountType::Expense,
+            5001u16,
+            "GL Interest Expense IDR",
+        ),
     ] {
         client
             .create_account(&CreateAccountInput {
@@ -462,15 +526,15 @@ fn run_demo_seed(client: &mut BinaryClient) {
             ledger_id: 1,
             annual_interest_rate_ppm: 36_500, // 3.65% p.a.
             day_count: DayCountConvention::Act365Fixed,
-            min_balance_for_interest: 10_000_00,
-            monthly_maintenance_fee: 10_000_00,
-            transfer_fee_flat: 2_500_00,
+            min_balance_for_interest: 1_000_000, // Rp 10,000.00
+            monthly_maintenance_fee: 1_000_000,  // Rp 10,000.00
+            transfer_fee_flat: 250_000,          // Rp 2,500.00
             transfer_fee_bps: 0,
             transfer_fee_min: 0,
             transfer_fee_max: 0,
             default_overdraft_limit: 0,
-            min_balance: 50_000_00,
-            max_single_debit: 50_000_000_00,
+            min_balance: 5_000_000,          // Rp 50,000.00
+            max_single_debit: 5_000_000_000, // Rp 50,000,000.00
             interest_gl_account_id: 5001,
             fee_income_gl_account_id: 4001,
         })
@@ -487,7 +551,7 @@ fn run_demo_seed(client: &mut BinaryClient) {
                 kyc_tier: KycTier::Full,
                 name: FixedStr::from_str_trunc(name),
                 external_ref: FixedStr::from_str_trunc(ext),
-                daily_debit_limit: 100_000_000_00,
+                daily_debit_limit: 10_000_000_000, // Rp 100,000,000.00
             })
             .unwrap_or_else(die);
     }
@@ -520,7 +584,7 @@ fn run_demo_seed(client: &mut BinaryClient) {
             debit_account_id: 1001,
             credit_account_id: 200_001,
             ledger_id: 1,
-            amount: 10_000_000_00,
+            amount: 1_000_000_000, // Rp 10,000,000.00
             pending_id: 0,
             timeout_secs: 0,
             code: transfer_code::CASH_DEPOSIT,
@@ -532,7 +596,7 @@ fn run_demo_seed(client: &mut BinaryClient) {
             debit_account_id: 200_001,
             credit_account_id: 200_002,
             ledger_id: 1,
-            amount: 1_500_000_00,
+            amount: 150_000_000, // Rp 1,500,000.00
             pending_id: 0,
             timeout_secs: 0,
             code: transfer_code::INTERNAL_TRANSFER,
@@ -550,7 +614,11 @@ fn run_demo_seed(client: &mut BinaryClient) {
         "  Budi balance: IDR {} | Siti balance: IDR {} | Trial Balance: {}",
         Currency::IDR.format_signed(budi.posted_balance().unwrap()),
         Currency::IDR.format_signed(siti.posted_balance().unwrap()),
-        if tb.all_balanced { "BALANCED" } else { "IMBALANCED!" }
+        if tb.all_balanced {
+            "BALANCED"
+        } else {
+            "IMBALANCED!"
+        }
     );
 }
 

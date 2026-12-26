@@ -48,18 +48,16 @@ pub fn crc32c_sw_update(mut crc: u32, data: &[u8]) -> u32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_sse42_update(crc: u32, data: &[u8]) -> u32 {
-    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     let mut acc = (!crc) as u64;
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         // SAFETY: `target_feature(enable = "sse4.2")` guarantees `_mm_crc32_u64` is available.
         acc = _mm_crc32_u64(acc, word);
     }
     let mut acc32 = acc as u32;
-    for &b in chunks.remainder() {
+    for &b in rem {
         // SAFETY: `target_feature(enable = "sse4.2")` guarantees `_mm_crc32_u8` is available.
         acc32 = _mm_crc32_u8(acc32, b);
     }
@@ -141,13 +139,11 @@ impl Sha256 {
             data = &data[need..];
         }
 
-        let mut chunks = data.chunks_exact(64);
-        for chunk in &mut chunks {
-            let blk: &[u8; 64] = chunk.try_into().unwrap();
+        let (chunks, rem) = data.as_chunks::<64>();
+        for blk in chunks {
             compress(&mut self.state, blk);
         }
 
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.block[..rem.len()].copy_from_slice(rem);
             self.block_len = rem.len();
@@ -195,9 +191,9 @@ impl Default for Sha256 {
 #[inline]
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for i in 0..16 {
+    for (i, slot) in w.iter_mut().enumerate().take(16) {
         let j = i * 4;
-        w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -278,13 +274,14 @@ pub fn ct_eq_token(expected: &[u8], presented: &[u8]) -> bool {
 /// Fill `buf` with cryptographically secure OS entropy via `libc::getrandom`
 /// (with `/dev/urandom` fallback only on `ENOSYS`). Never falls back to
 /// predictable clocks or PRNGs.
-pub fn fill_os_random(mut buf: &mut [u8]) -> std::io::Result<()> {
+pub fn fill_os_random(
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))] mut buf: &mut [u8],
+) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         while !buf.is_empty() {
             // SAFETY: valid mutable pointer and length for `getrandom(2)`.
-            let n =
-                unsafe { libc::getrandom(buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            let n = unsafe { libc::getrandom(buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -538,7 +535,9 @@ impl<K: FastKey, V> FastMap<K, V> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.slots.iter().filter_map(|s| s.as_ref().map(|(k, v)| (k, v)))
+        self.slots
+            .iter()
+            .filter_map(|s| s.as_ref().map(|(k, v)| (k, v)))
     }
 
     fn grow(&mut self) {
@@ -580,7 +579,9 @@ mod tests {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
 
         // Verify incremental & hw==sw parity across sizes 0..128
-        let payload: Vec<u8> = (0u8..137).map(|i| i.wrapping_mul(37).wrapping_add(13)).collect();
+        let payload: Vec<u8> = (0u8..137)
+            .map(|i| i.wrapping_mul(37).wrapping_add(13))
+            .collect();
         for len in 0..=payload.len() {
             let slice = &payload[..len];
             assert_eq!(crc32c(slice), crc32c_sw_update(0, slice));
