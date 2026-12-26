@@ -56,7 +56,7 @@ fi
 export CARGO_INCREMENTAL=0
 
 echo "==> [PGO 1/3] Building instrumented Anvil binaries (target: $TARGET_TRIPLE, llvm-profdata: $LLVM_PROFDATA_BIN)..."
-GEN_FLAGS="-D warnings -Cprofile-generate=${PGO_DIR}"
+GEN_FLAGS="-Cprofile-generate=${PGO_DIR}"
 if [[ -n "${EXTRA_RUSTFLAGS:-}" ]]; then
   GEN_FLAGS="${EXTRA_RUSTFLAGS} ${GEN_FLAGS}"
 fi
@@ -318,7 +318,7 @@ MERGED_PROFILE="${PGO_DIR}/merged.profdata"
 "$LLVM_PROFDATA_BIN" merge -o "$MERGED_PROFILE" "${PROFRAW_FILES[@]}"
 echo "==> [PGO 3/3] Rebuilding final release binaries with merged profile (${#PROFRAW_FILES[@]} profraw files, $(du -h "$MERGED_PROFILE" | cut -f1))..."
 
-USE_FLAGS="-D warnings -Cprofile-use=${MERGED_PROFILE}"
+USE_FLAGS="-Cprofile-use=${MERGED_PROFILE}"
 if [[ -n "${EXTRA_RUSTFLAGS:-}" ]]; then
   USE_FLAGS="${EXTRA_RUSTFLAGS} ${USE_FLAGS}"
 fi

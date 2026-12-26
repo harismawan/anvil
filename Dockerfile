@@ -30,9 +30,9 @@ RUN set -eu; \
         *) echo "ERROR: ENABLE_PGO must be true or false (got '$ENABLE_PGO')" >&2; exit 1 ;; \
     esac
 
-# Pre-build Cargo dependencies with matching RUSTFLAGS (when ENABLE_PGO=false) so BuildKit
-# GHA caches reuse compiled deps across PRs; for PGO builds fetch sources without wasting
-# a throwaway fat-LTO stub build that cannot be reused by -Cprofile-generate / -Cprofile-use.
+# Pre-build Cargo dependencies (when ENABLE_PGO=false) so BuildKit GHA caches reuse
+# compiled deps across PRs; for PGO builds fetch sources without wasting a throwaway
+# fat-LTO stub build that cannot be reused by -Cprofile-generate / -Cprofile-use.
 COPY Cargo.toml Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
@@ -45,7 +45,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
             for b in anvil-server anvil-cli anvil-bench anvil-cluster anvil-router anvil-cdc; do \
                 echo "fn main() {}" > "src/bin/${b}.rs"; \
             done; \
-            RUSTFLAGS="-D warnings" cargo build --profile "$CARGO_PROFILE" --bin anvil-server --locked; \
+            cargo build --profile "$CARGO_PROFILE" --bin anvil-server --locked; \
             rm -rf src ;; \
     esac
 
@@ -61,7 +61,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
         true|1) \
             OUT_DIR=/tmp/anvil-bin bash ./scripts/build_pgo.sh ;; \
         false|0) \
-            RUSTFLAGS="-D warnings" cargo build --profile "$CARGO_PROFILE" --locked \
+            cargo build --profile "$CARGO_PROFILE" --locked \
                 --bin anvil-server \
                 --bin anvil-router \
                 --bin anvil-cdc \

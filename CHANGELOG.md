@@ -17,6 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Online Virtual-Bucket sharding with crash-safe 2PC cross-shard transfers, zero-downtime bucket migration & rebalancing, and consolidated global trial balance.
   - Pure-Rust PostgreSQL Wire Protocol v3.0 CDC streamer (`TLS 1.3`, `SCRAM-SHA-256`, advisory-locked schema init, HA Primary discovery, RYOW statements, and cross-system EOD reconciliation).
 - **Security & Cloud-Native Deployment:**
-  - Native `rustls` TLS 1.3 / mTLS, constant-time RBAC token plane isolation, anti-Slowloris/HTTP-smuggling parsers, and dynamic `NetEndpoint` DNS re-resolution with per-connect anti-SSRF IP allowlists.
+  - Native Post-Quantum `rustls` (`aws-lc-rs`, hybrid `X25519MLKEM768`) TLS 1.3 / mTLS, constant-time RBAC token plane isolation, anti-Slowloris/HTTP-smuggling parsers, and dynamic `NetEndpoint` DNS re-resolution with per-connect anti-SSRF IP allowlists.
   - Multi-stage non-root `Dockerfile` (with optional LLVM PGO), 3-replica `docker-compose.yml`, and hardened Kubernetes Kustomize manifests (`deploy/k8s/`) with Axle HTTPS Ingress and default-deny Ingress + Egress `NetworkPolicy`.
   - GitHub Actions CI & PGO multi-arch release workflows with `cargo-deny`, `cargo-audit`, `kubeconform`, SBOM/provenance attestations, and keyless Cosign signing.

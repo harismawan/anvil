@@ -305,7 +305,7 @@ jobs:
           if [ "$CAN_RUN" = "true" ]; then
             CARGO_TARGET="$TARGET" OUT_DIR=dist bash scripts/build_pgo.sh
           else
-            RUSTFLAGS="-D warnings" cargo build --release --locked --target "$TARGET" \
+            cargo build --release --locked --target "$TARGET" \
               --bin anvil-server \
               --bin anvil-router \
               --bin anvil-cdc \

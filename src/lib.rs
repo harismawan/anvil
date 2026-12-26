@@ -7,10 +7,11 @@
 //! - **Strict double-entry accounting**: balances are immutable except through
 //!   balanced debit/credit transfers (`∑Debits == ∑Credits` and
 //!   `Assets + Expenses == Liabilities + Equity + Revenue`).
-//! - **Tamper-evident durability**: segmented binary WAL with hardware-accelerated
-//!   SSE4.2 CRC32C checksums, cryptographic SHA-256 hash chaining, group-commit
+//! - **Tamper-evident durability**: segmented binary WAL with safe Slicing-by-8
+//!   CRC32C checksums, cryptographic SHA-256 hash chaining, group-commit
 //!   `fdatasync`, exclusive OS lockfiles, and atomic verified binary snapshots.
-//! - **Minimal dependencies**: only 3 direct crates (`libc`, `rustls`, `webpki-roots`).
+//! - **100% safe Rust (`forbid(unsafe_code)`) & minimal dependencies**: only 3 direct
+//!   crates (`rustls`, `webpki-roots`, `signal-hook`).
 
 pub mod cdc;
 pub mod cluster;

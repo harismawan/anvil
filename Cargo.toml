@@ -34,12 +34,16 @@ name = "anvil-cdc"
 path = "src/bin/anvil-cdc.rs"
 
 [dependencies]
-# Essential low-level OS & audited TLS 1.3 / mTLS dependencies only:
-# - libc: POSIX signals (SA_RESTART), CSPRNG (getrandom)
-# - rustls (+ ring backend, built-in PEM loader via rustls-pki-types, Mozilla roots)
-libc = "0.2"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Essential audited Post-Quantum TLS 1.3 / mTLS & safe POSIX signal dependencies only:
+# - rustls (+ aws-lc-rs post-quantum X25519MLKEM768, built-in PEM loader & OS CSPRNG)
+# - webpki-roots (Mozilla root CA bundle)
+# - signal-hook (safe POSIX SIGINT/SIGTERM handling with SA_RESTART)
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 webpki-roots = "1"
+signal-hook = { version = "0.4", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [profile.release]
 opt-level = 3

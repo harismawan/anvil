@@ -1,19 +1,19 @@
-//! Zero-dependency cryptographic & high-speed hashing primitives:
-//! - Hardware-accelerated **CRC32C** (Castagnoli) via x86_64 SSE4.2 intrinsics with
-//!   portable compile-time table fallback (identical bit-for-bit output).
+//! 100% safe-Rust cryptographic & high-speed hashing primitives:
+//! - High-throughput **CRC32C** (Castagnoli) via compile-time Slicing-by-8 tables
+//!   (portable across x86_64/aarch64 with identical bit-for-bit output).
 //! - Pure-Rust **SHA-256** (FIPS 180-4) for tamper-evident WAL hash chains,
 //!   snapshot seals, and statement digests.
 //! - Cache-friendly open-addressing **`FastMap`** with backward-shift deletion
 //!   specialized for `u128`/`u64`/`u32` ledger IDs (no SipHash overhead).
 
 // ============================================================================
-// CRC32C (Castagnoli polynomial 0x82F63B78) — Hardware SSE4.2 + SW Fallback
+// CRC32C (Castagnoli polynomial 0x82F63B78) — Safe Rust Slicing-by-8
 // ============================================================================
 
 const CRC32C_POLY: u32 = 0x82F6_3B78;
 
-const fn build_crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32c_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -26,61 +26,63 @@ const fn build_crc32c_table() -> [u32; 256] {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-static CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+static CRC32C_TABLES: [[u32; 256]; 8] = build_crc32c_tables();
 
-/// Pure software CRC32C update (portable across all architectures).
+/// Byte-wise reference CRC32C update (portable across all architectures).
 #[inline]
 pub fn crc32c_sw_update(mut crc: u32, data: &[u8]) -> u32 {
     crc = !crc;
     for &b in data {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+        crc = (crc >> 8) ^ CRC32C_TABLES[0][idx];
     }
     !crc
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2")]
-unsafe fn crc32c_sse42_update(crc: u32, data: &[u8]) -> u32 {
-    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
-    let mut acc = (!crc) as u64;
-    let (chunks, rem) = data.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        // SAFETY: `target_feature(enable = "sse4.2")` guarantees `_mm_crc32_u64` is available.
-        acc = _mm_crc32_u64(acc, word);
-    }
-    let mut acc32 = acc as u32;
-    for &b in rem {
-        // SAFETY: `target_feature(enable = "sse4.2")` guarantees `_mm_crc32_u8` is available.
-        acc32 = _mm_crc32_u8(acc32, b);
-    }
-    !acc32
-}
-
-/// Compute CRC32C checksum over `data` using hardware SSE4.2 when available.
+/// Compute CRC32C checksum over `data` using 100% safe Slicing-by-8 tables.
 #[inline]
 pub fn crc32c(data: &[u8]) -> u32 {
     crc32c_update(0, data)
 }
 
-/// Incrementally update an existing CRC32C checksum.
+/// Incrementally update an existing CRC32C checksum (100% safe Slicing-by-8).
 #[inline]
-pub fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("sse4.2") {
-            // SAFETY: runtime feature check above guarantees SSE4.2 support.
-            return unsafe { crc32c_sse42_update(crc, data) };
-        }
+pub fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32C_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32C_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32C_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[0][(hi >> 24) as usize];
     }
-    crc32c_sw_update(crc, data)
+    for &b in rem {
+        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLES[0][idx];
+    }
+    !crc
 }
 
 // ============================================================================
@@ -271,43 +273,17 @@ pub fn ct_eq_token(expected: &[u8], presented: &[u8]) -> bool {
     ct_eq(&h1, &h2)
 }
 
-/// Fill `buf` with cryptographically secure OS entropy via `libc::getrandom`
-/// (with `/dev/urandom` fallback only on `ENOSYS`). Never falls back to
-/// predictable clocks or PRNGs.
-pub fn fill_os_random(
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))] mut buf: &mut [u8],
-) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        while !buf.is_empty() {
-            // SAFETY: valid mutable pointer and length for `getrandom(2)`.
-            let n = unsafe { libc::getrandom(buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.raw_os_error() == Some(libc::ENOSYS) {
-                    break;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "getrandom returned 0 bytes",
-                ));
-            }
-            buf = &mut buf[n as usize..];
-        }
-        if buf.is_empty() {
-            return Ok(());
-        }
+/// Fill `buf` with cryptographically secure OS entropy via `rustls`'s
+/// `aws-lc-rs` `SecureRandom` provider (100% safe Rust, cross-platform).
+/// Never falls back to predictable clocks or PRNGs.
+pub fn fill_os_random(buf: &mut [u8]) -> std::io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
     }
-
-    use std::io::Read;
-    let mut f = std::fs::File::open("/dev/urandom")?;
-    f.read_exact(buf)
+    crate::tls::crypto_provider()
+        .secure_random
+        .fill(buf)
+        .map_err(|_| std::io::Error::other("CSPRNG entropy generation failed"))
 }
 
 /// Per-process CSPRNG-seeded one-way PRF key generator for `FastMap`.
@@ -641,5 +617,17 @@ mod tests {
                 assert_eq!(map.get(&i), None);
             }
         }
+    }
+
+    #[test]
+    fn test_fill_os_random_safe_csprng() {
+        fill_os_random(&mut []).unwrap();
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_os_random(&mut a).unwrap();
+        fill_os_random(&mut b).unwrap();
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(b, [0u8; 32]);
+        assert_ne!(a, b);
     }
 }

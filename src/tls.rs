@@ -1,4 +1,5 @@
-//! Native TLS 1.3 / mTLS configuration helpers powered by `rustls` (ring backend).
+//! Native Post-Quantum TLS 1.3 / mTLS configuration helpers powered by `rustls`
+//! (`aws-lc-rs` backend with hybrid `X25519MLKEM768` preferred).
 //!
 //! Shared across Anvil's HTTP/1.1 API, Binary TCP RPC / Replication plane, and
 //! PostgreSQL Wire v3 (`SSLRequest`) CDC client.
@@ -14,11 +15,11 @@ use std::sync::{Arc, OnceLock};
 
 static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
 
-/// Return the shared `ring` `CryptoProvider` (explicitly passed to `rustls` builders).
+/// Return the shared `aws-lc-rs` `CryptoProvider` (explicitly passed to `rustls` builders,
+/// preferring hybrid post-quantum `X25519MLKEM768` key exchange for TLS 1.3).
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::clone(PROVIDER.get_or_init(|| {
-        #[allow(deprecated)]
-        let p = rustls::crypto::ring::default_provider();
+        let p = rustls::crypto::aws_lc_rs::default_provider();
         Arc::new(p)
     }))
 }
@@ -389,5 +390,26 @@ DQ4PEA==\n\
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_crypto_provider_prefers_post_quantum_x25519_mlkem768() {
+        let provider = crypto_provider();
+        let first_kx = provider
+            .kx_groups
+            .first()
+            .expect("crypto provider must expose at least one key exchange group");
+        assert_eq!(first_kx.name(), rustls::NamedGroup::X25519MLKEM768);
+        assert!(
+            !provider.cipher_suites.is_empty(),
+            "crypto provider must expose TLS 1.3 cipher suites"
+        );
+        assert!(
+            provider
+                .cipher_suites
+                .iter()
+                .all(|cs| cs.version() == &rustls::version::TLS13),
+            "only TLS 1.3 cipher suites should be compiled in"
+        );
     }
 }

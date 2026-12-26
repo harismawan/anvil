@@ -4,7 +4,7 @@ Anvil is designed with defense-in-depth across transport, authentication, protoc
 
 ## 1. Transport Security & Anti-DoS
 
-- **TLS 1.3 & Mutual TLS (mTLS)**: Supported natively across Binary TCP (`anvil-server`), HTTP/1.1 REST (`anvil-server`, `anvil-router`), backend shard pools, Follower replication, and PostgreSQL Wire v3 (`anvil-cdc`). Providing `--tls-client-ca` without `--tls-cert`/`--tls-key` is rejected fail-closed at startup.
+- **Post-Quantum TLS 1.3 & Mutual TLS (mTLS)**: Supported natively via `rustls` (`aws-lc-rs` backend, preferring hybrid post-quantum `X25519MLKEM768` key exchange with TLS 1.2 compiled out) across Binary TCP (`anvil-server`), HTTP/1.1 REST (`anvil-server`, `anvil-router`), backend shard pools, Follower replication, and PostgreSQL Wire v3 (`anvil-cdc`). Providing `--tls-client-ca` without `--tls-cert`/`--tls-key` is rejected fail-closed at startup.
 - **Step-by-Step Wall-Clock Deadlines (Anti-Slowloris & Anti-Slow-Read)**: All `NetStream` I/O replaces unbounded TLS wrapper loops with step-by-step `read_tls`/`write_tls` loops enforcing hard wall-clock `read_deadline` and `write_deadline` ceilings across handshakes, post-handshake TLS records, response writes, and PostgreSQL queries.
 - **Pre-Body & Pre-Payload Memory Guards**:
   - `HttpServer` and `RouterServer` enforce path hygiene (`//`, `..`), admin-plane isolation, RBAC authorization, and `GET`-without-body checks **before** buffering request bodies incrementally (`<= 64 KiB` chunks), preventing unauthenticated body-buffering OOM attacks.

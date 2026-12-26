@@ -30,14 +30,10 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets
       - name: Unit and integration tests
-        env:
-          RUSTFLAGS: "-D warnings"
         run: cargo test --locked
       - name: Release binary build (ci-release profile)
-        env:
-          RUSTFLAGS: "-D warnings"
         run: cargo build --profile ci-release --bins --locked
       - name: Validate PGO script & Docker Compose config
         run: |

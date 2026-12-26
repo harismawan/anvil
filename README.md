@@ -8,7 +8,7 @@
 - **Retail Banking Primitives**: CIF (`Customer`), Product Catalog (`Savings`, `Checking`, `TimeDeposit`, `Loan`, `InternalGl`), nano-unit daily interest accrual & capitalization, declining-balance loan amortization, fee schedules, cryptographic statements, and EOD trial balance.
 - **Beyond-RAM Durability**: Tamper-evident segmented WAL (CRC32C + SHA-256 hash chain + `fdatasync`), Snapshot v6, plus two retention modes — **Hybrid PostgreSQL CDC** (`anvil-cdc`) or self-contained **Cold SSTables** (`cold-*.sst`).
 - **Elastic HA Scale-Out**: Leader-Follower **SyncQuorum (RPO=0)** WAL streaming, dynamic `FollowLeader` failover, **Virtual-Bucket** online resharding, dedicated **Cluster Gateway (`anvil-router`)**, and crash-safe cross-shard **ACID 2PC**.
-- **Production Hardening**: Native TLS 1.3 / mTLS, fail-closed constant-time RBAC, isolated admin plane, anti-Slowloris wall-clock read/write deadlines, and strict client-vs-system privilege separation.
+- **Production Hardening**: Native Post-Quantum TLS 1.3 (`X25519MLKEM768`) / mTLS, fail-closed constant-time RBAC, isolated admin plane, anti-Slowloris wall-clock read/write deadlines, and strict client-vs-system privilege separation.
 
 ## Quick Start
 
@@ -17,10 +17,10 @@
 cargo run --release --bin anvil-server -- --data-dir ./anvil-data
 
 # Run the full test suite
-RUSTFLAGS="-D warnings" cargo test
+cargo test
 
 # Build all release binaries
-RUSTFLAGS="-D warnings" cargo build --release --bins
+cargo build --release --bins
 ```
 
 ## Documentation

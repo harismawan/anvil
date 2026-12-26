@@ -6,7 +6,7 @@
 //! # Security & Crash-Safety Hardening
 //! - Streaming CRC32C + SHA-256 verification (64 KiB buffer; never loads whole `.sst` into RAM)
 //! - Strict monotonicity & bounds validation on footer offsets and `pread` lengths
-//! - OS-seeded Bloom filters (`libc::getrandom`) with overflow-free `u64` sizing
+//! - OS-seeded Bloom filters (CSPRNG) with overflow-free `u64` sizing
 //! - Two-phase crash-safe compaction (`begin_compact_all` -> snapshot -> `commit_compact_all`)
 //!   using a bounded-memory streaming k-way merge so old `.sst` files are NEVER unlinked
 //!   before the new snapshot is durably committed.

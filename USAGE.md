@@ -185,10 +185,10 @@ kubectl -n anvil get pods,svc,ingress,pdb,netpol
 
 ```bash
 # Run all unit, integration, crash-recovery, tiered-storage, sharding, CDC & security tests:
-RUSTFLAGS="-D warnings" cargo test
+cargo test
 
 # Build all 6 optimized release binaries:
-RUSTFLAGS="-D warnings" cargo build --release --bins
+cargo build --release --bins
 
 # Run offline cryptographic Snapshot + WAL SHA-256 hash-chain audit:
 anvil-cli audit ./anvil-data
