@@ -1,0 +1,40 @@
+# =============================================================================
+# Anvil Branch Example: 3-Node HA SyncQuorum (RPO=0) — STANDBY FOLLOWER Node
+# =============================================================================
+# Streams live WAL frames from Primary (`leader_addr`), verifies every CRC32C +
+# SHA-256 hash chain link, and `fdatasync`s before ACKing SyncQuorum.
+# Supports live retargeting via `FollowLeader` without process restart.
+#
+# Run Follower 2:
+#   ANVIL_API_TOKEN="client-tok" ANVIL_ADMIN_TOKEN="admin-tok" ANVIL_REPLICATION_TOKEN="repl-tok" \
+#   anvil-server --config deploy/config/ha-sync-quorum-follower.toml
+#
+# Run Follower 3 (override ID, dir & ports via CLI flags — CLI > config!):
+#   ANVIL_API_TOKEN="client-tok" ANVIL_ADMIN_TOKEN="admin-tok" ANVIL_REPLICATION_TOKEN="repl-tok" \
+#   anvil-server --config deploy/config/ha-sync-quorum-follower.toml \
+#     --replica-id 3 --data-dir ./anvil-ha-follower3 \
+#     --http-addr 127.0.0.1:8083 --bin-addr 127.0.0.1:7003 --admin-http-addr 127.0.0.1:9093
+# =============================================================================
+
+[server.storage]
+data_dir = "./anvil-ha-follower2"
+in_memory = false
+sync = "fdatasync"
+retention_mode = "hybrid-cdc"
+max_hot_transfers = 100_000
+hot_retain = 25_000
+max_group_commit = 256
+checkpoint_on_exit = true
+
+[server.network]
+http_addr = "127.0.0.1:8082"
+bin_addr = "127.0.0.1:7002"
+admin_http_addr = "127.0.0.1:9092"
+
+[server.replication]
+role = "follower"
+term = 1
+replica_id = 2
+leader_addr = "127.0.0.1:7001"
+allowed_replicas = [1, 2, 3]
+min_sync_replicas = 1

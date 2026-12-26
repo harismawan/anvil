@@ -8,8 +8,8 @@
 
 use anvil::signal::{install_shutdown_handlers, is_shutdown_requested};
 use anvil::{
-    BinaryClient, CdcSink, CdcWorker, NetEndpoint, PG_SCHEMA_SQL, PgConfig, PostgresSink,
-    build_client_tls_config, reconcile_anvil_with_postgres,
+    AnvilConfig, BinaryClient, CdcSink, CdcWorker, NetEndpoint, PG_SCHEMA_SQL, PgConfig,
+    PostgresSink, build_client_tls_config, read_secret_file, reconcile_anvil_with_postgres,
 };
 use std::env;
 use std::path::PathBuf;
@@ -23,9 +23,10 @@ fn print_help() {
     eprintln!(
         "Anvil PostgreSQL CDC Streamer & Reconciler (Pure Rust PG Wire v3)\n\
          \n\
-         Usage: anvil-cdc [OPTIONS]\n\
+         Usage: anvil-cdc [OPTIONS] | anvil-cdc --config anvil.toml [OPTIONS]\n\
          \n\
          Options:\n\
+           --config <PATH>                  Unified anvil.toml config file (also ANVIL_CONFIG; CLI > env > config > defaults)\n\
            --anvil-addr <H:P[+H2:P2,...]>   Anvil Binary TCP endpoint(s) (HA failover list; default: 127.0.0.1:7000)\n\
            --anvil-tls-ca <PEM>             Enable TLS 1.3 to Anvil Core with trusted CA bundle\n\
            --anvil-tls-cert <PEM>           Optional mTLS client certificate for Anvil Core\n\
@@ -37,11 +38,13 @@ fn print_help() {
            --consumer-id <N>                Unique CDC consumer ID (default: 9001)\n\
            --batch-frames <N>               Max WAL frames per atomic PG transaction (default: 256)\n\
            --init-schema                    Run idempotent CREATE TABLE IF NOT EXISTS on startup\n\
+           --no-init-schema                 Skip DDL initialization (overrides [cdc].init_schema = true; ideal for read-only audit roles)\n\
            --reconcile-once                 Run cross-system Anvil vs PostgreSQL audit and exit\n\
            --print-schema                   Print PostgreSQL DDL schema SQL and exit\n\
            -h, --help                       Show this help message\n\
          \n\
          Environment Variables:\n\
+           ANVIL_CONFIG                     Optional path to unified anvil.toml config file\n\
            ANVIL_PG_DSN                     PostgreSQL connection DSN (recommended over --pg-dsn)\n\
            ANVIL_REPLICATION_TOKEN          Replication/CDC token for WAL streaming\n\
            ANVIL_ADMIN_TOKEN                Admin token (used for --reconcile-once or streaming fallback)\n\
@@ -52,26 +55,84 @@ fn print_help() {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.iter().any(|a| a == "--print-schema") {
+        println!("{PG_SCHEMA_SQL}");
+        return;
+    }
+    let env_config = env::var("ANVIL_CONFIG").ok().filter(|s| !s.is_empty());
+    if (args.is_empty() && env_config.is_none()) || args.iter().any(|a| a == "-h" || a == "--help")
+    {
         print_help();
         return;
     }
 
-    let mut anvil_addr_raw = String::from("127.0.0.1:7000");
-    let mut anvil_tls_ca: Option<PathBuf> = None;
-    let mut anvil_tls_cert: Option<PathBuf> = None;
-    let mut anvil_tls_key: Option<PathBuf> = None;
-    let mut anvil_tls_server_name: Option<String> = None;
+    // Pre-scan `--config <PATH>` (or fallback `ANVIL_CONFIG`) so CLI flags always override config.
+    // Skips values of other value-taking flags and rejects duplicate `--config`.
+    let mut config_path: Option<PathBuf> = None;
+    {
+        let mut idx = 0;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--config" => {
+                    if config_path.is_some() {
+                        die::<_, ()>("--config may only be specified once");
+                    }
+                    idx += 1;
+                    let p = args
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| die("--config requires a file path"));
+                    config_path = Some(PathBuf::from(p));
+                    idx += 1;
+                }
+                "--anvil-addr"
+                | "--anvil-tls-ca"
+                | "--anvil-tls-cert"
+                | "--anvil-tls-key"
+                | "--anvil-tls-server-name"
+                | "--pg-dsn"
+                | "--pg-dsn-file"
+                | "--shard-id"
+                | "--consumer-id"
+                | "--batch-frames" => {
+                    idx += 2;
+                }
+                _ => {
+                    idx += 1;
+                }
+            }
+        }
+    }
+    let config_path = config_path.or_else(|| env_config.map(PathBuf::from));
+    let c_cfg = match config_path.as_deref() {
+        Some(path) => {
+            AnvilConfig::load_file(path)
+                .unwrap_or_else(|e| die(format!("failed to load config '{}': {e}", path.display())))
+                .cdc
+        }
+        None => Default::default(),
+    };
+
+    let mut anvil_addrs: Vec<String> = c_cfg
+        .anvil_addrs
+        .unwrap_or_else(|| vec![String::from("127.0.0.1:7000")]);
+    let mut anvil_tls_ca: Option<PathBuf> = c_cfg.anvil_tls.ca;
+    let mut anvil_tls_cert: Option<PathBuf> = c_cfg.anvil_tls.cert;
+    let mut anvil_tls_key: Option<PathBuf> = c_cfg.anvil_tls.key;
+    let mut anvil_tls_server_name: Option<String> = c_cfg.anvil_tls.server_name;
     let mut pg_dsn: Option<String> = None;
-    let mut shard_id: u32 = 0;
-    let mut consumer_id: u64 = 9_001;
-    let mut batch_frames: u32 = 256;
-    let mut init_schema = false;
+    let mut shard_id: u32 = c_cfg.shard_id.unwrap_or(0);
+    let mut consumer_id: u64 = c_cfg.consumer_id.unwrap_or(9_001);
+    let mut batch_frames: u32 = c_cfg.batch_frames.unwrap_or(256);
+    let mut init_schema = c_cfg.init_schema.unwrap_or(false);
     let mut reconcile_once = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--config" => {
+                i += 2;
+            }
             "--print-schema" => {
                 println!("{PG_SCHEMA_SQL}");
                 return;
@@ -80,16 +141,25 @@ fn main() {
                 init_schema = true;
                 i += 1;
             }
+            "--no-init-schema" => {
+                init_schema = false;
+                i += 1;
+            }
             "--reconcile-once" => {
                 reconcile_once = true;
                 i += 1;
             }
             "--anvil-addr" => {
                 i += 1;
-                anvil_addr_raw = args
+                let raw = args
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| die("--anvil-addr requires HOST:PORT"));
+                anvil_addrs = raw
+                    .split(['+', ','])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 i += 1;
             }
             "--anvil-tls-ca" => {
@@ -139,8 +209,7 @@ fn main() {
                 let path = args
                     .get(i)
                     .unwrap_or_else(|| die("--pg-dsn-file requires a file path"));
-                let content = std::fs::read_to_string(path).unwrap_or_else(die);
-                pg_dsn = Some(content.trim().to_string());
+                pg_dsn = Some(read_secret_file(std::path::Path::new(path)).unwrap_or_else(die));
                 i += 1;
             }
             "--shard-id" => {
@@ -165,6 +234,9 @@ fn main() {
                     .get(i)
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| die("invalid --batch-frames"));
+                if batch_frames == 0 {
+                    die::<_, ()>("--batch-frames must be >= 1");
+                }
                 i += 1;
             }
             other => die(format!("unknown argument '{other}'")),
@@ -178,6 +250,11 @@ fn main() {
             "--anvil-tls-ca is required when using --anvil-tls-cert, --anvil-tls-key, or --anvil-tls-server-name",
         );
     }
+    if let Some(ref sni) = anvil_tls_server_name
+        && let Err(e) = anvil::tls::parse_server_name(sni)
+    {
+        die::<_, ()>(format!("invalid --anvil-tls-server-name '{sni}': {e}"));
+    }
     let anvil_client_id = match (anvil_tls_cert.as_deref(), anvil_tls_key.as_deref()) {
         (Some(c), Some(k)) => Some((c, k)),
         (None, None) => None,
@@ -189,22 +266,27 @@ fn main() {
 
     let env_non_empty = |k: &str| env::var(k).ok().filter(|s| !s.is_empty());
     let mut anvil_endpoints: Vec<NetEndpoint> = Vec::new();
-    for tok in anvil_addr_raw.split(['+', ',']) {
-        let trimmed = tok.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        anvil_endpoints.push(NetEndpoint::parse(trimmed).unwrap_or_else(die));
+    for addr in &anvil_addrs {
+        anvil_endpoints.push(NetEndpoint::parse(addr.trim()).unwrap_or_else(die));
     }
     if anvil_endpoints.is_empty() {
         die::<_, ()>("--anvil-addr must specify at least one valid HOST:PORT endpoint");
     }
     let dsn = pg_dsn
         .or_else(|| env_non_empty("ANVIL_PG_DSN"))
+        .or_else(|| {
+            c_cfg
+                .postgres
+                .dsn_file
+                .as_deref()
+                .map(|p| read_secret_file(p).unwrap_or_else(die))
+        })
         .unwrap_or_else(|| {
-            die("PostgreSQL DSN required via ANVIL_PG_DSN, --pg-dsn-file, or --pg-dsn")
+            die("PostgreSQL DSN required via ANVIL_PG_DSN, --pg-dsn-file, [cdc.postgres].dsn_file, or --pg-dsn")
         });
     let pg_cfg = PgConfig::parse_dsn(&dsn).unwrap_or_else(die);
+    // Strict `Env > Config` token precedence: evaluate the full environment-variable
+    // chain first, and fall back to `[cdc.auth].*_file` ONLY if no env var is set.
     // Reconcile calls `Metrics` + `TrialBalance` (Client/Admin scope), while CDC streaming
     // calls `FetchWalFrames` + `AckCdcLsn` (Replication/Admin scope) (N-P1-06).
     let auth_token = if reconcile_once {
@@ -212,10 +294,29 @@ fn main() {
             .or_else(|| env_non_empty("ANVIL_ADMIN_TOKEN"))
             .or_else(|| env_non_empty("ANVIL_API_TOKEN"))
             .or_else(|| env_non_empty("ANVIL_REPLICATION_TOKEN"))
+            .or_else(|| {
+                c_cfg
+                    .auth
+                    .auth_token_file
+                    .as_deref()
+                    .or(c_cfg.auth.admin_token_file.as_deref())
+                    .or(c_cfg.auth.api_token_file.as_deref())
+                    .or(c_cfg.auth.replication_token_file.as_deref())
+                    .map(|p| read_secret_file(p).unwrap_or_else(die))
+            })
     } else {
         env_non_empty("ANVIL_REPLICATION_TOKEN")
             .or_else(|| env_non_empty("ANVIL_AUTH_TOKEN"))
             .or_else(|| env_non_empty("ANVIL_ADMIN_TOKEN"))
+            .or_else(|| {
+                c_cfg
+                    .auth
+                    .replication_token_file
+                    .as_deref()
+                    .or(c_cfg.auth.auth_token_file.as_deref())
+                    .or(c_cfg.auth.admin_token_file.as_deref())
+                    .map(|p| read_secret_file(p).unwrap_or_else(die))
+            })
     };
 
     install_shutdown_handlers();

@@ -1,0 +1,33 @@
+# =============================================================================
+# Anvil Branch Example: 3-Node HA SyncQuorum (RPO=0) — PRIMARY Node
+# =============================================================================
+# Pair with `ha-sync-quorum-follower.toml` (replicas 2 and 3).
+# Primary commits block until >=1 allowlisted Follower verifies CRC32C + SHA-256
+# chain continuity and completes `fdatasync` (guaranteed RPO=0 on Primary loss).
+#
+# Run:
+#   ANVIL_API_TOKEN="client-tok" ANVIL_ADMIN_TOKEN="admin-tok" ANVIL_REPLICATION_TOKEN="repl-tok" \
+#   anvil-server --config deploy/config/ha-sync-quorum-primary.toml
+# =============================================================================
+
+[server.storage]
+data_dir = "./anvil-ha-primary"
+in_memory = false
+sync = "fdatasync"
+retention_mode = "hybrid-cdc"
+max_hot_transfers = 100_000
+hot_retain = 25_000
+max_group_commit = 256
+checkpoint_on_exit = true
+
+[server.network]
+http_addr = "127.0.0.1:8081"
+bin_addr = "127.0.0.1:7001"
+admin_http_addr = "127.0.0.1:9091"
+
+[server.replication]
+role = "primary"
+term = 1
+replica_id = 1
+allowed_replicas = [1, 2, 3]
+min_sync_replicas = 1

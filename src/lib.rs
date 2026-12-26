@@ -15,6 +15,7 @@
 
 pub mod cdc;
 pub mod cluster;
+pub mod config;
 pub mod domain;
 pub mod engine;
 pub mod error;
@@ -45,6 +46,12 @@ pub use cluster::shard::{
 pub use cluster::topology::{
     ClusterTopology, DEFAULT_VIRTUAL_BUCKETS, InFlightBucketMigration, MigratingAccountPlan,
     ShardGroupMeta,
+};
+pub use config::{
+    AnvilConfig, CdcAuthFileConfig, CdcFileConfig, CdcPostgresFileConfig, ClientTlsFileConfig,
+    RouterAuthFileConfig, RouterFileConfig, RouterPostgresFileConfig, ServerAuthFileConfig,
+    ServerFileConfig, ServerNetworkConfig, ServerReplicationFileConfig, ServerStorageConfig,
+    ServerTlsFileConfig, read_secret_file,
 };
 
 pub use domain::account::{

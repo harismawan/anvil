@@ -1,0 +1,124 @@
+# =============================================================================
+# Anvil Core Banking — RECOMMENDED PRODUCTION CONFIG (Unified Single-File TOML)
+# =============================================================================
+# Architecture:
+#   - Hybrid PostgreSQL CDC (`retention_mode = "hybrid-cdc"`, 0 Cold SSTables)
+#   - 3-Node HA SyncQuorum (`RPO=0`, `min_sync_replicas = 1`, mTLS replication)
+#   - Elastic Horizontal Sharding (`anvil-router`, `virtual-buckets = 1024`)
+#   - Isolated Admin Plane (`admin_http_addr`), Post-Quantum TLS 1.3 / mTLS
+#   - Zero plaintext secrets in TOML (loaded via `*_file` secret mounts or env)
+#
+# Precedence: CLI flags > Environment Variables > Config File > Defaults
+#
+# Launch all 3 daemons from this single shared config (e.g. Kubernetes ConfigMap):
+#   anvil-server --config /etc/anvil/anvil.toml
+#   anvil-router --config /etc/anvil/anvil.toml
+#   anvil-cdc    --config /etc/anvil/anvil.toml --shard-id 0 --consumer-id 9001
+# =============================================================================
+
+[server.storage]
+data_dir = "/var/lib/anvil/data"
+in_memory = false
+sync = "fdatasync"            # fdatasync | fsync | none
+retention_mode = "hybrid-cdc" # Recommended: offload history to PostgreSQL via anvil-cdc
+max_hot_transfers = 100_000   # Evict settled transfers once RAM exceeds 100k (after CDC ACK)
+hot_retain = 25_000           # Keep newest 25k settled transfers hot in RAM for fast RYOW tails
+max_group_commit = 256        # Coalesce up to 256 concurrent batches per WAL fdatasync
+checkpoint_on_exit = true     # Persist verified Snapshot v6 on clean SIGTERM/SIGINT
+
+[server.network]
+http_addr = "0.0.0.0:8080"        # Client / health plane
+bin_addr = "0.0.0.0:7000"         # Internal Binary TCP plane (router + replication + CDC)
+admin_http_addr = "127.0.0.1:9090" # Isolated admin plane (disables /v1/admin/* on http_addr)
+
+[server.tls]
+cert = "/etc/anvil/tls/server.crt"
+key = "/etc/anvil/tls/server.key"
+client_ca = "/etc/anvil/tls/ca.crt" # Require mutual TLS (mTLS) on server listeners
+
+[server.replication]
+role = "primary"                  # Override with `--role follower --replica-id 2` (and `--leader-addr` for shard1+) on standbys
+term = 1
+replica_id = 1
+leader_addr = "anvil-shard0-0.anvil-headless:7000" # Override via `--leader-addr` on Shard 1+ standbys
+leader_tls_ca = "/etc/anvil/tls/ca.crt"
+leader_tls_cert = "/etc/anvil/tls/client.crt"
+leader_tls_key = "/etc/anvil/tls/client.key"
+leader_tls_server_name = "anvil-shard.internal"
+allowed_replicas = [1, 2, 3]      # Symmetric SyncQuorum allowlist across all 3 replicas (post-failover safe)
+min_sync_replicas = 1             # RPO=0: commit requires Primary + >=1 Follower fdatasync
+
+[server.auth]
+# Token-plane isolation: backend shards intentionally omit `api_token_file` so external
+# clients cannot bypass `anvil-router`'s 2PC/sharding/bucket-fencing!
+# `admin_token_file` matches `[router.auth].shard_admin_token_file` and `[cdc.auth].admin_token_file`.
+admin_token_file = "/var/run/secrets/anvil/shard_admin_token"
+replication_token_file = "/var/run/secrets/anvil/replication_token"
+
+# -----------------------------------------------------------------------------
+# Dedicated Elastic Cluster Router (`anvil-router`)
+# -----------------------------------------------------------------------------
+[router]
+shards = [
+    # Shard 0 HA replica group (Primary + 2 Followers)
+    "anvil-shard0-0.anvil-headless:7000+anvil-shard0-1.anvil-headless:7000+anvil-shard0-2.anvil-headless:7000",
+    # Shard 1 HA replica group (Primary + 2 Followers)
+    "anvil-shard1-0.anvil-headless:7000+anvil-shard1-1.anvil-headless:7000+anvil-shard1-2.anvil-headless:7000",
+]
+http_addr = "0.0.0.0:8080"         # Client-facing HTTPS gateway
+admin_http_addr = "127.0.0.1:9090" # Isolated cluster admin API (/v1/admin/shards, rebalance, failover)
+coord_dir = "/var/lib/anvil/router" # Mount on dedicated NVMe volume for lowest 2PC/ALOC latency
+strategy = "virtual-buckets"       # Use "hash" if shard count is fixed and you want 1-fsync max TPS
+virtual_buckets = 1024
+health_interval_ms = 500
+recovery_interval_ms = 2_000
+# Uncomment on static-IP VM / bare-metal deployments to enforce anti-SSRF shard IP pinning.
+# In Kubernetes (ephemeral Pod IPs), enforce egress isolation via NetworkPolicy + mTLS instead:
+# allowed_shard_ips = ["10.0.1.10", "10.0.1.11", "10.0.1.12", "10.0.2.10", "10.0.2.11", "10.0.2.12"]
+
+[router.tls]
+cert = "/etc/anvil/tls/router.crt"
+key = "/etc/anvil/tls/router.key"
+client_ca = "/etc/anvil/tls/client-ca.crt"
+
+[router.shard_tls]
+ca = "/etc/anvil/tls/ca.crt"
+cert = "/etc/anvil/tls/router-client.crt"
+key = "/etc/anvil/tls/router-client.key"
+server_name = "anvil-shard.internal"
+
+[router.postgres]
+dsn_file = "/var/run/secrets/anvil/pg_dsn" # postgres://anvil:...@pg:5432/anvil_core?sslmode=require
+pool_size = 32                             # Bounded PgPool size (1..=256); 4 sessions pre-warmed async
+
+[router.auth]
+api_token_file = "/var/run/secrets/anvil/api_token"
+admin_token_file = "/var/run/secrets/anvil/admin_token"
+shard_admin_token_file = "/var/run/secrets/anvil/shard_admin_token"
+
+# -----------------------------------------------------------------------------
+# Pure-Rust Pipelined PostgreSQL CDC Streamer (`anvil-cdc`)
+# -----------------------------------------------------------------------------
+[cdc]
+anvil_addrs = [
+    "anvil-shard0-0.anvil-headless:7000",
+    "anvil-shard0-1.anvil-headless:7000",
+    "anvil-shard0-2.anvil-headless:7000",
+]
+shard_id = 0           # Override per shard worker via `--shard-id N --consumer-id M --anvil-addr <shardN-endpoints>`
+consumer_id = 9001
+batch_frames = 512     # Verified WAL frames per Stage-1 fetch (coalesced in Stage-2)
+init_schema = true     # Advisory-locked idempotent DDL creation on startup
+
+[cdc.anvil_tls]
+ca = "/etc/anvil/tls/ca.crt"
+cert = "/etc/anvil/tls/cdc-client.crt"
+key = "/etc/anvil/tls/cdc-client.key"
+server_name = "anvil-shard.internal"
+
+[cdc.postgres]
+dsn_file = "/var/run/secrets/anvil/pg_dsn"
+
+[cdc.auth]
+replication_token_file = "/var/run/secrets/anvil/replication_token"
+admin_token_file = "/var/run/secrets/anvil/shard_admin_token"

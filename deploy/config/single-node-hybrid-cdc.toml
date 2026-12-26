@@ -1,0 +1,46 @@
+# =============================================================================
+# Anvil Branch Example: Single-Node Core + Live PostgreSQL Hybrid CDC
+# =============================================================================
+# Hot Core writes stay purely in RAM + segmented WAL (no local Cold SSTable
+# compaction overhead), while `anvil-cdc` streams verified WAL frames into
+# PostgreSQL for long-term statements, analytics, and EOD reconciliation.
+#
+# Run both daemons from this single file:
+#   Terminal 1:
+#     ANVIL_API_TOKEN="client-tok" ANVIL_ADMIN_TOKEN="admin-tok" ANVIL_REPLICATION_TOKEN="repl-tok" \
+#     anvil-server --config deploy/config/single-node-hybrid-cdc.toml
+#   Terminal 2:
+#     ANVIL_PG_DSN="postgres://anvil:secret@127.0.0.1:5432/anvil_core?sslmode=require" \
+#     ANVIL_REPLICATION_TOKEN="repl-tok" \
+#     anvil-cdc --config deploy/config/single-node-hybrid-cdc.toml
+#   EOD Reconcile:
+#     ANVIL_PG_DSN="..." ANVIL_ADMIN_TOKEN="admin-tok" \
+#     anvil-cdc --config deploy/config/single-node-hybrid-cdc.toml --reconcile-once
+# =============================================================================
+
+[server.storage]
+data_dir = "./anvil-hybrid-data"
+in_memory = false
+sync = "fdatasync"
+retention_mode = "hybrid-cdc"
+max_hot_transfers = 100_000
+hot_retain = 25_000
+max_group_commit = 256
+checkpoint_on_exit = true
+
+[server.network]
+http_addr = "127.0.0.1:8080"
+bin_addr = "127.0.0.1:7000"
+admin_http_addr = "127.0.0.1:9090"
+
+[server.replication]
+role = "primary"
+term = 1
+min_sync_replicas = 0
+
+[cdc]
+anvil_addrs = ["127.0.0.1:7000"]
+shard_id = 0
+consumer_id = 9001
+batch_frames = 256
+init_schema = true

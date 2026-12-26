@@ -1,0 +1,24 @@
+# =============================================================================
+# Anvil Branch Example: Local Development / CI Fast Volatile In-Memory Mode
+# =============================================================================
+# WARNING: Volatile RAM-only storage (`in_memory = true`, no disk WAL, no TLS).
+# For local integration testing & API prototyping ONLY — never use in production!
+#
+# Run:
+#   anvil-server --config deploy/config/dev-in-memory.toml
+# =============================================================================
+
+[server.storage]
+in_memory = true
+sync = "none"
+max_group_commit = 256
+checkpoint_on_exit = false
+
+[server.network]
+http_addr = "127.0.0.1:8080"
+bin_addr = "127.0.0.1:7000"
+
+[server.replication]
+role = "primary"
+term = 1
+min_sync_replicas = 0

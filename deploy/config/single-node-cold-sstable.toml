@@ -1,0 +1,31 @@
+# =============================================================================
+# Anvil Branch Example: Self-Contained Single-Node with Local Cold SSTables
+# =============================================================================
+# Zero external database required. Settled transfers beyond `max_hot_transfers`
+# automatically spill into CRC32C + SHA-256 verified Cold SSTables with Bloom
+# filters (~49x RAM reduction, ~2 us cold pread lookup).
+#
+# Run:
+#   ANVIL_API_TOKEN="client-tok" ANVIL_ADMIN_TOKEN="admin-tok" \
+#   anvil-server --config deploy/config/single-node-cold-sstable.toml
+# =============================================================================
+
+[server.storage]
+data_dir = "./anvil-cold-data"
+in_memory = false
+sync = "fdatasync"
+retention_mode = "cold-sstable"
+max_hot_transfers = 50_000
+auto_compact_tables = 8
+max_group_commit = 256
+checkpoint_on_exit = true
+
+[server.network]
+http_addr = "127.0.0.1:8080"
+bin_addr = "127.0.0.1:7000"
+admin_http_addr = "127.0.0.1:9090"
+
+[server.replication]
+role = "primary"
+term = 1
+min_sync_replicas = 0

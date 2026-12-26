@@ -110,12 +110,43 @@ anvil-cluster --shards 127.0.0.1:7101,127.0.0.1:7201 --strategy virtual-buckets 
 
 > Tip: Amortizing transfers into larger HTTP batches (e.g., 100–200 legs per `POST /v1/transfers`) scales durable throughput nearly linearly with batch size across both strategies.
 
+## Unified TOML Configuration (`--config` / `ANVIL_CONFIG`)
+
+All three long-running daemons (`anvil-server`, `anvil-router`, and `anvil-cdc`) accept a single unified **`anvil.toml`** file via `--config <PATH>` or the `ANVIL_CONFIG` environment variable:
+
+```bash
+# All three daemons can read the same unified anvil.toml (ideal for a shared K8s ConfigMap):
+anvil-server --config deploy/config/anvil.recommended.toml
+ANVIL_CONFIG=deploy/config/anvil.recommended.toml anvil-router
+anvil-cdc --config deploy/config/anvil.recommended.toml
+```
+
+### Precedence & Security Policy
+
+- **Strict Precedence:** `CLI flags > Environment variables > TOML config file > Built-in defaults`.
+- **Fail-Closed Validation:** Unknown sections/keys, duplicate sections/keys, invalid ranges, and control characters abort startup before opening any storage or network socket.
+- **No Plaintext Secrets in TOML:** Inline secret keys (`api_token`, `admin_token`, `replication_token`, `shard_admin_token`, `auth_token`, `dsn`, `pg_dsn`, `password`) are rejected by the parser. Provide secrets via `*_file` secret mount pointers (`api_token_file`, `dsn_file`, etc., max 64 KiB single-line files) or `ANVIL_*` environment variables.
+
+### Ready-to-Use Config Templates (`deploy/config/`)
+
+| Config File | Mode / Branch | Highlights |
+|---|---|---|
+| [`deploy/config/anvil.recommended.toml`](deploy/config/anvil.recommended.toml) | **Recommended Production** | Unified 1-file setup: Hybrid PG CDC + 3-node HA SyncQuorum (`RPO=0`) + elastic `virtual-buckets` router + isolated admin plane + PQ TLS 1.3/mTLS + `*_file` secrets + `PgPool` 32 + pipelined `anvil-cdc` |
+| [`deploy/config/single-node-cold-sstable.toml`](deploy/config/single-node-cold-sstable.toml) | Single-Node Cold SSTable | Self-contained appliance (`retention_mode = "cold-sstable"`), zero external database |
+| [`deploy/config/single-node-hybrid-cdc.toml`](deploy/config/single-node-hybrid-cdc.toml) | Single-Node Hybrid CDC | Single `anvil-server` (`hybrid-cdc`) + live `anvil-cdc` streaming into PostgreSQL |
+| [`deploy/config/ha-sync-quorum-primary.toml`](deploy/config/ha-sync-quorum-primary.toml) | 3-Node HA Primary | Primary node with `min_sync_replicas = 1` (`RPO=0`), symmetric `allowed_replicas = [1, 2, 3]`, isolated admin plane (add `[server.tls]` as in `anvil.recommended.toml` for mTLS) |
+| [`deploy/config/ha-sync-quorum-follower.toml`](deploy/config/ha-sync-quorum-follower.toml) | 3-Node HA Follower | Read-only standby replica (`role = "follower"`, `replica_id = 2`, `leader_addr`) with symmetric `min_sync_replicas = 1` & `allowed_replicas = [1, 2, 3]` for RPO=0 failover |
+| [`deploy/config/cluster-elastic-virtual-buckets.toml`](deploy/config/cluster-elastic-virtual-buckets.toml) | Elastic Multi-Shard Cluster | `strategy = "virtual-buckets"` (`1024` buckets, zero-downtime `add-shard`/`rebalance`), `allowed_shard_ips`, PG RYOW `PgPool`, HA `anvil-cdc` |
+| [`deploy/config/cluster-static-high-tps.toml`](deploy/config/cluster-static-high-tps.toml) | Static High-TPS Cluster | `strategy = "hash"` (4 fixed shards, 1-fsync intra-shard fast path bypassing `ALOC`) |
+| [`deploy/config/dev-in-memory.toml`](deploy/config/dev-in-memory.toml) | Local Dev / CI | Volatile in-memory single node (`in_memory = true`, `sync = "none"`, no TLS/auth) |
+
 ## Environment Variables
 
-Credentials are read from environment variables (or `--pg-dsn-file`) so secrets stay out of `/proc/cmdline`:
+Credentials and config paths are read from environment variables (or `*_file` pointers in `anvil.toml` / `--pg-dsn-file`) so secrets stay out of `/proc/cmdline`:
 
 | Variable | Used By | Purpose |
 |---|---|---|
+| `ANVIL_CONFIG` | `anvil-server`, `anvil-router`, `anvil-cdc` | Path to unified `anvil.toml` (overridden by `--config <PATH>`) |
 | `ANVIL_API_TOKEN` | `anvil-server`, `anvil-router`, `anvil-cdc` | Client-scope Bearer / Binary TCP auth token |
 | `ANVIL_ADMIN_TOKEN` | `anvil-server`, `anvil-router`, `anvil-cdc`, `anvil-cluster` | Admin-scope Bearer / Binary TCP auth token |
 | `ANVIL_REPLICATION_TOKEN` | `anvil-server`, `anvil-cdc` | Replication & CDC WAL streaming token |

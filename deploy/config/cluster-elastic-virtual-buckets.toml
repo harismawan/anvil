@@ -1,0 +1,41 @@
+# =============================================================================
+# Anvil Branch Example: Multi-Shard Elastic Cluster (`virtual-buckets`)
+# =============================================================================
+# Supports zero-downtime `POST /v1/admin/shards` + `POST /v1/admin/rebalance`,
+# automatic Primary -> Follower HA failover, crash-safe cross-shard ACID 2PC,
+# and cluster-wide 1-RTT prepared PostgreSQL RYOW statements via `PgPool`.
+#
+# Run Router:
+#   ANVIL_API_TOKEN="client-tok" ANVIL_ADMIN_TOKEN="admin-tok" \
+#   ANVIL_SHARD_ADMIN_TOKEN="internal-shard-admin" \
+#   ANVIL_PG_DSN="postgres://anvil:secret@127.0.0.1:5432/anvil_core?sslmode=require" \
+#   anvil-router --config deploy/config/cluster-elastic-virtual-buckets.toml
+#
+# Run HA-Aware CDC Worker (Shard 0; override --shard-id/--consumer-id/--anvil-addr for Shard 1):
+#   ANVIL_REPLICATION_TOKEN="repl-tok" ANVIL_PG_DSN="..." \
+#   anvil-cdc --config deploy/config/cluster-elastic-virtual-buckets.toml
+# =============================================================================
+
+[router]
+shards = [
+    "127.0.0.1:7101+127.0.0.1:7102",
+    "127.0.0.1:7201+127.0.0.1:7202",
+]
+http_addr = "127.0.0.1:8080"
+admin_http_addr = "127.0.0.1:9090"
+coord_dir = "./router-elastic-data"
+strategy = "virtual-buckets" # 2x fdatasync intra-shard (ALOC + shard WAL) for online migration safety
+virtual_buckets = 1024
+health_interval_ms = 500
+recovery_interval_ms = 2_000
+allowed_shard_ips = ["127.0.0.1"]
+
+[router.postgres]
+pool_size = 16
+
+[cdc]
+anvil_addrs = ["127.0.0.1:7101", "127.0.0.1:7102"]
+shard_id = 0
+consumer_id = 9001
+batch_frames = 256
+init_schema = true
