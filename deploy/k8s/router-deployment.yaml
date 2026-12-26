@@ -113,6 +113,14 @@ spec:
                 secretKeyRef:
                   name: anvil-secrets
                   key: ANVIL_SHARD_ADMIN_TOKEN
+            # Optional in cold-sstable mode; enables cross-migration RYOW Hybrid Statements
+            # and archived transfer lookups on anvil-router in hybrid-cdc mode.
+            - name: ANVIL_PG_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: anvil-secrets
+                  key: ANVIL_PG_DSN
+                  optional: true
           ports:
             - name: http
               containerPort: 8080
@@ -153,7 +161,14 @@ spec:
           volumeMounts:
             - name: coord-data
               mountPath: /var/lib/anvil
+            - name: pg-ca
+              mountPath: /etc/anvil/pg-ca
+              readOnly: true
       volumes:
         - name: coord-data
           persistentVolumeClaim:
             claimName: anvil-router-data
+        - name: pg-ca
+          configMap:
+            name: anvil-pg-ca
+            optional: true

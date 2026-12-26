@@ -26,6 +26,8 @@
 //!   `list_customers_page`), serialized DDL (`schema_lock`), clone-persist-swap topology commits,
 //!   and single-buffer rollback/poisoned `CoordinatorLog` with `fsync_dir`.
 
+use crate::cdc::pg_wire::{PgConfig, PgPool};
+use crate::cdc::postgres::{PostgresSink, build_hybrid_ryow_statement};
 use crate::cluster::topology::{
     ClusterTopology, DEFAULT_VIRTUAL_BUCKETS, InFlightBucketMigration, MigratingAccountPlan,
     ShardGroupMeta,
@@ -33,11 +35,15 @@ use crate::cluster::topology::{
 use crate::domain::account::{Account, AccountFlags, AccountType, CreateAccountInput};
 use crate::domain::customer::{CreateCustomerInput, Customer, CustomerStatus, KycTier};
 use crate::domain::eod::TrialBalanceReport;
+use crate::domain::fee::compose_linked_transfer_with_fee;
 use crate::domain::product::{CreateProductInput, Product};
+use crate::domain::statement::AccountStatement;
 use crate::domain::transfer::{
     Transfer, TransferFlags, TransferInput, TransferStatus, transfer_code,
 };
-use crate::engine::{BankClient, EngineMetrics, ExecutionOrigin, TransferOutcome};
+use crate::engine::{
+    BankClient, EngineMetrics, ExecutionOrigin, MAX_TRANSFER_BATCH_SIZE, TransferOutcome,
+};
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::{FastMap, Sha256, crc32c, crc32c_update};
 use crate::protocol::binary::BinaryClient;
@@ -45,8 +51,8 @@ use crate::protocol::{NetEndpoint, canonical_socket_addr};
 use crate::storage::codec::{BinReader, BinWriter};
 use crate::storage::wal::{acquire_dir_lock, fsync_dir};
 use crate::types::{
-    AccountId, Amount, Currency, CustomerId, FixedStr, I256, LedgerId, Lsn, SignedAmount,
-    TransferId, checked_add_u128, now_ns, signed_diff_u128,
+    AccountId, Amount, Currency, CustomerId, FixedStr, I256, LedgerId, Lsn, ProductId,
+    SignedAmount, TimestampNs, TransferId, checked_add_u128, now_ns, signed_diff_u128,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -870,6 +876,134 @@ impl ShardEndpoint {
         }
     }
 
+    pub fn get_customer(&self, id: CustomerId) -> BankResult<Customer> {
+        if let Some(c) = self.active_local_client() {
+            c.get_customer(id)?.ok_or_else(|| {
+                BankError::new(
+                    ErrorCode::CustomerNotFound,
+                    format!("customer {id} not found"),
+                )
+            })
+        } else {
+            self.with_remote(|c| c.get_customer(id))
+        }
+    }
+
+    pub fn get_product(&self, id: ProductId) -> BankResult<Product> {
+        if let Some(c) = self.active_local_client() {
+            c.get_product(id)?.ok_or_else(|| {
+                BankError::new(
+                    ErrorCode::ProductNotFound,
+                    format!("product {id} not found"),
+                )
+            })
+        } else {
+            self.with_remote(|c| c.get_product(id))
+        }
+    }
+
+    pub fn get_account_statement(
+        &self,
+        account_id: AccountId,
+        from_ts_ns: TimestampNs,
+        to_ts_ns: TimestampNs,
+    ) -> BankResult<AccountStatement> {
+        if let Some(c) = self.active_local_client() {
+            c.get_statement(account_id, from_ts_ns, to_ts_ns)
+        } else {
+            self.with_remote(|c| c.get_account_statement(account_id, from_ts_ns, to_ts_ns))
+        }
+    }
+
+    pub fn get_hot_transfers_after_lsn(
+        &self,
+        account_id: AccountId,
+        after_lsn: Lsn,
+    ) -> BankResult<Vec<Transfer>> {
+        if let Some(c) = self.active_local_client() {
+            c.get_hot_transfers_after_lsn(account_id, after_lsn)
+        } else {
+            self.with_remote(|c| c.get_hot_transfers_after_lsn(account_id, after_lsn))
+        }
+    }
+
+    pub fn disburse_loan(
+        &self,
+        transfer_id: TransferId,
+        loan_account_id: AccountId,
+        target_account_id: AccountId,
+        amount: Amount,
+        memo: FixedStr<64>,
+    ) -> BankResult<TransferOutcome> {
+        if let Some(c) = self.active_local_client() {
+            c.disburse_loan(
+                transfer_id,
+                loan_account_id,
+                target_account_id,
+                amount,
+                memo,
+            )
+        } else {
+            self.with_remote(|c| {
+                c.disburse_loan(
+                    transfer_id,
+                    loan_account_id,
+                    target_account_id,
+                    amount,
+                    memo,
+                )
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repay_loan(
+        &self,
+        principal_tx_id: TransferId,
+        interest_tx_id: TransferId,
+        source_account_id: AccountId,
+        loan_account_id: AccountId,
+        principal_amount: Amount,
+        interest_amount: Amount,
+        memo: FixedStr<64>,
+    ) -> BankResult<Vec<TransferOutcome>> {
+        if let Some(c) = self.active_local_client() {
+            c.repay_loan(
+                principal_tx_id,
+                interest_tx_id,
+                source_account_id,
+                loan_account_id,
+                principal_amount,
+                interest_amount,
+                memo,
+            )
+        } else {
+            self.with_remote(|c| {
+                c.repay_loan(
+                    principal_tx_id,
+                    interest_tx_id,
+                    source_account_id,
+                    loan_account_id,
+                    principal_amount,
+                    interest_amount,
+                    memo,
+                )
+            })
+        }
+    }
+
+    pub fn submit_transfer_with_fee(
+        &self,
+        principal: &TransferInput,
+        fee_transfer_id: TransferId,
+    ) -> BankResult<(Vec<TransferOutcome>, Amount)> {
+        if let Some(c) = self.active_local_client() {
+            c.submit_transfer_with_fee(principal.clone(), fee_transfer_id)
+        } else {
+            self.with_remote(|c| c.submit_transfer_with_fee(principal, fee_transfer_id))
+        }
+    }
+
     pub fn update_account(
         &self,
         id: AccountId,
@@ -1416,16 +1550,68 @@ impl CoordinatorLog {
     }
 
     pub fn append_local(&mut self, rec: &LocalRoutedRecord) -> BankResult<()> {
-        let mut payload = BinWriter::with_capacity(64);
-        rec.encode(&mut payload);
-        // CRITICAL (D-P0-02): Write-ahead `Intent` and `Committed` records MUST fsync
-        // when `sync_on_write` is enabled so power loss NEVER creates a double-spend window!
-        let force_sync = matches!(rec.state, LocalTxState::Intent | LocalTxState::Committed);
-        self.write_record_atomic(COORD_LOCAL_MAGIC, payload.as_slice(), force_sync)?;
-        if rec.state == LocalTxState::Rejected {
-            self.local_records.remove(&rec.tx_id);
-        } else {
-            self.local_records.insert(rec.tx_id, *rec);
+        self.append_local_batch(std::slice::from_ref(rec))
+    }
+
+    /// Atomically append a batch of `ALOC` records in a single contiguous `write_all`
+    /// and a single `fdatasync` (when any record is `Intent` or `Committed` and `sync_on_write`
+    /// is enabled). Preserves identical per-frame CRC32C durability & crash-rollback guarantees
+    /// while eliminating O(N) sequential `fdatasync` overhead on multi-leg batches!
+    pub fn append_local_batch(&mut self, records: &[LocalRoutedRecord]) -> BankResult<()> {
+        if self.poisoned {
+            return Err(BankError::new(
+                ErrorCode::StorageIo,
+                "CoordinatorLog is poisoned after prior durability failure",
+            ));
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let force_sync = records
+            .iter()
+            .any(|r| matches!(r.state, LocalTxState::Intent | LocalTxState::Committed));
+        if let Some(f) = &mut self.file {
+            let mut buf = Vec::with_capacity(records.len() * 80);
+            let mut payload = BinWriter::with_capacity(64);
+            for rec in records {
+                payload.clear();
+                rec.encode(&mut payload);
+                let frame_start = buf.len();
+                buf.extend_from_slice(&COORD_LOCAL_MAGIC);
+                buf.push(COORD_VERSION);
+                buf.extend_from_slice(&(payload.as_slice().len() as u32).to_le_bytes());
+                let crc = crc32c_update(
+                    crc32c(&buf[frame_start..frame_start + 9]),
+                    payload.as_slice(),
+                );
+                buf.extend_from_slice(&crc.to_le_bytes());
+                buf.extend_from_slice(payload.as_slice());
+            }
+            let prev_len = self.file_size;
+            if let Err(e) = f.write_all(&buf) {
+                if f.set_len(prev_len).is_err()
+                    || f.seek(SeekFrom::Start(prev_len)).is_err()
+                    || f.sync_all().is_err()
+                {
+                    self.poisoned = true;
+                }
+                return Err(BankError::io(e));
+            }
+            if force_sync
+                && self.sync_on_write
+                && let Err(e) = f.sync_data()
+            {
+                self.poisoned = true;
+                return Err(BankError::io(e));
+            }
+            self.file_size += buf.len() as u64;
+        }
+        for rec in records {
+            if rec.state == LocalTxState::Rejected {
+                self.local_records.remove(&rec.tx_id);
+            } else {
+                self.local_records.insert(rec.tx_id, *rec);
+            }
         }
         Ok(())
     }
@@ -3196,6 +3382,1569 @@ impl ShardedCluster {
         Ok((acct, s))
     }
 
+    pub fn list_ledgers(&self) -> BankResult<Vec<(LedgerId, Currency)>> {
+        self.with_shard_failover(0, |ep| ep.list_ledgers())
+    }
+
+    pub fn get_customer(&self, id: CustomerId) -> BankResult<Customer> {
+        self.with_shard_failover(0, |ep| ep.get_customer(id))
+    }
+
+    pub fn list_products(&self) -> BankResult<Vec<Product>> {
+        self.with_shard_failover(0, |ep| ep.list_products())
+    }
+
+    pub fn get_product(&self, id: ProductId) -> BankResult<Product> {
+        self.with_shard_failover(0, |ep| ep.get_product(id))
+    }
+
+    pub fn cluster_metrics(&self) -> BankResult<Vec<(usize, EngineMetrics)>> {
+        let n = self.shard_count();
+        let mut out = Vec::with_capacity(n);
+        for s in 0..n {
+            let m = self.with_shard_failover(s, |ep| ep.metrics())?;
+            out.push((s, m));
+        }
+        Ok(out)
+    }
+
+    /// Admin-plane update of account flags/limits routed to the owning shard under `BucketGate`.
+    /// Forbids mutating internal `SYSTEM_TRANSIT` or `MIGRATED` coordinator bits.
+    pub fn update_account(
+        &self,
+        id: AccountId,
+        flags: Option<AccountFlags>,
+        overdraft_limit: Option<Amount>,
+        min_balance: Option<Amount>,
+        max_single_debit: Option<Amount>,
+    ) -> BankResult<(Account, usize)> {
+        if is_transit_gl_account(id) {
+            return Err(BankError::new(
+                ErrorCode::ReservedSystemAccount,
+                "mutating Inter-Shard TRANSIT_GL accounts via API is forbidden",
+            ));
+        }
+        if let Some(f) = flags
+            && (f.contains(AccountFlags::SYSTEM_TRANSIT) || f.contains(AccountFlags::MIGRATED))
+        {
+            return Err(BankError::new(
+                ErrorCode::Forbidden,
+                "SYSTEM_TRANSIT and MIGRATED flags are managed exclusively by cluster coordinator",
+            ));
+        }
+        let buckets = self.buckets_for_accounts(&[id]);
+        let _bg = self.bucket_gate.acquire_shared(&buckets)?;
+        let s = self.shard_of(id);
+        let acct = self.with_shard_failover(s, |ep| {
+            ep.update_account(id, flags, overdraft_limit, min_balance, max_single_debit)
+        })?;
+        Ok((acct, s))
+    }
+
+    /// Fetch tamper-evident `AccountStatement` directly from the owning shard (Hot RAM + Cold SSTables).
+    /// Returns `410 EvictedDataUnavailable` if the shard evicted history in `hybrid-cdc` mode.
+    pub fn get_account_statement(
+        &self,
+        id: AccountId,
+        from_ts_ns: TimestampNs,
+        to_ts_ns: TimestampNs,
+    ) -> BankResult<AccountStatement> {
+        let buckets = self.buckets_for_accounts(&[id]);
+        let _bg = self.bucket_gate.acquire_shared(&buckets)?;
+        let s = self.shard_of(id);
+        self.with_shard_failover(s, |ep| ep.get_account_statement(id, from_ts_ns, to_ts_ns))
+    }
+
+    /// Fetch a cluster-wide, cross-migration Read-Your-Own-Writes (RYOW) `AccountStatement`
+    /// combining PostgreSQL `anvil_transfers` (`lsn <= checkpoint`) with Anvil Hot Core
+    /// (`GetHotTransfersAfterLsn`) across all shards.
+    ///
+    /// Releases `BucketGate` before PostgreSQL network I/O so slow archive queries never block
+    /// online bucket migrations, filters out internal `SHARD_MIGRATION` (`TRANSIT_GL`) sweep legs,
+    /// and rejects shards with Cold SSTables unsynced to PostgreSQL rather than returning silent gaps.
+    pub fn get_hybrid_ryow_statement(
+        &self,
+        pg_cfg: &PgConfig,
+        id: AccountId,
+        from_ts_ns: TimestampNs,
+        to_ts_ns: TimestampNs,
+    ) -> BankResult<AccountStatement> {
+        let pool = PgPool::new(pg_cfg.clone(), 1);
+        self.get_hybrid_ryow_statement_pooled(&pool, id, from_ts_ns, to_ts_ns)
+    }
+
+    /// Pooled variant of [`Self::get_hybrid_ryow_statement`] reusing authenticated TLS/SCRAM
+    /// PostgreSQL sessions from `pg_pool` and releasing the pooled connection BEFORE acquiring
+    /// `BucketGate` so shard RPCs never pin PostgreSQL slots and slow PG I/O never stalls migrations.
+    pub fn get_hybrid_ryow_statement_pooled(
+        &self,
+        pg_pool: &PgPool,
+        id: AccountId,
+        from_ts_ns: TimestampNs,
+        to_ts_ns: TimestampNs,
+    ) -> BankResult<AccountStatement> {
+        for attempt in 0..2 {
+            // Query PostgreSQL BEFORE acquiring `BucketGate` and immediately return the PG
+            // connection to `pg_pool` so slow PG I/O never stalls migrations and shard RPCs
+            // never hold PG pool slots!
+            let (ckpts, pg_transfers) = pg_pool.with_conn(|conn| {
+                PostgresSink::query_cluster_account_transfers_snapshot_on(conn, id, to_ts_ns)
+            })?;
+            let ckpt_map: HashMap<u32, Lsn> = ckpts.into_iter().collect();
+
+            let buckets = self.buckets_for_accounts(&[id]);
+            let _bg = self.bucket_gate.acquire_shared(&buckets)?;
+            // Capture `shard_count` and `ledgers` AFTER acquiring `BucketGate` so an online
+            // `add_shard` + bucket migration or `register_ledger` during PG I/O is never missed.
+            let shard_count = self.shard_count();
+            let owner_shard = self.shard_of(id);
+            let account = self.with_shard_failover(owner_shard, |ep| ep.get_account(id))?;
+            let ledgers = self.list_ledgers()?;
+            let currency = ledgers
+                .iter()
+                .find(|(lid, _)| *lid == account.ledger_id)
+                .map(|(_, c)| *c)
+                .ok_or_else(|| {
+                    BankError::new(
+                        ErrorCode::InvalidCurrency,
+                        format!("ledger {} not found", account.ledger_id),
+                    )
+                })?;
+
+            let mut hot_transfers = Vec::new();
+            let mut retry_pg = false;
+
+            for s in 0..shard_count {
+                let ckpt = ckpt_map.get(&(s as u32)).copied().unwrap_or(0);
+                let metrics = self.with_shard_failover(s, |ep| ep.metrics())?;
+                if metrics.cold_transfer_count > 0 && ckpt < metrics.last_lsn {
+                    return Err(BankError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "shard {s} has {} Cold SSTable transfers not synced to PostgreSQL (pg_ckpt={ckpt} < last_lsn={}); disable --pg-dsn for cold-sstable clusters or run shards in hybrid-cdc mode",
+                            metrics.cold_transfer_count, metrics.last_lsn
+                        ),
+                    ));
+                }
+                match self.with_shard_failover(s, |ep| ep.get_hot_transfers_after_lsn(id, ckpt)) {
+                    Ok(txs) => {
+                        hot_transfers.extend(
+                            txs.into_iter()
+                                .filter(|t| t.code != transfer_code::SHARD_MIGRATION),
+                        );
+                    }
+                    Err(e) if e.code == ErrorCode::AccountNotFound => {}
+                    Err(e) if e.code == ErrorCode::EvictedDataUnavailable && attempt == 0 => {
+                        retry_pg = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            drop(_bg);
+            if retry_pg {
+                continue;
+            }
+            return build_hybrid_ryow_statement(
+                &account,
+                currency,
+                pg_transfers,
+                hot_transfers,
+                from_ts_ns,
+                to_ts_ns,
+            );
+        }
+
+        Err(BankError::new(
+            ErrorCode::EvictedDataUnavailable,
+            "PostgreSQL CDC checkpoint lags behind evicted shard transfers; retry shortly",
+        ))
+    }
+
+    /// Look up a transfer by ID across CoordinatorLog (2PC + local routes), shards
+    /// (Hot RAM + Cold SSTables), and optional PostgreSQL archive (`pg_cfg`).
+    pub fn get_transfer_with_pg(
+        &self,
+        id: TransferId,
+        pg_cfg: Option<&PgConfig>,
+    ) -> BankResult<Transfer> {
+        let pool = pg_cfg.map(|c| PgPool::new(c.clone(), 1));
+        self.get_transfer_with_pg_pool(id, pool.as_ref())
+    }
+
+    /// Pooled variant of [`Self::get_transfer_with_pg`] reusing authenticated PG connections.
+    pub fn get_transfer_with_pg_pool(
+        &self,
+        id: TransferId,
+        pg_pool: Option<&PgPool>,
+    ) -> BankResult<Transfer> {
+        let (rec_2pc, rec_local) = {
+            let log = self.coord_log.lock().unwrap();
+            (log.get(id).cloned(), log.get_local(id).copied())
+        };
+
+        if let Some(rec) = rec_2pc {
+            match rec.state {
+                CoordTxState::Committed => {
+                    let (lsn, ts) = match self.with_shard_failover(rec.debit_shard as usize, |ep| {
+                        ep.get_transfer(rec.debit_post_id)
+                    }) {
+                        Ok(leg) => (leg.lsn, leg.timestamp_ns),
+                        Err(_) => (0, 0),
+                    };
+                    return Ok(Transfer {
+                        id: rec.tx_id,
+                        debit_account_id: rec.debit_account_id,
+                        credit_account_id: rec.credit_account_id,
+                        ledger_id: rec.ledger_id,
+                        requested_amount: rec.amount,
+                        amount: rec.amount,
+                        pending_id: 0,
+                        timeout_secs: 0,
+                        code: rec.code,
+                        flags: TransferFlags::NONE,
+                        status: TransferStatus::Posted,
+                        lsn,
+                        timestamp_ns: ts,
+                        memo: rec.memo,
+                    });
+                }
+                CoordTxState::Preparing | CoordTxState::Committing => {
+                    return Ok(Transfer {
+                        id: rec.tx_id,
+                        debit_account_id: rec.debit_account_id,
+                        credit_account_id: rec.credit_account_id,
+                        ledger_id: rec.ledger_id,
+                        requested_amount: rec.amount,
+                        amount: rec.amount,
+                        pending_id: 0,
+                        timeout_secs: 0,
+                        code: rec.code,
+                        flags: TransferFlags::PENDING,
+                        status: TransferStatus::Pending,
+                        lsn: 0,
+                        timestamp_ns: 0,
+                        memo: rec.memo,
+                    });
+                }
+                CoordTxState::Aborting | CoordTxState::Aborted => {
+                    return Err(BankError::new(
+                        ErrorCode::TransferNotFound,
+                        format!("transfer {id} not found (cross-shard 2PC aborted)"),
+                    ));
+                }
+            }
+        }
+
+        let mut tried_origin: Option<usize> = None;
+        let mut saw_evicted = false;
+        if let Some(loc) = rec_local
+            && loc.state == LocalTxState::Committed
+        {
+            let s = loc.origin_shard as usize;
+            if s < self.shard_count() {
+                tried_origin = Some(s);
+                match self.with_shard_failover(s, |ep| ep.get_transfer(id)) {
+                    Ok(tx) => return Ok(tx),
+                    Err(e) if e.code == ErrorCode::TransferNotFound => {
+                        if let Ok(m) = self.with_shard_failover(s, |ep| ep.metrics())
+                            && m.evicted_transfer_count > 0
+                        {
+                            saw_evicted = true;
+                        }
+                    }
+                    Err(e) if e.code == ErrorCode::EvictedDataUnavailable => {
+                        saw_evicted = true;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        for s in 0..self.shard_count() {
+            if tried_origin == Some(s) {
+                continue;
+            }
+            match self.with_shard_failover(s, |ep| ep.get_transfer(id)) {
+                Ok(tx) => return Ok(tx),
+                Err(e) if e.code == ErrorCode::TransferNotFound => {
+                    if let Ok(m) = self.with_shard_failover(s, |ep| ep.metrics())
+                        && m.evicted_transfer_count > 0
+                    {
+                        saw_evicted = true;
+                    }
+                }
+                Err(e) if e.code == ErrorCode::EvictedDataUnavailable => {
+                    saw_evicted = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if let Some(pool) = pg_pool {
+            if let Some(tx) =
+                pool.with_conn(|conn| PostgresSink::query_transfer_by_id_on(conn, id))?
+            {
+                return Ok(tx);
+            }
+            // PostgreSQL archive holds every evicted transfer (`evicted_through_lsn <= pg_checkpoint_lsn`),
+            // so absence in both shards and PostgreSQL confirms `404 TransferNotFound`.
+            return Err(BankError::new(
+                ErrorCode::TransferNotFound,
+                format!("transfer {id} not found"),
+            ));
+        }
+
+        if saw_evicted {
+            return Err(BankError::new(
+                ErrorCode::EvictedDataUnavailable,
+                format!(
+                    "transfer {id} not found in hot/cold shards and historical transfers were evicted under Hybrid CDC"
+                ),
+            ));
+        }
+
+        Err(BankError::new(
+            ErrorCode::TransferNotFound,
+            format!("transfer {id} not found"),
+        ))
+    }
+
+    pub fn get_transfer(&self, id: TransferId) -> BankResult<Transfer> {
+        self.get_transfer_with_pg(id, None)
+    }
+
+    /// Returns `true` for deterministic pre-commit business/validation errors that guarantee
+    /// the shard engine did NOT commit any WAL record (safe to clear newly written `Intent`s).
+    fn is_deterministic_precommit_error(code: ErrorCode) -> bool {
+        !matches!(
+            code,
+            ErrorCode::StorageIo
+                | ErrorCode::ShardUnavailable
+                | ErrorCode::QuorumTimeout
+                | ErrorCode::NotLeader
+                | ErrorCode::FencedTerm
+                | ErrorCode::EngineShuttingDown
+                | ErrorCode::ProtocolError
+                | ErrorCode::LockContention
+                | ErrorCode::ChecksumMismatch
+                | ErrorCode::HashChainBroken
+                | ErrorCode::CorruptRecord
+                | ErrorCode::CorruptSnapshot
+                | ErrorCode::IntegrityViolation
+        )
+    }
+
+    /// Clear ONLY newly written `LocalTxState::Intent` records on deterministic pre-commit failure
+    /// (never downgrading an already-`Committed` entry).
+    fn clear_new_local_intents(&self, shard_id: usize, newly_written: &[(TransferId, [u8; 16])]) {
+        if newly_written.is_empty() {
+            return;
+        }
+        let mut log = self.coord_log.lock().unwrap();
+        let mut to_clear = Vec::with_capacity(newly_written.len());
+        for &(tid, fp) in newly_written {
+            if let Some(cur) = log.get_local(tid)
+                && cur.state == LocalTxState::Intent
+                && cur.origin_shard == shard_id as u32
+                && cur.fingerprint == fp
+            {
+                to_clear.push(LocalRoutedRecord {
+                    tx_id: tid,
+                    state: LocalTxState::Rejected,
+                    origin_shard: shard_id as u32,
+                    fingerprint: fp,
+                    lsn: 0,
+                    amount: 0,
+                    status: TransferStatus::VoidRecord,
+                });
+            }
+        }
+        let _ = log.append_local_batch(&to_clear);
+    }
+
+    /// Probe an unresolved `LocalTxState::Intent` on `origin_shard` read-only after a bucket
+    /// migrated away, updating `CoordinatorLog` to `Committed` or `Rejected` (never mutating `origin`).
+    /// Always verifies `tx.canonical_fingerprint()` against `expected_fp` and never erases a real
+    /// committed transfer on `origin_shard`.
+    fn resolve_migrated_local_intent(
+        &self,
+        tx_id: TransferId,
+        expected_fp: [u8; 16],
+        origin_shard: usize,
+    ) -> BankResult<Option<TransferOutcome>> {
+        match self.with_shard_failover(origin_shard, |ep| ep.get_transfer(tx_id)) {
+            Ok(tx) => {
+                let actual_fp = tx.canonical_fingerprint();
+                self.coord_log
+                    .lock()
+                    .unwrap()
+                    .append_local(&LocalRoutedRecord {
+                        tx_id: tx.id,
+                        state: LocalTxState::Committed,
+                        origin_shard: origin_shard as u32,
+                        fingerprint: actual_fp,
+                        lsn: tx.lsn,
+                        amount: tx.amount,
+                        status: tx.status,
+                    })?;
+                if actual_fp != expected_fp {
+                    return Err(BankError::new(
+                        ErrorCode::IdempotencyConflict,
+                        format!(
+                            "transfer {tx_id} already committed on origin shard {origin_shard} with different parameters"
+                        ),
+                    ));
+                }
+                Ok(Some(TransferOutcome::IdempotentExists {
+                    id: tx.id,
+                    lsn: tx.lsn,
+                    amount: tx.amount,
+                    status: tx.status,
+                }))
+            }
+            Err(e) if e.code == ErrorCode::TransferNotFound => {
+                let m = self.with_shard_failover(origin_shard, |ep| ep.metrics())?;
+                if m.evicted_transfer_count > 0 {
+                    return Err(BankError::new(
+                        ErrorCode::ShardUnavailable,
+                        format!(
+                            "origin shard {origin_shard} evicted transfers under Hybrid CDC; cannot safely confirm prior local intent {tx_id} after bucket migration"
+                        ),
+                    ));
+                }
+                self.coord_log
+                    .lock()
+                    .unwrap()
+                    .append_local(&LocalRoutedRecord {
+                        tx_id,
+                        state: LocalTxState::Rejected,
+                        origin_shard: origin_shard as u32,
+                        fingerprint: expected_fp,
+                        lsn: 0,
+                        amount: 0,
+                        status: TransferStatus::VoidRecord,
+                    })?;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Safely reconcile a pre-existing (or `IdempotencyConflict`-rejected) `LocalTxState::Intent`
+    /// on `origin_shard` after a `TransferOutcome::Rejected` response, WITHOUT ever erasing a real
+    /// committed transfer:
+    /// - Probes `origin_shard.get_transfer(tx_id)` read-only (outside `coord_log` lock).
+    /// - If `Ok(tx)` -> promotes `ALOC(Committed)` with `tx.canonical_fingerprint()`.
+    /// - If `Err(TransferNotFound)` and `metrics.evicted_transfer_count == 0` -> proves `tx_id`
+    ///   was NEVER committed on `origin_shard`, safely clearing `ALOC(Intent)` -> `ALOC(Rejected)`.
+    /// - Otherwise (evicted history or transient error) -> leaves `ALOC(Intent)` intact (fail-closed).
+    fn reconcile_rejected_local_intent(
+        &self,
+        origin_shard: usize,
+        tx_id: TransferId,
+        expected_fp: [u8; 16],
+    ) -> BankResult<()> {
+        match self.with_shard_failover(origin_shard, |ep| ep.get_transfer(tx_id)) {
+            Ok(tx) => {
+                self.coord_log
+                    .lock()
+                    .unwrap()
+                    .append_local(&LocalRoutedRecord {
+                        tx_id: tx.id,
+                        state: LocalTxState::Committed,
+                        origin_shard: origin_shard as u32,
+                        fingerprint: tx.canonical_fingerprint(),
+                        lsn: tx.lsn,
+                        amount: tx.amount,
+                        status: tx.status,
+                    })?;
+            }
+            Err(e) if e.code == ErrorCode::TransferNotFound => {
+                if let Ok(m) = self.with_shard_failover(origin_shard, |ep| ep.metrics())
+                    && m.evicted_transfer_count == 0
+                {
+                    let mut log = self.coord_log.lock().unwrap();
+                    if let Some(cur) = log.get_local(tx_id)
+                        && cur.state == LocalTxState::Intent
+                        && cur.origin_shard == origin_shard as u32
+                    {
+                        log.append_local(&LocalRoutedRecord {
+                            tx_id,
+                            state: LocalTxState::Rejected,
+                            origin_shard: origin_shard as u32,
+                            fingerprint: expected_fp,
+                            lsn: 0,
+                            amount: 0,
+                            status: TransferStatus::VoidRecord,
+                        })?;
+                    }
+                }
+            }
+            Err(_) => {
+                // Fail closed: keep `ALOC(Intent)` intact for `recover_in_flight()`.
+            }
+        }
+        Ok(())
+    }
+
+    fn record_local_outcomes(
+        &self,
+        shard_id: usize,
+        tx_fps: &[(TransferId, [u8; 16])],
+        newly_written: &[(TransferId, [u8; 16])],
+        outcomes: &[TransferOutcome],
+    ) -> BankResult<()> {
+        let mut to_reconcile: Vec<(usize, TransferId, [u8; 16])> = Vec::new();
+        {
+            let mut log = self.coord_log.lock().unwrap();
+            let mut to_append: Vec<LocalRoutedRecord> = Vec::with_capacity(outcomes.len());
+            let mut staged_committed: HashSet<TransferId> = HashSet::with_capacity(outcomes.len());
+            let mut staged_rejected: HashSet<TransferId> = HashSet::new();
+            for (idx, outcome) in outcomes.iter().enumerate() {
+                let matched = tx_fps
+                    .get(idx)
+                    .filter(|(tid, _)| match outcome {
+                        TransferOutcome::Committed { id, .. }
+                        | TransferOutcome::IdempotentExists { id, .. }
+                        | TransferOutcome::Rejected { id, .. } => tid == id,
+                    })
+                    .or_else(|| {
+                        let oid = match outcome {
+                            TransferOutcome::Committed { id, .. }
+                            | TransferOutcome::IdempotentExists { id, .. }
+                            | TransferOutcome::Rejected { id, .. } => *id,
+                        };
+                        tx_fps.iter().find(|(tid, _)| *tid == oid)
+                    });
+                let Some(&(tid, fp)) = matched else {
+                    continue;
+                };
+                match outcome {
+                    TransferOutcome::Committed {
+                        id,
+                        lsn,
+                        amount,
+                        status,
+                    }
+                    | TransferOutcome::IdempotentExists {
+                        id,
+                        lsn,
+                        amount,
+                        status,
+                    } => {
+                        if staged_rejected.remove(&tid) {
+                            to_append.retain(|r| r.tx_id != tid);
+                        }
+                        if staged_committed.insert(tid) {
+                            to_append.push(LocalRoutedRecord {
+                                tx_id: *id,
+                                state: LocalTxState::Committed,
+                                origin_shard: shard_id as u32,
+                                fingerprint: fp,
+                                lsn: *lsn,
+                                amount: *amount,
+                                status: *status,
+                            });
+                        }
+                    }
+                    TransferOutcome::Rejected { code, .. } => {
+                        if staged_committed.contains(&tid) || staged_rejected.contains(&tid) {
+                            continue;
+                        }
+                        let cur_opt = log.get_local(tid).copied();
+                        if cur_opt
+                            .map(|cur| cur.state == LocalTxState::Committed)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        let is_newly_written = newly_written.iter().any(|(ntid, _)| *ntid == tid);
+                        let safe_new_reject = is_newly_written
+                            && !matches!(
+                                code,
+                                ErrorCode::IdempotencyConflict
+                                    | ErrorCode::IdempotencyWindowExpired
+                                    | ErrorCode::AccountMigrated
+                                    | ErrorCode::InvalidTransferFlags
+                            );
+                        if safe_new_reject {
+                            staged_rejected.insert(tid);
+                            to_append.push(LocalRoutedRecord {
+                                tx_id: tid,
+                                state: LocalTxState::Rejected,
+                                origin_shard: shard_id as u32,
+                                fingerprint: fp,
+                                lsn: 0,
+                                amount: 0,
+                                status: TransferStatus::VoidRecord,
+                            });
+                        } else if let Some(cur) = cur_opt
+                            && cur.state == LocalTxState::Intent
+                            && !to_reconcile.iter().any(|(_, rtid, _)| *rtid == tid)
+                        {
+                            // NEVER erase a pre-existing `ALOC(Intent)` (e.g., via LINKED short-circuit
+                            // or `IdempotencyConflict`) without read-only shard reconciliation!
+                            to_reconcile.push((cur.origin_shard as usize, tid, cur.fingerprint));
+                        }
+                    }
+                }
+            }
+            to_reconcile.retain(|(_, rtid, _)| !staged_committed.contains(rtid));
+            log.append_local_batch(&to_append)?;
+        }
+        for (origin, tid, fp) in to_reconcile {
+            self.reconcile_rejected_local_intent(origin, tid, fp)?;
+        }
+        Ok(())
+    }
+
+    /// Submit a single transfer with automatic product fee calculation on the owning shard.
+    /// Uses exact `compose_linked_transfer_with_fee` leg fingerprints so `CoordinatorLog`
+    /// `ALOC` records stay bit-for-bit identical with shard WAL transfers across crash recovery
+    /// and online bucket migrations.
+    pub fn submit_transfer_with_fee(
+        &self,
+        principal: TransferInput,
+        fee_transfer_id: TransferId,
+    ) -> BankResult<(Vec<TransferOutcome>, Amount)> {
+        if is_transit_gl_account(principal.debit_account_id)
+            || is_transit_gl_account(principal.credit_account_id)
+        {
+            return Err(BankError::new(
+                ErrorCode::ReservedSystemAccount,
+                "direct client transfers touching Inter-Shard TRANSIT_GL accounts are forbidden",
+            ));
+        }
+        if (principal.flags.bits() & !TransferFlags::USER_MASK.bits()) != 0 {
+            return Err(BankError::new(
+                ErrorCode::InvalidTransferFlags,
+                format!(
+                    "transfer flags contain reserved or unknown bits: {:#x}",
+                    principal.flags.bits()
+                ),
+            ));
+        }
+        if principal.id == 0
+            || is_reserved_coord_leg_id(principal.id)
+            || (fee_transfer_id != 0 && is_reserved_coord_leg_id(fee_transfer_id))
+        {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "transfer id must be non-zero and outside reserved 2PC/migration coordinator namespace",
+            ));
+        }
+        if principal.debit_account_id == 0 || principal.credit_account_id == 0 {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "submit_transfer_with_fee requires explicit non-zero debit_account_id and credit_account_id",
+            ));
+        }
+
+        let buckets =
+            self.buckets_for_accounts(&[principal.debit_account_id, principal.credit_account_id]);
+        let _bg = self.bucket_gate.acquire_shared(&buckets)?;
+        let d_shard = self.shard_of(principal.debit_account_id);
+        let c_shard = self.shard_of(principal.credit_account_id);
+
+        // Compose exact engine legs upfront so `tx_fps` matches `Transfer::canonical_fingerprint()`
+        // bit-for-bit (including `LINKED` on principal when `fee > 0`, and omitting `fee_transfer_id` when `fee == 0`).
+        let debit_acct =
+            self.with_shard_failover(d_shard, |ep| ep.get_account(principal.debit_account_id))?;
+        let (composed_legs, expected_fee) = if debit_acct.product_id != 0 {
+            let prod = self.get_product(debit_acct.product_id)?;
+            compose_linked_transfer_with_fee(principal.clone(), fee_transfer_id, &prod)?
+        } else {
+            (vec![principal.clone()], 0)
+        };
+
+        let tx_fps: Vec<(TransferId, [u8; 16])> = composed_legs
+            .iter()
+            .map(|l| (l.id, l.canonical_fingerprint()))
+            .collect();
+        let mut lock_ids: Vec<TransferId> = tx_fps.iter().map(|(tid, _)| *tid).collect();
+        lock_ids.sort_unstable();
+        lock_ids.dedup();
+        let _tx_guards: Vec<_> = lock_ids.iter().map(|&tid| self.lock_tx(tid)).collect();
+
+        let is_elastic = matches!(self.strategy, ShardStrategy::VirtualBuckets { .. });
+        let mut newly_written: Vec<(TransferId, [u8; 16])> = Vec::new();
+
+        if is_elastic {
+            let mut all_committed = true;
+            let mut cached = Vec::with_capacity(tx_fps.len());
+            let mut any_committed_elsewhere = false;
+
+            for &(tid, fp) in &tx_fps {
+                let (has_2pc, prev_loc) = {
+                    let log = self.coord_log.lock().unwrap();
+                    (log.get(tid).is_some(), log.get_local(tid).copied())
+                };
+                if has_2pc {
+                    return Err(BankError::new(
+                        ErrorCode::IdempotencyConflict,
+                        format!("transfer {tid} already exists in cross-shard 2PC log"),
+                    ));
+                }
+                if let Some(loc) = prev_loc {
+                    if loc.fingerprint != fp {
+                        return Err(BankError::new(
+                            ErrorCode::IdempotencyConflict,
+                            format!("transfer {tid} already exists with different parameters"),
+                        ));
+                    }
+                    if loc.state == LocalTxState::Intent
+                        && (loc.origin_shard as usize != d_shard || d_shard != c_shard)
+                        && let Some(resolved) =
+                            self.resolve_migrated_local_intent(tid, fp, loc.origin_shard as usize)?
+                    {
+                        cached.push(resolved);
+                        any_committed_elsewhere = true;
+                        continue;
+                    }
+                    if loc.state == LocalTxState::Committed {
+                        if loc.origin_shard as usize != d_shard {
+                            any_committed_elsewhere = true;
+                        }
+                        cached.push(TransferOutcome::IdempotentExists {
+                            id: loc.tx_id,
+                            lsn: loc.lsn,
+                            amount: loc.amount,
+                            status: loc.status,
+                        });
+                        continue;
+                    }
+                }
+                all_committed = false;
+            }
+            if all_committed {
+                return Ok((cached, expected_fee));
+            }
+            if any_committed_elsewhere {
+                return Err(BankError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "fee-assessed transfer contains leg(s) already committed on another shard before bucket migration",
+                ));
+            }
+        }
+
+        if d_shard != c_shard {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "apply_product_fee requires debit ({} on shard {d_shard}) and credit ({} on shard {c_shard}) to reside on the same shard",
+                    principal.debit_account_id, principal.credit_account_id
+                ),
+            ));
+        }
+
+        if is_elastic {
+            let mut log = self.coord_log.lock().unwrap();
+            let mut new_intents = Vec::with_capacity(tx_fps.len());
+            for &(tid, fp) in &tx_fps {
+                // Only write & track genuinely NEW `Intent`s; NEVER mark a pre-existing `Intent`
+                // from an earlier crashed attempt as newly written (prevents clearing committed tx!).
+                if log.get_local(tid).is_none() {
+                    new_intents.push(LocalRoutedRecord {
+                        tx_id: tid,
+                        state: LocalTxState::Intent,
+                        origin_shard: d_shard as u32,
+                        fingerprint: fp,
+                        lsn: 0,
+                        amount: 0,
+                        status: TransferStatus::Pending,
+                    });
+                }
+            }
+            log.append_local_batch(&new_intents)?;
+            for rec in &new_intents {
+                newly_written.push((rec.tx_id, rec.fingerprint));
+            }
+        }
+
+        let res = self.with_shard_failover(d_shard, |ep| {
+            ep.submit_transfer_with_fee(&principal, fee_transfer_id)
+        });
+        match res {
+            Ok((outcomes, fee)) => {
+                if is_elastic {
+                    self.record_local_outcomes(d_shard, &tx_fps, &newly_written, &outcomes)?;
+                }
+                Ok((outcomes, fee))
+            }
+            Err(e) => {
+                if is_elastic && Self::is_deterministic_precommit_error(e.code) {
+                    self.clear_new_local_intents(d_shard, &newly_written);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Submit a batch of transfers (up to `MAX_TRANSFER_BATCH_SIZE`).
+    /// - Rejects duplicate `TransferId`s within the batch (`400 InvalidInput`).
+    /// - If all legs target the same shard, dispatches as one atomic shard batch (supporting `LINKED` chains).
+    /// - If legs span multiple shards, rejects any `LINKED` flag (`400 InvalidInput`) and routes each
+    ///   independent leg via `submit_transfer` (intra-shard or cross-shard 2PC).
+    pub fn submit_transfers_batch(
+        &self,
+        inputs: Vec<TransferInput>,
+    ) -> BankResult<Vec<TransferOutcome>> {
+        if inputs.is_empty() {
+            return Err(BankError::new(
+                ErrorCode::BatchEmpty,
+                "transfer batch must not be empty",
+            ));
+        }
+        if inputs.len() > MAX_TRANSFER_BATCH_SIZE {
+            return Err(BankError::new(
+                ErrorCode::BatchTooLarge,
+                format!(
+                    "batch size {} exceeds MAX_TRANSFER_BATCH_SIZE ({MAX_TRANSFER_BATCH_SIZE})",
+                    inputs.len()
+                ),
+            ));
+        }
+        let mut seen_ids = HashSet::with_capacity(inputs.len());
+        for leg in &inputs {
+            if !seen_ids.insert(leg.id) {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("duplicate transfer id {} within batch", leg.id),
+                ));
+            }
+            if is_transit_gl_account(leg.debit_account_id)
+                || is_transit_gl_account(leg.credit_account_id)
+            {
+                return Err(BankError::new(
+                    ErrorCode::ReservedSystemAccount,
+                    "direct client transfers touching Inter-Shard TRANSIT_GL accounts are forbidden",
+                ));
+            }
+            if (leg.flags.bits() & !TransferFlags::USER_MASK.bits()) != 0 {
+                return Err(BankError::new(
+                    ErrorCode::InvalidTransferFlags,
+                    format!(
+                        "transfer {} flags contain reserved or unknown bits: {:#x}",
+                        leg.id,
+                        leg.flags.bits()
+                    ),
+                ));
+            }
+            if leg.id == 0
+                || is_reserved_coord_leg_id(leg.id)
+                || (leg.pending_id != 0 && is_reserved_coord_leg_id(leg.pending_id))
+            {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    "transfer id must be non-zero and transfer/pending_id must be outside reserved 2PC/migration coordinator namespace",
+                ));
+            }
+        }
+
+        // Fast idempotency check for already-Committed batches (survives Hybrid CDC eviction of `pending_id`!)
+        {
+            let log = self.coord_log.lock().unwrap();
+            let mut all_committed = true;
+            let mut cached = Vec::with_capacity(inputs.len());
+            for leg in &inputs {
+                if let Some(loc) = log.get_local(leg.id)
+                    && loc.state == LocalTxState::Committed
+                {
+                    if loc.fingerprint != leg.canonical_fingerprint() {
+                        return Err(BankError::new(
+                            ErrorCode::IdempotencyConflict,
+                            format!(
+                                "transfer {} already exists locally with different parameters",
+                                leg.id
+                            ),
+                        ));
+                    }
+                    cached.push(TransferOutcome::IdempotentExists {
+                        id: loc.tx_id,
+                        lsn: loc.lsn,
+                        amount: loc.amount,
+                        status: loc.status,
+                    });
+                } else {
+                    all_committed = false;
+                    break;
+                }
+            }
+            if all_committed {
+                return Ok(cached);
+            }
+        }
+
+        // Resolve any omitted account IDs ONLY for POST_PENDING / VOID_PENDING / REVERSAL with pending_id
+        // (matching `submit_transfer` strictly; forbids single-sided zero accounts and TRANSIT_GL!).
+        let mut all_accounts: Vec<AccountId> = Vec::with_capacity(inputs.len() * 2);
+        let mut resolved_shards: Vec<Option<usize>> = Vec::with_capacity(inputs.len());
+        for leg in &inputs {
+            if leg.debit_account_id != 0 && leg.credit_account_id != 0 {
+                all_accounts.push(leg.debit_account_id);
+                all_accounts.push(leg.credit_account_id);
+                let ds = self.shard_of(leg.debit_account_id);
+                let cs = self.shard_of(leg.credit_account_id);
+                resolved_shards.push(if ds == cs { Some(ds) } else { None });
+            } else if leg.debit_account_id == 0
+                && leg.credit_account_id == 0
+                && leg.pending_id != 0
+                && (leg.flags.contains(TransferFlags::POST_PENDING)
+                    || leg.flags.contains(TransferFlags::VOID_PENDING)
+                    || leg.flags.contains(TransferFlags::REVERSAL))
+            {
+                let orig = self.get_transfer(leg.pending_id)?;
+                if is_transit_gl_account(orig.debit_account_id)
+                    || is_transit_gl_account(orig.credit_account_id)
+                {
+                    return Err(BankError::new(
+                        ErrorCode::ReservedSystemAccount,
+                        "direct client operations referencing Inter-Shard TRANSIT_GL transfers are forbidden",
+                    ));
+                }
+                all_accounts.push(orig.debit_account_id);
+                all_accounts.push(orig.credit_account_id);
+                let ds = self.shard_of(orig.debit_account_id);
+                let cs = self.shard_of(orig.credit_account_id);
+                resolved_shards.push(if ds == cs { Some(ds) } else { None });
+            } else {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    "routed transfer requires non-zero debit_account_id and credit_account_id (or both 0 with pending_id for POST_PENDING/VOID_PENDING/REVERSAL)",
+                ));
+            }
+        }
+
+        let first_shard = resolved_shards[0];
+        let all_same_shard =
+            first_shard.is_some() && resolved_shards.iter().all(|&s| s == first_shard);
+
+        if all_same_shard {
+            let buckets = self.buckets_for_accounts(&all_accounts);
+            let _bg = self.bucket_gate.acquire_shared(&buckets)?;
+            // Re-verify all accounts still resolve to the same single shard under BucketGate!
+            let s = self.shard_of(all_accounts[0]);
+            if all_accounts.iter().all(|&a| self.shard_of(a) == s) {
+                let mut lock_ids: Vec<TransferId> = inputs.iter().map(|l| l.id).collect();
+                lock_ids.sort_unstable();
+                let _tx_guards: Vec<_> = lock_ids.iter().map(|&tid| self.lock_tx(tid)).collect();
+
+                let is_elastic = matches!(self.strategy, ShardStrategy::VirtualBuckets { .. });
+                let tx_fps: Vec<(TransferId, [u8; 16])> = inputs
+                    .iter()
+                    .map(|l| (l.id, l.canonical_fingerprint()))
+                    .collect();
+                let mut newly_written: Vec<(TransferId, [u8; 16])> = Vec::new();
+
+                if is_elastic {
+                    let mut all_committed = true;
+                    let mut cached_outcomes = Vec::with_capacity(inputs.len());
+                    let mut any_committed_elsewhere = false;
+
+                    for (leg, &(_, fp)) in inputs.iter().zip(tx_fps.iter()) {
+                        let (prev_2pc, prev_loc) = {
+                            let log = self.coord_log.lock().unwrap();
+                            (log.get(leg.id).cloned(), log.get_local(leg.id).copied())
+                        };
+                        if let Some(prev) = prev_2pc {
+                            return Err(BankError::new(
+                                ErrorCode::IdempotencyConflict,
+                                format!(
+                                    "transfer {} already exists in cross-shard 2PC log (state={:?})",
+                                    prev.tx_id, prev.state
+                                ),
+                            ));
+                        }
+                        if let Some(loc) = prev_loc {
+                            if fp != loc.fingerprint {
+                                return Err(BankError::new(
+                                    ErrorCode::IdempotencyConflict,
+                                    format!(
+                                        "transfer {} already exists locally with different parameters",
+                                        leg.id
+                                    ),
+                                ));
+                            }
+                            if loc.state == LocalTxState::Intent
+                                && loc.origin_shard as usize != s
+                                && let Some(resolved) = self.resolve_migrated_local_intent(
+                                    leg.id,
+                                    fp,
+                                    loc.origin_shard as usize,
+                                )?
+                            {
+                                cached_outcomes.push(resolved);
+                                any_committed_elsewhere = true;
+                                continue;
+                            }
+                            if loc.state == LocalTxState::Committed {
+                                if loc.origin_shard as usize != s {
+                                    any_committed_elsewhere = true;
+                                }
+                                cached_outcomes.push(TransferOutcome::IdempotentExists {
+                                    id: loc.tx_id,
+                                    lsn: loc.lsn,
+                                    amount: loc.amount,
+                                    status: loc.status,
+                                });
+                                continue;
+                            }
+                        }
+                        all_committed = false;
+                    }
+                    if all_committed {
+                        return Ok(cached_outcomes);
+                    }
+                    if any_committed_elsewhere {
+                        return Err(BankError::new(
+                            ErrorCode::IdempotencyConflict,
+                            "batch contains transfer id(s) already committed on another shard before bucket migration",
+                        ));
+                    }
+
+                    let mut log = self.coord_log.lock().unwrap();
+                    let mut new_intents = Vec::with_capacity(tx_fps.len());
+                    for &(tid, fp) in &tx_fps {
+                        // Only write & track genuinely NEW `Intent`s; never clear pre-existing `Intent`s.
+                        if log.get_local(tid).is_none() {
+                            new_intents.push(LocalRoutedRecord {
+                                tx_id: tid,
+                                state: LocalTxState::Intent,
+                                origin_shard: s as u32,
+                                fingerprint: fp,
+                                lsn: 0,
+                                amount: 0,
+                                status: TransferStatus::Pending,
+                            });
+                        }
+                    }
+                    log.append_local_batch(&new_intents)?;
+                    for rec in &new_intents {
+                        newly_written.push((rec.tx_id, rec.fingerprint));
+                    }
+                }
+                let res = self.with_shard_failover(s, |ep| ep.submit_transfers(&inputs));
+                return match res {
+                    Ok(outcomes) => {
+                        if is_elastic {
+                            self.record_local_outcomes(s, &tx_fps, &newly_written, &outcomes)?;
+                        }
+                        Ok(outcomes)
+                    }
+                    Err(e) => {
+                        if is_elastic && Self::is_deterministic_precommit_error(e.code) {
+                            self.clear_new_local_intents(s, &newly_written);
+                        }
+                        Err(e)
+                    }
+                };
+            }
+        }
+
+        // Multi-shard batch: before forbidding LINKED chains, check if this exact batch already
+        // committed (or left unresolved ALOC(Intent)s) on a prior shard before bucket migration!
+        if inputs
+            .iter()
+            .any(|l| l.flags.contains(TransferFlags::LINKED))
+        {
+            if matches!(self.strategy, ShardStrategy::VirtualBuckets { .. }) {
+                let buckets = self.buckets_for_accounts(&all_accounts);
+                let _bg = self.bucket_gate.acquire_shared(&buckets)?;
+                let mut lock_ids: Vec<TransferId> = inputs.iter().map(|l| l.id).collect();
+                lock_ids.sort_unstable();
+                let _tx_guards: Vec<_> = lock_ids.iter().map(|&tid| self.lock_tx(tid)).collect();
+
+                let mut all_committed = true;
+                let mut any_committed = false;
+                let mut cached = Vec::with_capacity(inputs.len());
+                for leg in &inputs {
+                    let fp = leg.canonical_fingerprint();
+                    let (has_2pc, prev_loc) = {
+                        let log = self.coord_log.lock().unwrap();
+                        (log.get(leg.id).is_some(), log.get_local(leg.id).copied())
+                    };
+                    if has_2pc {
+                        return Err(BankError::new(
+                            ErrorCode::IdempotencyConflict,
+                            format!("transfer {} already exists in cross-shard 2PC log", leg.id),
+                        ));
+                    }
+                    if let Some(loc) = prev_loc {
+                        if loc.fingerprint != fp {
+                            return Err(BankError::new(
+                                ErrorCode::IdempotencyConflict,
+                                format!(
+                                    "transfer {} already exists locally with different parameters",
+                                    leg.id
+                                ),
+                            ));
+                        }
+                        if loc.state == LocalTxState::Committed {
+                            cached.push(TransferOutcome::IdempotentExists {
+                                id: loc.tx_id,
+                                lsn: loc.lsn,
+                                amount: loc.amount,
+                                status: loc.status,
+                            });
+                            any_committed = true;
+                            continue;
+                        }
+                        if loc.state == LocalTxState::Intent
+                            && let Some(resolved) = self.resolve_migrated_local_intent(
+                                leg.id,
+                                fp,
+                                loc.origin_shard as usize,
+                            )?
+                        {
+                            cached.push(resolved);
+                            any_committed = true;
+                            continue;
+                        }
+                    }
+                    all_committed = false;
+                }
+                if all_committed {
+                    return Ok(cached);
+                }
+                if any_committed {
+                    return Err(BankError::new(
+                        ErrorCode::IdempotencyConflict,
+                        "LINKED batch contains transfer id(s) already committed on another shard before bucket migration",
+                    ));
+                }
+            }
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "cross-shard LINKED transfer chains are not supported; colocate accounts on the same shard or submit non-linked legs",
+            ));
+        }
+
+        let mut results = Vec::with_capacity(inputs.len());
+        for leg in inputs {
+            let leg_id = leg.id;
+            match self.submit_transfer(leg) {
+                Ok(ShardedTransferResult::Local(o)) => results.push(o),
+                Ok(ShardedTransferResult::CrossShardCommitted { tx_id, amount, .. }) => {
+                    results.push(TransferOutcome::Committed {
+                        id: tx_id,
+                        lsn: 0,
+                        amount,
+                        status: TransferStatus::Posted,
+                    });
+                }
+                Ok(ShardedTransferResult::CrossShardAborted { tx_id, reason, .. }) => {
+                    results.push(TransferOutcome::Rejected {
+                        id: tx_id,
+                        code: ErrorCode::CrossShardAborted,
+                        message: reason,
+                    });
+                }
+                Err(e) if Self::is_deterministic_precommit_error(e.code) => {
+                    results.push(TransferOutcome::Rejected {
+                        id: leg_id,
+                        code: e.code,
+                        message: e.message,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(results)
+    }
+
+    /// Admin-plane loan disbursement routed to the shard owning both `loan_account_id` and `target_account_id`.
+    /// Uses exact `TransferInput::canonical_fingerprint()` matching `CoreBankEngine::disburse_loan`.
+    pub fn disburse_loan(
+        &self,
+        transfer_id: TransferId,
+        loan_account_id: AccountId,
+        target_account_id: AccountId,
+        amount: Amount,
+        memo: FixedStr<64>,
+    ) -> BankResult<TransferOutcome> {
+        if is_transit_gl_account(loan_account_id) || is_transit_gl_account(target_account_id) {
+            return Err(BankError::new(
+                ErrorCode::ReservedSystemAccount,
+                "loan disbursement cannot touch Inter-Shard TRANSIT_GL accounts",
+            ));
+        }
+        if transfer_id == 0 || is_reserved_coord_leg_id(transfer_id) {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "transfer_id must be non-zero and outside reserved 2PC/migration coordinator namespace",
+            ));
+        }
+        let buckets = self.buckets_for_accounts(&[loan_account_id, target_account_id]);
+        let _bg = self.bucket_gate.acquire_shared(&buckets)?;
+        let s_loan = self.shard_of(loan_account_id);
+        let s_target = self.shard_of(target_account_id);
+
+        let loan_acct = self.with_shard_failover(s_loan, |ep| ep.get_account(loan_account_id))?;
+        let canonical_input = TransferInput {
+            id: transfer_id,
+            debit_account_id: loan_account_id,
+            credit_account_id: target_account_id,
+            ledger_id: loan_acct.ledger_id,
+            amount,
+            pending_id: 0,
+            timeout_secs: 0,
+            code: transfer_code::LOAN_DISBURSEMENT,
+            flags: TransferFlags::NONE,
+            memo,
+        };
+        let fp = canonical_input.canonical_fingerprint();
+
+        let _tx_guard = self.lock_tx(transfer_id);
+        let is_elastic = matches!(self.strategy, ShardStrategy::VirtualBuckets { .. });
+        let mut wrote_intent = false;
+        if is_elastic {
+            let (has_2pc, prev_loc) = {
+                let log = self.coord_log.lock().unwrap();
+                (
+                    log.get(transfer_id).is_some(),
+                    log.get_local(transfer_id).copied(),
+                )
+            };
+            if has_2pc {
+                return Err(BankError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("transfer {transfer_id} already exists in cross-shard 2PC log"),
+                ));
+            }
+            if let Some(loc) = prev_loc {
+                if loc.fingerprint != fp {
+                    return Err(BankError::new(
+                        ErrorCode::IdempotencyConflict,
+                        format!(
+                            "loan disbursement {transfer_id} already exists with different parameters"
+                        ),
+                    ));
+                }
+                if loc.state == LocalTxState::Committed {
+                    return Ok(TransferOutcome::IdempotentExists {
+                        id: loc.tx_id,
+                        lsn: loc.lsn,
+                        amount: loc.amount,
+                        status: loc.status,
+                    });
+                }
+                if loc.state == LocalTxState::Intent
+                    && (loc.origin_shard as usize != s_loan || s_loan != s_target)
+                    && let Some(resolved) = self.resolve_migrated_local_intent(
+                        transfer_id,
+                        fp,
+                        loc.origin_shard as usize,
+                    )?
+                {
+                    return Ok(resolved);
+                }
+            }
+        }
+        if s_loan != s_target {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "loan_account_id ({loan_account_id} on shard {s_loan}) and target_account_id ({target_account_id} on shard {s_target}) must reside on the same shard for atomic disbursement"
+                ),
+            ));
+        }
+        if is_elastic {
+            let mut log = self.coord_log.lock().unwrap();
+            // Only write & track a genuinely NEW `Intent`; never mark a pre-existing `Intent`
+            // from an earlier crashed attempt as newly written (prevents clearing committed tx!).
+            if log.get_local(transfer_id).is_none() {
+                log.append_local(&LocalRoutedRecord {
+                    tx_id: transfer_id,
+                    state: LocalTxState::Intent,
+                    origin_shard: s_loan as u32,
+                    fingerprint: fp,
+                    lsn: 0,
+                    amount: 0,
+                    status: TransferStatus::Pending,
+                })?;
+                wrote_intent = true;
+            }
+        }
+
+        let res = self.with_shard_failover(s_loan, |ep| {
+            ep.disburse_loan(
+                transfer_id,
+                loan_account_id,
+                target_account_id,
+                amount,
+                memo,
+            )
+        });
+        match res {
+            Ok(outcome) => {
+                if is_elastic {
+                    let newly: &[(TransferId, [u8; 16])] = if wrote_intent {
+                        &[(transfer_id, fp)]
+                    } else {
+                        &[]
+                    };
+                    self.record_local_outcomes(
+                        s_loan,
+                        &[(transfer_id, fp)],
+                        newly,
+                        std::slice::from_ref(&outcome),
+                    )?;
+                }
+                Ok(outcome)
+            }
+            Err(e) => {
+                if wrote_intent && Self::is_deterministic_precommit_error(e.code) {
+                    self.clear_new_local_intents(s_loan, &[(transfer_id, fp)]);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Client-plane loan principal & interest repayment routed to the shard owning `source_account_id`
+    /// and `loan_account_id`. Uses exact `TransferInput::canonical_fingerprint()` matching
+    /// `CoreBankEngine::repay_loan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repay_loan(
+        &self,
+        principal_tx_id: TransferId,
+        interest_tx_id: TransferId,
+        source_account_id: AccountId,
+        loan_account_id: AccountId,
+        principal_amount: Amount,
+        interest_amount: Amount,
+        memo: FixedStr<64>,
+    ) -> BankResult<Vec<TransferOutcome>> {
+        if is_transit_gl_account(source_account_id) || is_transit_gl_account(loan_account_id) {
+            return Err(BankError::new(
+                ErrorCode::ReservedSystemAccount,
+                "loan repayment cannot touch Inter-Shard TRANSIT_GL accounts",
+            ));
+        }
+        if principal_amount == 0 && interest_amount == 0 {
+            return Err(BankError::new(
+                ErrorCode::ZeroAmountTransfer,
+                "loan repayment requires non-zero principal_amount or interest_amount",
+            ));
+        }
+        if (principal_amount > 0 && principal_tx_id == 0)
+            || (interest_amount > 0 && interest_tx_id == 0)
+        {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "non-zero principal_amount/interest_amount requires a non-zero transfer id",
+            ));
+        }
+        if principal_amount > 0 && interest_amount > 0 && principal_tx_id == interest_tx_id {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "principal_transfer_id and interest_transfer_id must be distinct",
+            ));
+        }
+        if (principal_tx_id != 0 && is_reserved_coord_leg_id(principal_tx_id))
+            || (interest_tx_id != 0 && is_reserved_coord_leg_id(interest_tx_id))
+        {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "transfer id uses reserved 2PC/migration coordinator namespace",
+            ));
+        }
+
+        let buckets = self.buckets_for_accounts(&[source_account_id, loan_account_id]);
+        let _bg = self.bucket_gate.acquire_shared(&buckets)?;
+        let s_src = self.shard_of(source_account_id);
+        let s_loan = self.shard_of(loan_account_id);
+
+        let loan_acct = self.with_shard_failover(s_loan, |ep| ep.get_account(loan_account_id))?;
+        let interest_gl = if interest_amount > 0 {
+            if loan_acct.product_id == 0 {
+                return Err(BankError::new(
+                    ErrorCode::AccountNotFound,
+                    format!(
+                        "loan account {loan_account_id} has no bound loan product for interest repayment"
+                    ),
+                ));
+            }
+            let prod = self.get_product(loan_acct.product_id)?;
+            if !prod.category.is_loan_product() {
+                return Err(BankError::new(
+                    ErrorCode::ProductMismatch,
+                    format!("account {loan_account_id} product is not a LOAN product"),
+                ));
+            }
+            if prod.interest_gl_account_id == 0 {
+                return Err(BankError::new(
+                    ErrorCode::AccountNotFound,
+                    format!(
+                        "loan product {} has no interest_gl_account_id configured",
+                        prod.id
+                    ),
+                ));
+            }
+            prod.interest_gl_account_id
+        } else {
+            0
+        };
+
+        let mut tx_fps: Vec<(TransferId, [u8; 16])> = Vec::with_capacity(2);
+        if principal_amount > 0 {
+            let p_input = TransferInput {
+                id: principal_tx_id,
+                debit_account_id: source_account_id,
+                credit_account_id: loan_account_id,
+                ledger_id: loan_acct.ledger_id,
+                amount: principal_amount,
+                pending_id: 0,
+                timeout_secs: 0,
+                code: transfer_code::LOAN_REPAYMENT_PRINCIPAL,
+                flags: if interest_amount > 0 {
+                    TransferFlags::LINKED
+                } else {
+                    TransferFlags::NONE
+                },
+                memo,
+            };
+            tx_fps.push((principal_tx_id, p_input.canonical_fingerprint()));
+        }
+        if interest_amount > 0 {
+            let i_input = TransferInput {
+                id: interest_tx_id,
+                debit_account_id: source_account_id,
+                credit_account_id: interest_gl,
+                ledger_id: loan_acct.ledger_id,
+                amount: interest_amount,
+                pending_id: 0,
+                timeout_secs: 0,
+                code: transfer_code::LOAN_REPAYMENT_INTEREST,
+                flags: TransferFlags::NONE,
+                memo,
+            };
+            tx_fps.push((interest_tx_id, i_input.canonical_fingerprint()));
+        }
+
+        let mut lock_ids: Vec<TransferId> = tx_fps.iter().map(|(tid, _)| *tid).collect();
+        lock_ids.sort_unstable();
+        let _tx_guards: Vec<_> = lock_ids.iter().map(|&tid| self.lock_tx(tid)).collect();
+
+        let is_elastic = matches!(self.strategy, ShardStrategy::VirtualBuckets { .. });
+        let mut newly_written: Vec<(TransferId, [u8; 16])> = Vec::new();
+        if is_elastic {
+            let mut all_committed = true;
+            let mut cached = Vec::with_capacity(tx_fps.len());
+            let mut any_committed_elsewhere = false;
+            for &(tid, fp) in &tx_fps {
+                let (has_2pc, prev_loc) = {
+                    let log = self.coord_log.lock().unwrap();
+                    (log.get(tid).is_some(), log.get_local(tid).copied())
+                };
+                if has_2pc {
+                    return Err(BankError::new(
+                        ErrorCode::IdempotencyConflict,
+                        format!("transfer {tid} already exists in cross-shard 2PC log"),
+                    ));
+                }
+                if let Some(loc) = prev_loc {
+                    if loc.fingerprint != fp {
+                        return Err(BankError::new(
+                            ErrorCode::IdempotencyConflict,
+                            format!(
+                                "loan repayment {tid} already exists with different parameters"
+                            ),
+                        ));
+                    }
+                    if loc.state == LocalTxState::Intent
+                        && (loc.origin_shard as usize != s_src || s_src != s_loan)
+                        && let Some(resolved) =
+                            self.resolve_migrated_local_intent(tid, fp, loc.origin_shard as usize)?
+                    {
+                        cached.push(resolved);
+                        any_committed_elsewhere = true;
+                        continue;
+                    }
+                    if loc.state == LocalTxState::Committed {
+                        if loc.origin_shard as usize != s_src {
+                            any_committed_elsewhere = true;
+                        }
+                        cached.push(TransferOutcome::IdempotentExists {
+                            id: loc.tx_id,
+                            lsn: loc.lsn,
+                            amount: loc.amount,
+                            status: loc.status,
+                        });
+                        continue;
+                    }
+                }
+                all_committed = false;
+            }
+            if all_committed {
+                return Ok(cached);
+            }
+            if any_committed_elsewhere {
+                return Err(BankError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "loan repayment contains transfer id(s) already committed on another shard before bucket migration",
+                ));
+            }
+        }
+        if s_src != s_loan {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "loan repayment requires source ({source_account_id} on shard {s_src}) and loan ({loan_account_id} on shard {s_loan}) on the same shard"
+                ),
+            ));
+        }
+        if is_elastic {
+            let mut log = self.coord_log.lock().unwrap();
+            let mut new_intents = Vec::with_capacity(tx_fps.len());
+            for &(tid, fp) in &tx_fps {
+                // Only write & track genuinely NEW `Intent`s; never clear pre-existing `Intent`s.
+                if log.get_local(tid).is_none() {
+                    new_intents.push(LocalRoutedRecord {
+                        tx_id: tid,
+                        state: LocalTxState::Intent,
+                        origin_shard: s_src as u32,
+                        fingerprint: fp,
+                        lsn: 0,
+                        amount: 0,
+                        status: TransferStatus::Pending,
+                    });
+                }
+            }
+            log.append_local_batch(&new_intents)?;
+            for rec in &new_intents {
+                newly_written.push((rec.tx_id, rec.fingerprint));
+            }
+        }
+
+        let res = self.with_shard_failover(s_src, |ep| {
+            ep.repay_loan(
+                principal_tx_id,
+                interest_tx_id,
+                source_account_id,
+                loan_account_id,
+                principal_amount,
+                interest_amount,
+                memo,
+            )
+        });
+        match res {
+            Ok(outcomes) => {
+                if is_elastic {
+                    self.record_local_outcomes(s_src, &tx_fps, &newly_written, &outcomes)?;
+                }
+                Ok(outcomes)
+            }
+            Err(e) => {
+                if is_elastic && Self::is_deterministic_precommit_error(e.code) {
+                    self.clear_new_local_intents(s_src, &newly_written);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Execute a transfer across the sharded cluster:
     /// - Blocks `TRANSIT_GL`, `0xFD..`/`0xFC..` IDs, and omitted `0` account IDs
     /// - Acquires shared `BucketGate` (respecting durable migration fences, R2-P0-06)
@@ -3211,20 +4960,81 @@ impl ShardedCluster {
                 "direct client transfers touching Inter-Shard TRANSIT_GL accounts are forbidden",
             ));
         }
-        if is_reserved_coord_leg_id(input.id) {
+        if (input.flags.bits() & !TransferFlags::USER_MASK.bits()) != 0 {
             return Err(BankError::new(
-                ErrorCode::InvalidInput,
-                "transfer id uses reserved 2PC/migration coordinator namespace",
+                ErrorCode::InvalidTransferFlags,
+                format!(
+                    "transfer flags contain reserved or unknown bits: {:#x}",
+                    input.flags.bits()
+                ),
             ));
         }
-        if input.debit_account_id == 0 || input.credit_account_id == 0 {
+        if input.id == 0
+            || is_reserved_coord_leg_id(input.id)
+            || (input.pending_id != 0 && is_reserved_coord_leg_id(input.pending_id))
+        {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "transfer id must be non-zero and transfer/pending_id must be outside reserved 2PC/migration coordinator namespace",
+            ));
+        }
+
+        // Fast idempotency check BEFORE resolving `pending_id` so retries of already-committed
+        // POST_PENDING / VOID_PENDING / REVERSAL survive Hybrid CDC eviction of `pending_id`.
+        if input.debit_account_id == 0 && input.credit_account_id == 0 && input.pending_id != 0 {
+            let prev_loc = self.coord_log.lock().unwrap().get_local(input.id).copied();
+            if let Some(loc) = prev_loc
+                && loc.state == LocalTxState::Committed
+            {
+                if loc.fingerprint != input.canonical_fingerprint() {
+                    return Err(BankError::new(
+                        ErrorCode::IdempotencyConflict,
+                        format!(
+                            "transfer {} already exists locally with different parameters",
+                            input.id
+                        ),
+                    ));
+                }
+                return Ok(ShardedTransferResult::Local(
+                    TransferOutcome::IdempotentExists {
+                        id: loc.tx_id,
+                        lsn: loc.lsn,
+                        amount: loc.amount,
+                        status: loc.status,
+                    },
+                ));
+            }
+        }
+
+        // Support single-shard POST_PENDING / VOID_PENDING / REVERSAL where the caller
+        // omits debit_account_id & credit_account_id and identifies the target via pending_id.
+        let (route_debit_acct, route_credit_acct) = if input.debit_account_id == 0
+            && input.credit_account_id == 0
+            && input.pending_id != 0
+            && (input.flags.contains(TransferFlags::POST_PENDING)
+                || input.flags.contains(TransferFlags::VOID_PENDING)
+                || input.flags.contains(TransferFlags::REVERSAL))
+        {
+            let orig = self.get_transfer(input.pending_id)?;
+            if is_transit_gl_account(orig.debit_account_id)
+                || is_transit_gl_account(orig.credit_account_id)
+            {
+                return Err(BankError::new(
+                    ErrorCode::ReservedSystemAccount,
+                    "direct client operations referencing Inter-Shard TRANSIT_GL transfers are forbidden",
+                ));
+            }
+            (orig.debit_account_id, orig.credit_account_id)
+        } else if input.debit_account_id == 0 || input.credit_account_id == 0 {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
                 "routed sharded transfers require explicit non-zero debit_account_id and credit_account_id",
             ));
-        }
+        } else {
+            (input.debit_account_id, input.credit_account_id)
+        };
 
-        let buckets = self.buckets_for_accounts(&[input.debit_account_id, input.credit_account_id]);
+        let buckets = self.buckets_for_accounts(&[route_debit_acct, route_credit_acct]);
         let _bucket_guard = self.bucket_gate.acquire_shared(&buckets)?;
 
         // Serialize concurrent retries of the same `tx_id` AND check `CoordinatorLog` BEFORE
@@ -3283,8 +5093,8 @@ impl ShardedCluster {
             };
         }
 
-        let d_shard = self.shard_of(input.debit_account_id);
-        let c_shard = self.shard_of(input.credit_account_id);
+        let d_shard = self.shard_of(route_debit_acct);
+        let c_shard = self.shard_of(route_credit_acct);
 
         let fp = input.canonical_fingerprint();
         let prev_loc_opt = self.coord_log.lock().unwrap().get_local(input.id).copied();
@@ -3347,25 +5157,60 @@ impl ShardedCluster {
                                 return Ok(ShardedTransferResult::Local(outcome));
                             }
                             TransferOutcome::Rejected { code, .. } => {
-                                self.coord_log.lock().unwrap().append_local(
-                                    &LocalRoutedRecord {
-                                        tx_id: input.id,
-                                        state: LocalTxState::Rejected,
-                                        origin_shard: prev_loc.origin_shard,
-                                        fingerprint: fp,
-                                        lsn: 0,
-                                        amount: 0,
-                                        status: TransferStatus::VoidRecord,
-                                    },
-                                )?;
+                                // NEVER blindly erase a pre-existing `ALOC(Intent)` on rejection!
+                                // Probe `origin` read-only so real committed transfers (e.g.
+                                // `IdempotencyConflict` / `AccountMigrated`) are promoted to
+                                // `Committed` rather than deleted.
+                                self.reconcile_rejected_local_intent(origin, input.id, fp)?;
                                 if *code != ErrorCode::AccountMigrated {
                                     return Ok(ShardedTransferResult::Local(outcome));
+                                }
+                                let after_opt =
+                                    self.coord_log.lock().unwrap().get_local(input.id).copied();
+                                if let Some(after) = after_opt {
+                                    if after.state == LocalTxState::Committed {
+                                        if after.fingerprint != fp {
+                                            return Err(BankError::new(
+                                                ErrorCode::IdempotencyConflict,
+                                                format!(
+                                                    "transfer {} already committed on origin shard {origin} with different parameters",
+                                                    input.id
+                                                ),
+                                            ));
+                                        }
+                                        return Ok(ShardedTransferResult::Local(
+                                            TransferOutcome::IdempotentExists {
+                                                id: after.tx_id,
+                                                lsn: after.lsn,
+                                                amount: after.amount,
+                                                status: after.status,
+                                            },
+                                        ));
+                                    }
+                                    return Err(BankError::new(
+                                        ErrorCode::ShardUnavailable,
+                                        format!(
+                                            "cannot safely confirm prior local intent {} on origin shard {origin} after AccountMigrated",
+                                            input.id
+                                        ),
+                                    ));
                                 }
                             }
                         }
                     } else {
                         match self.with_shard_failover(origin, |ep| ep.get_transfer(input.id)) {
                             Ok(tx) => {
+                                self.coord_log.lock().unwrap().append_local(
+                                    &LocalRoutedRecord {
+                                        tx_id: tx.id,
+                                        state: LocalTxState::Committed,
+                                        origin_shard: prev_loc.origin_shard,
+                                        fingerprint: tx.canonical_fingerprint(),
+                                        lsn: tx.lsn,
+                                        amount: tx.amount,
+                                        status: tx.status,
+                                    },
+                                )?;
                                 if !tx.matches_input(&input) {
                                     return Err(BankError::new(
                                         ErrorCode::IdempotencyConflict,
@@ -3375,17 +5220,6 @@ impl ShardedCluster {
                                         ),
                                     ));
                                 }
-                                self.coord_log.lock().unwrap().append_local(
-                                    &LocalRoutedRecord {
-                                        tx_id: tx.id,
-                                        state: LocalTxState::Committed,
-                                        origin_shard: prev_loc.origin_shard,
-                                        fingerprint: fp,
-                                        lsn: tx.lsn,
-                                        amount: tx.amount,
-                                        status: tx.status,
-                                    },
-                                )?;
                                 return Ok(ShardedTransferResult::Local(
                                     TransferOutcome::IdempotentExists {
                                         id: tx.id,
@@ -3477,19 +5311,28 @@ impl ShardedCluster {
                                 status: *status,
                             })?;
                     }
-                    TransferOutcome::Rejected { .. } => {
-                        self.coord_log
-                            .lock()
-                            .unwrap()
-                            .append_local(&LocalRoutedRecord {
-                                tx_id: input.id,
-                                state: LocalTxState::Rejected,
-                                origin_shard: d_shard as u32,
-                                fingerprint: fp,
-                                lsn: 0,
-                                amount: 0,
-                                status: TransferStatus::VoidRecord,
-                            })?;
+                    TransferOutcome::Rejected { code, .. } => {
+                        if matches!(
+                            code,
+                            ErrorCode::IdempotencyConflict
+                                | ErrorCode::IdempotencyWindowExpired
+                                | ErrorCode::AccountMigrated
+                        ) {
+                            self.reconcile_rejected_local_intent(d_shard, input.id, fp)?;
+                        } else {
+                            self.coord_log
+                                .lock()
+                                .unwrap()
+                                .append_local(&LocalRoutedRecord {
+                                    tx_id: input.id,
+                                    state: LocalTxState::Rejected,
+                                    origin_shard: d_shard as u32,
+                                    fingerprint: fp,
+                                    lsn: 0,
+                                    amount: 0,
+                                    status: TransferStatus::VoidRecord,
+                                })?;
+                        }
                     }
                 }
             }
@@ -3673,7 +5516,8 @@ impl ShardedCluster {
             }
             let origin = latest.origin_shard as usize;
             if let Ok(tx) = self.with_shard_failover(origin, |ep| ep.get_transfer(latest.tx_id)) {
-                if tx.canonical_fingerprint() == latest.fingerprint {
+                let actual_fp = tx.canonical_fingerprint();
+                if actual_fp == latest.fingerprint {
                     self.coord_log
                         .lock()
                         .unwrap()
@@ -3681,7 +5525,7 @@ impl ShardedCluster {
                             tx_id: tx.id,
                             state: LocalTxState::Committed,
                             origin_shard: latest.origin_shard,
-                            fingerprint: latest.fingerprint,
+                            fingerprint: actual_fp,
                             lsn: tx.lsn,
                             amount: tx.amount,
                             status: tx.status,
@@ -3689,19 +5533,23 @@ impl ShardedCluster {
                     committed += 1;
                 } else {
                     // Existing transfer on origin shard has a DIFFERENT fingerprint than this
-                    // stale Intent -> clear as Rejected so retries properly report IdempotencyConflict!
+                    // stale/conflicting Intent: do NOT count the conflicting Intent as committed
+                    // (`aborted += 1`, keeping `committed` unchanged), AND preserve the shard's
+                    // REAL committed transfer fingerprint in `CoordinatorLog` so subsequent bucket
+                    // migrations NEVER lose idempotency/conflict enforcement for `tx.id`!
                     self.coord_log
                         .lock()
                         .unwrap()
                         .append_local(&LocalRoutedRecord {
-                            tx_id: latest.tx_id,
-                            state: LocalTxState::Rejected,
+                            tx_id: tx.id,
+                            state: LocalTxState::Committed,
                             origin_shard: latest.origin_shard,
-                            fingerprint: latest.fingerprint,
-                            lsn: 0,
-                            amount: 0,
-                            status: TransferStatus::VoidRecord,
+                            fingerprint: actual_fp,
+                            lsn: tx.lsn,
+                            amount: tx.amount,
+                            status: tx.status,
                         })?;
+                    aborted += 1;
                 }
             }
         }

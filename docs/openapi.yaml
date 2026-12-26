@@ -1,0 +1,2193 @@
+openapi: 3.1.0
+info:
+  title: Anvil Core Banking HTTP/1.1 API
+  version: 0.1.0
+  summary: Pure-Rust Retail Core Banking Engine & Elastic Sharding Cluster Gateway API
+  description: |
+    Complete OpenAPI 3.1 specification covering both **Anvil Single-Node / Shard**
+    (`anvil-server`, 29 endpoints) and **Anvil Cluster Gateway** (`anvil-router`,
+    26 endpoints — full client & retail banking parity plus cluster admin).
+
+    - **Exact Monetary Units**: All balances and transfer amounts use integer minor
+      units (never floating point). Responses serialize `u128`/`i128` as canonical
+      decimal strings; requests accept either JSON integers or canonical decimal strings.
+    - **RBAC Security Planes**: `Public` (`GET /health`), `Client` (`Bearer ANVIL_API_TOKEN`
+      on `--http-addr`), and `Admin` (`Bearer ANVIL_ADMIN_TOKEN` on `--admin-http-addr`).
+    - **Shared Paths**: Twenty operations are served by both `anvil-server` and
+      `anvil-router`; where server and router payloads differ (`GET /health`,
+      `GET /metrics`, `POST /v1/ledgers`, `POST /v1/customers`, `POST /v1/products`,
+      `POST`/`GET`/`PATCH /v1/accounts`, `POST /v1/transfers`, `GET /v1/trial-balance`),
+      response schemas use mutually exclusive `oneOf` variants.
+  license:
+    name: MIT OR Apache-2.0
+    url: https://github.com/harismawan/anvil/blob/main/LICENSE
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: Client HTTP/1.1 plane (`anvil-server` or `anvil-router`)
+  - url: http://127.0.0.1:9090
+    description: Isolated Admin HTTP/1.1 plane (`--admin-http-addr`)
+
+tags:
+  - name: Health & Metrics
+    description: Liveness, readiness, and engine telemetry
+  - name: Ledgers
+    description: Isolated multi-currency ledger registration
+  - name: Customers
+    description: Customer Information File (CIF) and KYC tier controls
+  - name: Products
+    description: Retail banking product catalog (interest, fees, limits)
+  - name: Accounts
+    description: Double-entry accounts and cryptographic statements
+  - name: Transfers
+    description: Atomic single, batch, linked, two-phase pending, reversal, and 2PC transfers
+  - name: Loans
+    description: Loan disbursement, repayment, and amortization schedules
+  - name: Accounting & EOD
+    description: Trial balance, End-of-Day processing, snapshots, and integrity audits
+  - name: Shard Admin
+    description: Single-node ColdStore, WAL pruning, CDC watermark, and HA replication ops (`anvil-server` admin plane)
+  - name: Cluster Admin
+    description: Multi-shard topology, dynamic scaling, online bucket migration, failover, and 2PC recovery (`anvil-router` admin plane)
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      tags: [Health & Metrics]
+      summary: Liveness and readiness check (`anvil-server` & `anvil-router`)
+      security: []
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ServerHealthResponse'
+                  - $ref: '#/components/schemas/RouterHealthResponse'
+        '503':
+          description: WAL durability poisoned on `anvil-server` (`wal_poisoned = true`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerHealthResponse'
+
+  /metrics:
+    get:
+      operationId: getMetrics
+      tags: [Health & Metrics]
+      summary: Engine or aggregated cluster telemetry (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Current single-node or aggregated multi-shard telemetry snapshot
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/EngineMetrics'
+                  - $ref: '#/components/schemas/RouterMetrics'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/ledgers:
+    post:
+      operationId: registerLedger
+      tags: [Ledgers]
+      summary: Register a currency ledger (`anvil-server` & `anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterLedgerRequest'
+      responses:
+        '201':
+          description: Ledger registered
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ServerRegisterLedgerResponse'
+                  - $ref: '#/components/schemas/RouterRegisterLedgerResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+    get:
+      operationId: listLedgers
+      tags: [Ledgers]
+      summary: List all registered currency ledgers (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Registered ledgers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ledgers]
+                properties:
+                  ledgers:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/LedgerInfo'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/customers:
+    post:
+      operationId: createCustomer
+      tags: [Customers]
+      summary: Create a CIF customer (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCustomerRequest'
+      responses:
+        '201':
+          description: Customer created
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Customer'
+                  - $ref: '#/components/schemas/RouterCustomer'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/customers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/U128IdPath'
+    get:
+      operationId: getCustomer
+      tags: [Customers]
+      summary: Fetch a CIF customer by ID (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Customer details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+    patch:
+      operationId: updateCustomer
+      tags: [Customers]
+      summary: Update customer status, KYC tier, or daily debit limit (`anvil-server` & `anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCustomerRequest'
+      responses:
+        '200':
+          description: Updated customer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/products:
+    post:
+      operationId: createProduct
+      tags: [Products]
+      summary: Create a retail banking product (`anvil-server` & `anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProductRequest'
+      responses:
+        '201':
+          description: Product created
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Product'
+                  - $ref: '#/components/schemas/RouterProduct'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+    get:
+      operationId: listProducts
+      tags: [Products]
+      summary: List all retail banking products (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Product catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [products]
+                properties:
+                  products:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Product'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/products/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Product ID (`u32`)
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 4294967295
+    get:
+      operationId: getProduct
+      tags: [Products]
+      summary: Fetch a product by ID (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Product details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/accounts:
+    post:
+      operationId: createAccount
+      tags: [Accounts]
+      summary: Create an account (`anvil-server` & `anvil-router`)
+      description: |
+        Unprivileged `Client` callers are restricted to `LIABILITY` deposit accounts
+        with `DEBITS_MUST_NOT_EXCEED_CREDITS` and no system-reserved flags. `ASSET`,
+        `EQUITY`, `REVENUE`, `EXPENSE`, system GLs, and `anvil-router`'s explicit
+        `shard_id` placement require an `Admin` caller on `--admin-http-addr`.
+        `account_type` is optional on both `anvil-server` and `anvil-router`
+        (defaults from `product_id`, else `LIABILITY` for Client / `ASSET` for Admin).
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAccountRequest'
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Account'
+                  - $ref: '#/components/schemas/RouterAccount'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/accounts/{id}:
+    parameters:
+      - $ref: '#/components/parameters/U128IdPath'
+    get:
+      operationId: getAccount
+      tags: [Accounts]
+      summary: Fetch an account by ID (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Account balances and metadata
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Account'
+                  - $ref: '#/components/schemas/RouterAccount'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+    patch:
+      operationId: updateAccount
+      tags: [Accounts]
+      summary: Update account flags or limits (`anvil-server` & `anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateAccountRequest'
+      responses:
+        '200':
+          description: Updated account
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Account'
+                  - $ref: '#/components/schemas/RouterAccount'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/accounts/{id}/statement:
+    parameters:
+      - $ref: '#/components/parameters/U128IdPath'
+      - name: from
+        in: query
+        required: false
+        description: Inclusive lower bound UNIX timestamp in nanoseconds (default `0`)
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: to
+        in: query
+        required: false
+        description: Inclusive upper bound UNIX timestamp in nanoseconds (default `u64::MAX`)
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+    get:
+      operationId: getAccountStatement
+      tags: [Accounts]
+      summary: Fetch tamper-evident account statement (`anvil-server` & `anvil-router`)
+      description: |
+        Returns chronological entries with running balances and a SHA-256 tamper-evident
+        digest. On `anvil-router`, routes to the owning shard (Hot RAM + Cold SSTables)
+        or executes a cross-migration RYOW Hybrid Statement when `--pg-dsn` / `ANVIL_PG_DSN`
+        is configured.
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Account statement sealed with SHA-256 digest
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountStatement'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '410':
+          description: Historical transfers evicted in `hybrid-cdc` mode without PostgreSQL RYOW configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /v1/transfers:
+    post:
+      operationId: submitTransfers
+      tags: [Transfers]
+      summary: Submit single, fee-assessed, batch, or cross-shard 2PC transfer (`anvil-server` & `anvil-router`)
+      description: |
+        Both `anvil-server` and `anvil-router` accept a single `TransferInput`
+        (supporting `flags` bitmask and boolean convenience flags), a single transfer
+        with `apply_product_fee: true` + `fee_transfer_id`, or a batch
+        `{ "transfers": [...] }` of up to 8,192 legs.
+        On `anvil-router`, single transfers return `RouterTransferResponse` (`mode`:
+        `"local"`, `"cross_shard_committed"`, or `"cross_shard_aborted"`); fee-assessed
+        and batch requests return `TransferOutcomesResponse` (atomic `LINKED` chains
+        are supported when all legs reside on the same shard and rejected with `400`
+        if a `LINKED` chain spans multiple shards).
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/SingleTransferRequest'
+                - $ref: '#/components/schemas/TransferWithFeeRequest'
+                - $ref: '#/components/schemas/TransferBatchRequest'
+      responses:
+        '200':
+          description: Transfer execution result(s)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/TransferOutcomesResponse'
+                  - $ref: '#/components/schemas/RouterTransferResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/transfers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/U128IdPath'
+    get:
+      operationId: getTransfer
+      tags: [Transfers]
+      summary: Fetch a committed transfer by ID (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Transfer record (from CoordinatorLog 2PC, Hot RAM, Cold SSTables, or optional PostgreSQL archive)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '410':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/loans/disburse:
+    post:
+      operationId: disburseLoan
+      tags: [Loans]
+      summary: Disburse a loan from a Loan account to a customer account (`anvil-server` & `anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoanDisburseRequest'
+      responses:
+        '200':
+          description: Disbursement transfer outcome
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferOutcomesResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/loans/repay:
+    post:
+      operationId: repayLoan
+      tags: [Loans]
+      summary: Repay loan principal and/or interest (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoanRepayRequest'
+      responses:
+        '200':
+          description: Repayment transfer outcome(s)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferOutcomesResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/loans/schedule:
+    post:
+      operationId: computeLoanSchedule
+      tags: [Loans]
+      summary: Compute exact declining-balance loan amortization schedule (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoanScheduleRequest'
+      responses:
+        '200':
+          description: Computed amortization schedule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoanAmortizationSchedule'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/trial-balance:
+    get:
+      operationId: getTrialBalance
+      tags: [Accounting & EOD]
+      summary: Compute single-node or consolidated multi-shard trial balance (`anvil-server` & `anvil-router`)
+      security:
+        - ClientBearerAuth: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Double-entry trial balance report
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/TrialBalanceReport'
+                  - $ref: '#/components/schemas/ConsolidatedTrialBalanceReport'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/eod:
+    post:
+      operationId: runEod
+      tags: [Accounting & EOD]
+      summary: Execute End-of-Day interest accrual, capitalization, fees, hold expiry, and snapshot (`anvil-server`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EodRequest'
+      responses:
+        '200':
+          description: End-of-Day execution report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EodReport'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/snapshots:
+    post:
+      operationId: createSnapshot
+      tags: [Accounting & EOD]
+      summary: Create an atomic CRC32C + SHA-256 verified binary snapshot (`anvil-server`, Admin)
+      security:
+        - AdminBearerAuth: []
+      responses:
+        '201':
+          description: Snapshot written durably to disk
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot_path]
+                properties:
+                  snapshot_path:
+                    type: string
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/integrity:
+    get:
+      operationId: verifyIntegrity
+      tags: [Accounting & EOD]
+      summary: Run full ledger, journal, pending-hold, and trial-balance integrity audit (`anvil-server`, Admin)
+      security:
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Integrity audit report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntegrityReport'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/spill:
+    post:
+      operationId: spillColdStorage
+      tags: [Shard Admin]
+      summary: Spill settled hot transfers to immutable Cold SSTables (`anvil-server`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                retain_recent:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  default: 0
+      responses:
+        '200':
+          description: Cold spill result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [spilled_transfers]
+                properties:
+                  spilled_transfers:
+                    type: integer
+                    format: int64
+                    minimum: 0
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/compact:
+    post:
+      operationId: compactColdStorage
+      tags: [Shard Admin]
+      summary: Run two-phase streaming k-way Cold SSTable compaction (`anvil-server`, Admin)
+      security:
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Compaction outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [compacted]
+                properties:
+                  compacted:
+                    type: boolean
+                  new_table_id:
+                    type: integer
+                    format: int64
+                    minimum: 0
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/prune-wal:
+    post:
+      operationId: pruneWal
+      tags: [Shard Admin]
+      summary: Prune sealed WAL segments safely below snapshot and CDC watermarks (`anvil-server`, Admin)
+      security:
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: WAL pruning result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pruned_segments]
+                properties:
+                  pruned_segments:
+                    type: integer
+                    format: int64
+                    minimum: 0
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/cdc-ack:
+    post:
+      operationId: ackCdcLsn
+      tags: [Shard Admin]
+      summary: Advance durable PostgreSQL CDC watermark and evict synced hot transfers (`anvil-server`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                lsn:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  default: 0
+      responses:
+        '200':
+          description: Updated CDC watermark and eviction count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cdc_acked_lsn, evicted_hot_transfers]
+                properties:
+                  cdc_acked_lsn:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  evicted_hot_transfers:
+                    type: integer
+                    format: int64
+                    minimum: 0
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/promote:
+    post:
+      operationId: promoteToPrimary
+      tags: [Shard Admin]
+      summary: Promote a Follower node to Primary under a fenced monotonic term (`anvil-server`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                term:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  default: 0
+      responses:
+        '200':
+          description: Node promoted to Primary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [role, term]
+                properties:
+                  role:
+                    type: string
+                    const: PRIMARY
+                  term:
+                    type: integer
+                    format: int64
+                    minimum: 0
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/cluster/replicas:
+    get:
+      operationId: getClusterReplicas
+      tags: [Shard Admin]
+      summary: Inspect HA role, fencing term, and follower replication lag (`anvil-server`, Admin)
+      security:
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Replication progress across connected followers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterReplicasResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/cluster/topology:
+    get:
+      operationId: getClusterTopology
+      tags: [Cluster Admin]
+      summary: Inspect multi-shard topology, virtual-bucket counts, and active primaries (`anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Current cluster topology snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterTopologyResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/shards:
+    post:
+      operationId: addShard
+      tags: [Cluster Admin]
+      summary: Dynamically register and bootstrap a new HA shard group (`anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [addr]
+                  additionalProperties: false
+                  properties:
+                    addr:
+                      type: string
+                      description: Single shard Binary TCP endpoint (`host:port`)
+                - type: object
+                  required: [replicas]
+                  additionalProperties: false
+                  properties:
+                    replicas:
+                      type: array
+                      minItems: 1
+                      items:
+                        type: string
+                      description: HA replica Binary TCP endpoints (`["primary:7000", "follower:7000"]`)
+      responses:
+        '201':
+          description: Shard added and bootstrapped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [shard_id, shard_count, epoch]
+                properties:
+                  shard_id:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  shard_count:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  epoch:
+                    type: integer
+                    format: int64
+                    minimum: 0
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/rebalance:
+    post:
+      operationId: rebalanceCluster
+      tags: [Cluster Admin]
+      summary: Execute zero-downtime online virtual-bucket rebalance across shards (`anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Rebalance execution report
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - moved_buckets
+                  - migrated_accounts
+                  - total_balance_moved
+                  - epoch
+                  - per_shard_bucket_counts
+                properties:
+                  moved_buckets:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  migrated_accounts:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  total_balance_moved:
+                    $ref: '#/components/schemas/U128String'
+                  epoch:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  per_shard_bucket_counts:
+                    type: array
+                    items:
+                      type: integer
+                      format: int64
+                      minimum: 0
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/migrate-bucket:
+    post:
+      operationId: migrateBucket
+      tags: [Cluster Admin]
+      summary: Migrate a single virtual bucket to a target shard online (`anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bucket, target_shard]
+              properties:
+                bucket:
+                  type: integer
+                  minimum: 0
+                  maximum: 65535
+                target_shard:
+                  type: integer
+                  format: int64
+                  minimum: 0
+      responses:
+        '200':
+          description: Bucket migration report
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - bucket
+                  - source_shard
+                  - target_shard
+                  - migrated_accounts
+                  - total_balance_moved
+                  - epoch
+                properties:
+                  bucket:
+                    type: integer
+                    minimum: 0
+                  source_shard:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  target_shard:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  migrated_accounts:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  total_balance_moved:
+                    $ref: '#/components/schemas/U128String'
+                  epoch:
+                    type: integer
+                    format: int64
+                    minimum: 0
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/failover:
+    post:
+      operationId: failoverShard
+      tags: [Cluster Admin]
+      summary: Check or force HA Primary-to-Follower failover for a shard (`anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shard_id]
+              properties:
+                shard_id:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                force:
+                  type: boolean
+                  default: false
+      responses:
+        '200':
+          description: Failover check or promotion result
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required:
+                      - changed
+                      - shard_id
+                      - old_primary_idx
+                      - new_primary_idx
+                      - new_term
+                      - promoted_lsn
+                      - epoch
+                    properties:
+                      changed:
+                        type: boolean
+                        const: true
+                      shard_id:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      old_primary_idx:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      new_primary_idx:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      new_term:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      promoted_lsn:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      epoch:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                  - type: object
+                    required: [changed, shard_id]
+                    properties:
+                      changed:
+                        type: boolean
+                        const: false
+                      shard_id:
+                        type: integer
+                        format: int64
+                        minimum: 0
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/admin/recover-2pc:
+    post:
+      operationId: recover2pc
+      tags: [Cluster Admin]
+      summary: Run crash recovery for pending cross-shard 2PC and bucket migrations (`anvil-router`, Admin)
+      security:
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Recovery summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [committed_recovered, aborted_recovered, migration_recovered]
+                properties:
+                  committed_recovered:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  aborted_recovered:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  migration_recovered:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+
+components:
+  securitySchemes:
+    ClientBearerAuth:
+      type: http
+      scheme: bearer
+      description: Client-plane Bearer token (`ANVIL_API_TOKEN`)
+    AdminBearerAuth:
+      type: http
+      scheme: bearer
+      description: Isolated Admin-plane Bearer token (`ANVIL_ADMIN_TOKEN`)
+
+  parameters:
+    U128IdPath:
+      name: id
+      in: path
+      required: true
+      description: Unsigned 128-bit identifier (`u128` decimal string)
+      schema:
+        $ref: '#/components/schemas/U128String'
+
+  responses:
+    ErrorResponse:
+      description: Machine-readable Anvil error payload
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+  schemas:
+    U128Input:
+      description: Exact unsigned 128-bit integer (JSON integer or canonical ASCII decimal string without leading zeros)
+      oneOf:
+        - type: integer
+          minimum: 0
+        - type: string
+          pattern: '^(0|[1-9][0-9]*)$'
+
+    U128String:
+      type: string
+      pattern: '^(0|[1-9][0-9]*)$'
+      description: Exact unsigned 128-bit integer encoded as a decimal string
+
+    I128String:
+      type: string
+      pattern: '^-?(0|[1-9][0-9]*)$'
+      description: Exact signed 128-bit integer encoded as a decimal string
+
+    ErrorEnvelope:
+      oneOf:
+        - type: object
+          title: ServerError
+          required: [error_code, error, message]
+          additionalProperties: false
+          properties:
+            error_code:
+              type: integer
+              minimum: 1000
+              maximum: 1899
+            error:
+              type: string
+            message:
+              type: string
+        - type: object
+          title: RouterError
+          required: [error]
+          additionalProperties: false
+          properties:
+            error:
+              type: object
+              required: [code, message]
+              additionalProperties: false
+              properties:
+                code:
+                  type: integer
+                  minimum: 1000
+                  maximum: 1899
+                message:
+                  type: string
+
+    CustomerType:
+      type: string
+      enum: [INDIVIDUAL, CORPORATE, INTERNAL_BANK]
+
+    KycTier:
+      type: string
+      enum: [UNVERIFIED, BASIC, FULL, ENHANCED]
+
+    CustomerStatus:
+      type: string
+      enum: [ACTIVE, FROZEN, CLOSED]
+
+    ProductCategory:
+      type: string
+      enum: [SAVINGS, CHECKING, TIME_DEPOSIT, LOAN, INTERNAL_GL]
+
+    ProductStatus:
+      type: string
+      enum: [ACTIVE, DEPRECATED, CLOSED]
+
+    DayCountConvention:
+      type: string
+      enum: [ACT_365, ACT_360, ACT_366]
+
+    AccountType:
+      type: string
+      enum: [ASSET, LIABILITY, EQUITY, REVENUE, EXPENSE]
+
+    TransferStatus:
+      type: string
+      enum: [POSTED, PENDING, PENDING_POSTED, PENDING_VOIDED, REVERSED, VOID_RECORD]
+
+    ServerHealthResponse:
+      type: object
+      required: [status, wal_poisoned, last_lsn, head_hash]
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum: [ok, unhealthy]
+        wal_poisoned:
+          type: boolean
+        last_lsn:
+          type: integer
+          format: int64
+          minimum: 0
+        head_hash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+
+    RouterHealthResponse:
+      type: object
+      required: [status, service, epoch, shard_count, strategy]
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          const: ok
+        service:
+          type: string
+          const: anvil-router
+        epoch:
+          type: integer
+          format: int64
+          minimum: 0
+        shard_count:
+          type: integer
+          format: int64
+          minimum: 0
+        strategy:
+          type: string
+          enum: [modulo, hash, virtual_buckets]
+
+    EngineMetrics:
+      type: object
+      additionalProperties: false
+      required:
+        - last_lsn
+        - head_hash
+        - role
+        - term
+        - ledger_count
+        - customer_count
+        - product_count
+        - account_count
+        - transfer_count
+        - hot_transfer_count
+        - cold_transfer_count
+        - cold_table_count
+        - cold_index_memory_bytes
+        - cdc_acked_lsn
+        - evicted_through_lsn
+        - evicted_transfer_count
+        - open_pending_count
+        - wal_batches_committed
+        - group_commits_merged
+        - snapshots_created
+      properties:
+        last_lsn: { type: integer, format: int64, minimum: 0 }
+        head_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        role: { type: string, enum: [PRIMARY, FOLLOWER] }
+        term: { type: integer, format: int64, minimum: 0 }
+        ledger_count: { type: integer, format: int64, minimum: 0 }
+        customer_count: { type: integer, format: int64, minimum: 0 }
+        product_count: { type: integer, format: int64, minimum: 0 }
+        account_count: { type: integer, format: int64, minimum: 0 }
+        transfer_count: { type: integer, format: int64, minimum: 0 }
+        hot_transfer_count: { type: integer, format: int64, minimum: 0 }
+        cold_transfer_count: { type: integer, format: int64, minimum: 0 }
+        cold_table_count: { type: integer, format: int64, minimum: 0 }
+        cold_index_memory_bytes: { type: integer, format: int64, minimum: 0 }
+        cdc_acked_lsn: { type: integer, format: int64, minimum: 0 }
+        evicted_through_lsn: { type: integer, format: int64, minimum: 0 }
+        evicted_transfer_count: { type: integer, format: int64, minimum: 0 }
+        open_pending_count: { type: integer, format: int64, minimum: 0 }
+        wal_batches_committed: { type: integer, format: int64, minimum: 0 }
+        group_commits_merged: { type: integer, format: int64, minimum: 0 }
+        snapshots_created: { type: integer, format: int64, minimum: 0 }
+
+    RouterMetrics:
+      type: object
+      additionalProperties: false
+      required:
+        - service
+        - epoch
+        - shard_count
+        - strategy
+        - ledger_count
+        - customer_count
+        - product_count
+        - total_accounts
+        - total_transfers
+        - total_hot_transfers
+        - total_cold_transfers
+        - total_evicted_transfers
+        - total_open_pending
+        - shards
+      properties:
+        service: { type: string, const: anvil-router }
+        epoch: { type: integer, format: int64, minimum: 0 }
+        shard_count: { type: integer, format: int64, minimum: 1 }
+        strategy: { type: string, enum: [modulo, hash, virtual_buckets] }
+        ledger_count: { type: integer, format: int64, minimum: 0 }
+        customer_count: { type: integer, format: int64, minimum: 0 }
+        product_count: { type: integer, format: int64, minimum: 0 }
+        total_accounts: { type: integer, format: int64, minimum: 0 }
+        total_transfers: { type: integer, format: int64, minimum: 0 }
+        total_hot_transfers: { type: integer, format: int64, minimum: 0 }
+        total_cold_transfers: { type: integer, format: int64, minimum: 0 }
+        total_evicted_transfers: { type: integer, format: int64, minimum: 0 }
+        total_open_pending: { type: integer, format: int64, minimum: 0 }
+        shards:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - shard_id
+              - last_lsn
+              - head_hash
+              - role
+              - term
+              - account_count
+              - transfer_count
+              - hot_transfer_count
+              - cold_transfer_count
+              - evicted_transfer_count
+              - open_pending_count
+            properties:
+              shard_id: { type: integer, format: int64, minimum: 0 }
+              last_lsn: { type: integer, format: int64, minimum: 0 }
+              head_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+              role: { type: string, enum: [PRIMARY, FOLLOWER] }
+              term: { type: integer, format: int64, minimum: 0 }
+              account_count: { type: integer, format: int64, minimum: 0 }
+              transfer_count: { type: integer, format: int64, minimum: 0 }
+              hot_transfer_count: { type: integer, format: int64, minimum: 0 }
+              cold_transfer_count: { type: integer, format: int64, minimum: 0 }
+              evicted_transfer_count: { type: integer, format: int64, minimum: 0 }
+              open_pending_count: { type: integer, format: int64, minimum: 0 }
+
+    RegisterLedgerRequest:
+      type: object
+      required: [ledger_id, currency]
+      properties:
+        ledger_id:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          examples: [IDR]
+          description: Built-in codes are `IDR`, `USD`, `EUR`, `SGD`, `JPY`, `GBP`; custom 3-letter codes are accepted when `numeric` is provided
+        numeric:
+          type: integer
+          minimum: 0
+          maximum: 65535
+          description: Optional custom ISO-4217 numeric code
+        decimals:
+          type: integer
+          minimum: 0
+          maximum: 8
+          default: 2
+          description: Optional currency minor-unit decimals (`0..=8`) when `numeric` is set
+
+    ServerRegisterLedgerResponse:
+      type: object
+      required: [ledger_id, currency, decimals]
+      additionalProperties: false
+      properties:
+        ledger_id: { type: integer, minimum: 1 }
+        currency: { type: string }
+        decimals: { type: integer, minimum: 0 }
+
+    RouterRegisterLedgerResponse:
+      type: object
+      required: [ledger_id, currency, shards_provisioned]
+      additionalProperties: false
+      properties:
+        ledger_id: { type: integer, minimum: 1 }
+        currency: { type: string }
+        shards_provisioned: { type: integer, format: int64, minimum: 1 }
+
+    LedgerInfo:
+      type: object
+      required: [ledger_id, currency, numeric, decimals]
+      properties:
+        ledger_id: { type: integer, minimum: 1 }
+        currency: { type: string }
+        numeric: { type: integer, minimum: 0 }
+        decimals: { type: integer, minimum: 0 }
+
+    CreateCustomerRequest:
+      type: object
+      required: [id, name]
+      properties:
+        id: { $ref: '#/components/schemas/U128Input' }
+        name: { type: string, minLength: 1, maxLength: 96 }
+        customer_type: { $ref: '#/components/schemas/CustomerType', default: INDIVIDUAL }
+        kyc_tier: { $ref: '#/components/schemas/KycTier' }
+        external_ref: { type: string, maxLength: 48, default: '' }
+        daily_debit_limit: { $ref: '#/components/schemas/U128Input' }
+
+    UpdateCustomerRequest:
+      type: object
+      properties:
+        status: { $ref: '#/components/schemas/CustomerStatus' }
+        kyc_tier: { $ref: '#/components/schemas/KycTier' }
+        daily_debit_limit: { $ref: '#/components/schemas/U128Input' }
+
+    Customer:
+      type: object
+      required:
+        - id
+        - customer_type
+        - kyc_tier
+        - status
+        - name
+        - external_ref
+        - daily_debit_limit
+        - created_at_ns
+        - updated_at_ns
+      additionalProperties: false
+      properties:
+        id: { $ref: '#/components/schemas/U128String' }
+        customer_type: { $ref: '#/components/schemas/CustomerType' }
+        kyc_tier: { $ref: '#/components/schemas/KycTier' }
+        status: { $ref: '#/components/schemas/CustomerStatus' }
+        name: { type: string }
+        external_ref: { type: string }
+        daily_debit_limit: { $ref: '#/components/schemas/U128String' }
+        created_at_ns: { type: integer, format: int64, minimum: 0 }
+        updated_at_ns: { type: integer, format: int64, minimum: 0 }
+
+    RouterCustomer:
+      type: object
+      required: [id, name, status, daily_debit_limit]
+      additionalProperties: false
+      properties:
+        id: { $ref: '#/components/schemas/U128String' }
+        name: { type: string }
+        status: { $ref: '#/components/schemas/CustomerStatus' }
+        daily_debit_limit: { $ref: '#/components/schemas/U128String' }
+
+    CreateProductRequest:
+      type: object
+      required: [id, code, name, category, ledger_id]
+      properties:
+        id: { type: integer, minimum: 1, maximum: 4294967295 }
+        code: { type: string, minLength: 1, maxLength: 24 }
+        name: { type: string, minLength: 1, maxLength: 64 }
+        category: { $ref: '#/components/schemas/ProductCategory' }
+        ledger_id: { type: integer, minimum: 1, maximum: 4294967295 }
+        annual_interest_rate_ppm: { type: integer, minimum: 0, maximum: 1000000, default: 0 }
+        day_count: { $ref: '#/components/schemas/DayCountConvention', default: ACT_365 }
+        min_balance_for_interest: { $ref: '#/components/schemas/U128Input' }
+        monthly_maintenance_fee: { $ref: '#/components/schemas/U128Input' }
+        transfer_fee_flat: { $ref: '#/components/schemas/U128Input' }
+        transfer_fee_bps: { type: integer, minimum: 0, maximum: 10000, default: 0 }
+        transfer_fee_min: { $ref: '#/components/schemas/U128Input' }
+        transfer_fee_max: { $ref: '#/components/schemas/U128Input' }
+        default_overdraft_limit: { $ref: '#/components/schemas/U128Input' }
+        min_balance: { $ref: '#/components/schemas/U128Input' }
+        max_single_debit: { $ref: '#/components/schemas/U128Input' }
+        interest_gl_account_id: { $ref: '#/components/schemas/U128Input' }
+        fee_income_gl_account_id: { $ref: '#/components/schemas/U128Input' }
+
+    Product:
+      type: object
+      required:
+        - id
+        - code
+        - name
+        - category
+        - ledger_id
+        - status
+        - annual_interest_rate_ppm
+        - day_count
+        - min_balance_for_interest
+        - monthly_maintenance_fee
+        - transfer_fee_flat
+        - transfer_fee_bps
+        - transfer_fee_min
+        - transfer_fee_max
+        - default_overdraft_limit
+        - min_balance
+        - max_single_debit
+        - interest_gl_account_id
+        - fee_income_gl_account_id
+      additionalProperties: false
+      properties:
+        id: { type: integer, minimum: 1 }
+        code: { type: string }
+        name: { type: string }
+        category: { $ref: '#/components/schemas/ProductCategory' }
+        ledger_id: { type: integer, minimum: 1 }
+        status: { $ref: '#/components/schemas/ProductStatus' }
+        annual_interest_rate_ppm: { type: integer, minimum: 0 }
+        day_count: { $ref: '#/components/schemas/DayCountConvention' }
+        min_balance_for_interest: { $ref: '#/components/schemas/U128String' }
+        monthly_maintenance_fee: { $ref: '#/components/schemas/U128String' }
+        transfer_fee_flat: { $ref: '#/components/schemas/U128String' }
+        transfer_fee_bps: { type: integer, minimum: 0 }
+        transfer_fee_min: { $ref: '#/components/schemas/U128String' }
+        transfer_fee_max: { $ref: '#/components/schemas/U128String' }
+        default_overdraft_limit: { $ref: '#/components/schemas/U128String' }
+        min_balance: { $ref: '#/components/schemas/U128String' }
+        max_single_debit: { $ref: '#/components/schemas/U128String' }
+        interest_gl_account_id: { $ref: '#/components/schemas/U128String' }
+        fee_income_gl_account_id: { $ref: '#/components/schemas/U128String' }
+
+    RouterProduct:
+      type: object
+      required: [id, code, name, ledger_id]
+      additionalProperties: false
+      properties:
+        id: { type: integer, minimum: 1 }
+        code: { type: string }
+        name: { type: string }
+        ledger_id: { type: integer, minimum: 1 }
+
+    CreateAccountRequest:
+      type: object
+      required: [id, ledger_id]
+      properties:
+        id: { $ref: '#/components/schemas/U128Input' }
+        customer_id: { $ref: '#/components/schemas/U128Input' }
+        ledger_id: { type: integer, minimum: 1, maximum: 4294967295 }
+        product_id: { type: integer, minimum: 0, maximum: 4294967295, default: 0 }
+        account_type: { $ref: '#/components/schemas/AccountType' }
+        flags: { type: integer, minimum: 0, maximum: 511 }
+        overdraft_limit: { $ref: '#/components/schemas/U128Input' }
+        min_balance: { $ref: '#/components/schemas/U128Input' }
+        max_single_debit: { $ref: '#/components/schemas/U128Input' }
+        code: { type: integer, minimum: 0, maximum: 65535, default: 0 }
+        name: { type: string, maxLength: 48, default: '' }
+        shard_id:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Admin-only explicit shard placement (`anvil-router` only)
+
+    UpdateAccountRequest:
+      type: object
+      properties:
+        flags: { type: integer, minimum: 0, maximum: 511 }
+        overdraft_limit: { $ref: '#/components/schemas/U128Input' }
+        min_balance: { $ref: '#/components/schemas/U128Input' }
+        max_single_debit: { $ref: '#/components/schemas/U128Input' }
+
+    Account:
+      type: object
+      required:
+        - id
+        - customer_id
+        - ledger_id
+        - product_id
+        - account_type
+        - flags
+        - debits_posted
+        - credits_posted
+        - debits_pending
+        - credits_pending
+        - posted_balance
+        - available_balance
+        - overdraft_limit
+        - min_balance
+        - max_single_debit
+        - accrued_interest_nano
+        - last_accrual_day
+        - code
+        - name
+      additionalProperties: false
+      properties:
+        id: { $ref: '#/components/schemas/U128String' }
+        customer_id: { $ref: '#/components/schemas/U128String' }
+        ledger_id: { type: integer, minimum: 1 }
+        product_id: { type: integer, minimum: 0 }
+        account_type: { $ref: '#/components/schemas/AccountType' }
+        flags: { type: integer, minimum: 0 }
+        debits_posted: { $ref: '#/components/schemas/U128String' }
+        credits_posted: { $ref: '#/components/schemas/U128String' }
+        debits_pending: { $ref: '#/components/schemas/U128String' }
+        credits_pending: { $ref: '#/components/schemas/U128String' }
+        posted_balance: { $ref: '#/components/schemas/I128String' }
+        available_balance: { $ref: '#/components/schemas/I128String' }
+        overdraft_limit: { $ref: '#/components/schemas/U128String' }
+        min_balance: { $ref: '#/components/schemas/U128String' }
+        max_single_debit: { $ref: '#/components/schemas/U128String' }
+        accrued_interest_nano: { $ref: '#/components/schemas/U128String' }
+        last_accrual_day: { type: integer, minimum: 0 }
+        code: { type: integer, minimum: 0 }
+        name: { type: string }
+
+    RouterAccount:
+      type: object
+      required:
+        - id
+        - shard_id
+        - ledger_id
+        - account_type
+        - flags
+        - posted_balance
+        - available_balance
+        - name
+      additionalProperties: false
+      properties:
+        id: { $ref: '#/components/schemas/U128String' }
+        shard_id: { type: integer, format: int64, minimum: 0 }
+        bucket: { type: integer, minimum: 0, maximum: 65535 }
+        ledger_id: { type: integer, minimum: 1 }
+        account_type: { $ref: '#/components/schemas/AccountType' }
+        flags: { type: integer, minimum: 0 }
+        posted_balance: { $ref: '#/components/schemas/I128String' }
+        available_balance: { $ref: '#/components/schemas/I128String' }
+        name: { type: string }
+
+    AccountStatement:
+      type: object
+      required:
+        - account_id
+        - ledger_id
+        - currency
+        - opening_balance
+        - closing_balance
+        - total_debits
+        - total_credits
+        - sha256_digest
+        - entries
+      properties:
+        account_id: { $ref: '#/components/schemas/U128String' }
+        ledger_id: { type: integer, minimum: 1 }
+        currency: { type: string }
+        opening_balance: { $ref: '#/components/schemas/I128String' }
+        closing_balance: { $ref: '#/components/schemas/I128String' }
+        total_debits: { $ref: '#/components/schemas/U128String' }
+        total_credits: { $ref: '#/components/schemas/U128String' }
+        sha256_digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        entries:
+          type: array
+          items:
+            type: object
+            required:
+              - transfer_id
+              - lsn
+              - timestamp_ns
+              - direction
+              - counterparty_account_id
+              - amount
+              - running_balance
+              - code
+              - memo
+            properties:
+              transfer_id: { $ref: '#/components/schemas/U128String' }
+              lsn: { type: integer, format: int64, minimum: 0 }
+              timestamp_ns: { type: integer, format: int64, minimum: 0 }
+              direction: { type: string, enum: [DEBIT, CREDIT] }
+              counterparty_account_id: { $ref: '#/components/schemas/U128String' }
+              amount: { $ref: '#/components/schemas/U128String' }
+              running_balance: { $ref: '#/components/schemas/I128String' }
+              code: { type: integer, minimum: 0 }
+              memo: { type: string }
+
+    TransferInput:
+      type: object
+      required: [id]
+      description: |
+        Single double-entry transfer input (supported by both `anvil-server` and `anvil-router`).
+        Supports `flags` bitmask as well as the 7 boolean convenience flags. On `anvil-router`,
+        `debit_account_id` and `credit_account_id` may only be omitted (`0`) for single-shard
+        `POST_PENDING`, `VOID_PENDING`, or `REVERSAL` requests carrying `pending_id`.
+      properties:
+        id: { $ref: '#/components/schemas/U128Input' }
+        debit_account_id: { $ref: '#/components/schemas/U128Input' }
+        credit_account_id: { $ref: '#/components/schemas/U128Input' }
+        ledger_id: { type: integer, minimum: 0, maximum: 4294967295 }
+        amount: { $ref: '#/components/schemas/U128Input' }
+        pending_id: { $ref: '#/components/schemas/U128Input' }
+        timeout_secs: { type: integer, minimum: 0, default: 0 }
+        code: { type: integer, minimum: 0, maximum: 65535, default: 1 }
+        flags: { type: integer, minimum: 0, maximum: 255, default: 0 }
+        linked: { type: boolean, default: false }
+        pending: { type: boolean, default: false }
+        post_pending: { type: boolean, default: false }
+        void_pending: { type: boolean, default: false }
+        reversal: { type: boolean, default: false }
+        balancing_debit: { type: boolean, default: false }
+        bypass_min_balance: { type: boolean, default: false }
+        memo: { type: string, maxLength: 64, default: '' }
+
+    SingleTransferRequest:
+      allOf:
+        - $ref: '#/components/schemas/TransferInput'
+        - type: object
+          properties:
+            apply_product_fee:
+              type: boolean
+              const: false
+          not:
+            required: [transfers]
+
+    TransferWithFeeRequest:
+      allOf:
+        - $ref: '#/components/schemas/TransferInput'
+        - type: object
+          required: [apply_product_fee, fee_transfer_id]
+          properties:
+            apply_product_fee:
+              type: boolean
+              const: true
+            fee_transfer_id:
+              $ref: '#/components/schemas/U128Input'
+          not:
+            required: [transfers]
+
+    TransferBatchRequest:
+      type: object
+      required: [transfers]
+      additionalProperties: false
+      properties:
+        transfers:
+          type: array
+          minItems: 1
+          maxItems: 8192
+          items:
+            $ref: '#/components/schemas/TransferInput'
+
+    Transfer:
+      type: object
+      required:
+        - id
+        - debit_account_id
+        - credit_account_id
+        - ledger_id
+        - amount
+        - pending_id
+        - code
+        - flags
+        - status
+        - lsn
+        - timestamp_ns
+        - memo
+      properties:
+        id: { $ref: '#/components/schemas/U128String' }
+        debit_account_id: { $ref: '#/components/schemas/U128String' }
+        credit_account_id: { $ref: '#/components/schemas/U128String' }
+        ledger_id: { type: integer, minimum: 1 }
+        amount: { $ref: '#/components/schemas/U128String' }
+        pending_id: { $ref: '#/components/schemas/U128String' }
+        code: { type: integer, minimum: 0 }
+        flags: { type: integer, minimum: 0 }
+        status: { $ref: '#/components/schemas/TransferStatus' }
+        lsn: { type: integer, format: int64, minimum: 0 }
+        timestamp_ns: { type: integer, format: int64, minimum: 0 }
+        memo: { type: string }
+
+    TransferOutcomeItem:
+      oneOf:
+        - type: object
+          required: [outcome, id, lsn, amount, status]
+          properties:
+            outcome: { type: string, enum: [COMMITTED, IDEMPOTENT_EXISTS] }
+            id: { $ref: '#/components/schemas/U128String' }
+            lsn: { type: integer, format: int64, minimum: 0 }
+            amount: { $ref: '#/components/schemas/U128String' }
+            status: { $ref: '#/components/schemas/TransferStatus' }
+        - type: object
+          required: [outcome, id, error_code, error, message]
+          properties:
+            outcome: { type: string, const: REJECTED }
+            id: { $ref: '#/components/schemas/U128String' }
+            error_code: { type: integer, minimum: 1000 }
+            error: { type: string }
+            message: { type: string }
+
+    TransferOutcomesResponse:
+      type: object
+      required: [results]
+      additionalProperties: false
+      properties:
+        computed_fee:
+          $ref: '#/components/schemas/U128String'
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransferOutcomeItem'
+
+    RouterTransferResponse:
+      oneOf:
+        - type: object
+          title: LocalCommittedOrIdempotent
+          required: [mode, outcome, id, lsn, amount, status]
+          additionalProperties: false
+          properties:
+            mode: { type: string, const: local }
+            outcome: { type: string, enum: [committed, idempotent_exists] }
+            id: { $ref: '#/components/schemas/U128String' }
+            lsn: { type: integer, format: int64, minimum: 0 }
+            amount: { $ref: '#/components/schemas/U128String' }
+            status: { $ref: '#/components/schemas/TransferStatus' }
+        - type: object
+          title: LocalRejected
+          required: [mode, outcome, id, error_code, message]
+          additionalProperties: false
+          properties:
+            mode: { type: string, const: local }
+            outcome: { type: string, const: rejected }
+            id: { $ref: '#/components/schemas/U128String' }
+            error_code: { type: integer, minimum: 1000 }
+            message: { type: string }
+        - type: object
+          title: CrossShardCommitted
+          required: [mode, id, debit_shard, credit_shard, amount]
+          additionalProperties: false
+          properties:
+            mode: { type: string, const: cross_shard_committed }
+            id: { $ref: '#/components/schemas/U128String' }
+            debit_shard: { type: integer, format: int64, minimum: 0 }
+            credit_shard: { type: integer, format: int64, minimum: 0 }
+            amount: { $ref: '#/components/schemas/U128String' }
+        - type: object
+          title: CrossShardAborted
+          required: [mode, id, debit_shard, credit_shard, reason]
+          additionalProperties: false
+          properties:
+            mode: { type: string, const: cross_shard_aborted }
+            id: { $ref: '#/components/schemas/U128String' }
+            debit_shard: { type: integer, format: int64, minimum: 0 }
+            credit_shard: { type: integer, format: int64, minimum: 0 }
+            reason: { type: string }
+
+    LoanDisburseRequest:
+      type: object
+      required: [transfer_id, loan_account_id, target_account_id, amount]
+      properties:
+        transfer_id: { $ref: '#/components/schemas/U128Input' }
+        loan_account_id: { $ref: '#/components/schemas/U128Input' }
+        target_account_id: { $ref: '#/components/schemas/U128Input' }
+        amount: { $ref: '#/components/schemas/U128Input' }
+        memo: { type: string, maxLength: 64, default: LOAN DISBURSEMENT }
+
+    LoanRepayRequest:
+      type: object
+      required: [source_account_id, loan_account_id]
+      properties:
+        principal_transfer_id: { $ref: '#/components/schemas/U128Input' }
+        interest_transfer_id: { $ref: '#/components/schemas/U128Input' }
+        source_account_id: { $ref: '#/components/schemas/U128Input' }
+        loan_account_id: { $ref: '#/components/schemas/U128Input' }
+        principal_amount: { $ref: '#/components/schemas/U128Input' }
+        interest_amount: { $ref: '#/components/schemas/U128Input' }
+        memo: { type: string, maxLength: 64, default: LOAN REPAYMENT }
+
+    LoanScheduleRequest:
+      type: object
+      required: [principal, annual_rate_ppm, term_months]
+      properties:
+        principal: { $ref: '#/components/schemas/U128Input' }
+        annual_rate_ppm: { type: integer, minimum: 0, maximum: 4294967295 }
+        term_months: { type: integer, minimum: 1, maximum: 600 }
+
+    LoanAmortizationSchedule:
+      type: object
+      required: [principal, annual_rate_ppm, term_months, total_payment, total_interest, installments]
+      properties:
+        principal: { $ref: '#/components/schemas/U128String' }
+        annual_rate_ppm: { type: integer, minimum: 0 }
+        term_months: { type: integer, minimum: 1 }
+        total_payment: { $ref: '#/components/schemas/U128String' }
+        total_interest: { $ref: '#/components/schemas/U128String' }
+        installments:
+          type: array
+          items:
+            type: object
+            required:
+              - installment_no
+              - opening_principal
+              - payment_amount
+              - principal_component
+              - interest_component
+              - closing_principal
+            properties:
+              installment_no: { type: integer, minimum: 1 }
+              opening_principal: { $ref: '#/components/schemas/U128String' }
+              payment_amount: { $ref: '#/components/schemas/U128String' }
+              principal_component: { $ref: '#/components/schemas/U128String' }
+              interest_component: { $ref: '#/components/schemas/U128String' }
+              closing_principal: { $ref: '#/components/schemas/U128String' }
+
+    TrialBalanceReport:
+      type: object
+      required: [as_of_lsn, generated_at_ns, all_balanced, ledgers]
+      additionalProperties: false
+      properties:
+        as_of_lsn: { type: integer, format: int64, minimum: 0 }
+        generated_at_ns: { type: integer, format: int64, minimum: 0 }
+        all_balanced: { type: boolean }
+        ledgers:
+          type: array
+          items:
+            type: object
+            required:
+              - ledger_id
+              - currency
+              - account_count
+              - total_debits_posted
+              - total_credits_posted
+              - total_debits_pending
+              - total_credits_pending
+              - assets_net
+              - expenses_net
+              - liabilities_net
+              - equity_net
+              - revenue_net
+              - balanced
+            properties:
+              ledger_id: { type: integer, minimum: 1 }
+              currency: { type: string }
+              account_count: { type: integer, format: int64, minimum: 0 }
+              total_debits_posted: { $ref: '#/components/schemas/U128String' }
+              total_credits_posted: { $ref: '#/components/schemas/U128String' }
+              total_debits_pending: { $ref: '#/components/schemas/U128String' }
+              total_credits_pending: { $ref: '#/components/schemas/U128String' }
+              assets_net: { $ref: '#/components/schemas/I128String' }
+              expenses_net: { $ref: '#/components/schemas/I128String' }
+              liabilities_net: { $ref: '#/components/schemas/I128String' }
+              equity_net: { $ref: '#/components/schemas/I128String' }
+              revenue_net: { $ref: '#/components/schemas/I128String' }
+              balanced: { type: boolean }
+
+    ConsolidatedTrialBalanceReport:
+      type: object
+      required: [shard_count, all_shards_locally_balanced, all_globally_balanced, ledgers]
+      additionalProperties: false
+      properties:
+        shard_count: { type: integer, format: int64, minimum: 1 }
+        all_shards_locally_balanced: { type: boolean }
+        all_globally_balanced: { type: boolean }
+        ledgers:
+          type: array
+          items:
+            type: object
+            required:
+              - ledger_id
+              - currency
+              - total_accounts
+              - total_debits_posted
+              - total_credits_posted
+              - transit_gl_posted_net
+              - transit_gl_pending_net
+              - balanced
+            properties:
+              ledger_id: { type: integer, minimum: 1 }
+              currency: { type: string }
+              total_accounts: { type: integer, format: int64, minimum: 0 }
+              total_debits_posted: { $ref: '#/components/schemas/U128String' }
+              total_credits_posted: { $ref: '#/components/schemas/U128String' }
+              transit_gl_posted_net: { $ref: '#/components/schemas/I128String' }
+              transit_gl_pending_net: { $ref: '#/components/schemas/I128String' }
+              balanced: { type: boolean }
+
+    EodRequest:
+      type: object
+      properties:
+        business_day:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          description: UTC business day as days since Unix epoch (`1970-01-01 = 0`, i.e. `timestamp_ns / 86_400_000_000_000`; default today UTC)
+        expire_pending_holds: { type: boolean, default: true }
+        accrue_interest: { type: boolean, default: true }
+        capitalize_interest: { type: boolean, default: false }
+        collect_maintenance_fees: { type: boolean, default: false }
+        create_snapshot: { type: boolean, default: true }
+        as_of_ts_ns: { type: integer, format: int64, minimum: 0, default: 0 }
+
+    EodReport:
+      type: object
+      required:
+        - business_day
+        - expired_pending_count
+        - accrued_accounts_count
+        - total_accrued_nano
+        - capitalized_transfers_count
+        - total_capitalized_amount
+        - maintenance_fees_count
+        - total_maintenance_fees
+        - trial_balance
+      properties:
+        business_day: { type: integer }
+        expired_pending_count: { type: integer, format: int64, minimum: 0 }
+        accrued_accounts_count: { type: integer, format: int64, minimum: 0 }
+        total_accrued_nano: { $ref: '#/components/schemas/U128String' }
+        capitalized_transfers_count: { type: integer, format: int64, minimum: 0 }
+        total_capitalized_amount: { $ref: '#/components/schemas/U128String' }
+        maintenance_fees_count: { type: integer, format: int64, minimum: 0 }
+        total_maintenance_fees: { $ref: '#/components/schemas/U128String' }
+        snapshot_lsn: { type: integer, format: int64, minimum: 0 }
+        trial_balance: { $ref: '#/components/schemas/TrialBalanceReport' }
+
+    IntegrityReport:
+      type: object
+      required:
+        - ok
+        - journal_reconciled
+        - pending_reconciled
+        - total_accounts_checked
+        - total_transfers_checked
+        - trial_balance
+      properties:
+        ok: { type: boolean }
+        journal_reconciled: { type: boolean }
+        pending_reconciled: { type: boolean }
+        total_accounts_checked: { type: integer, format: int64, minimum: 0 }
+        total_transfers_checked: { type: integer, format: int64, minimum: 0 }
+        trial_balance: { $ref: '#/components/schemas/TrialBalanceReport' }
+
+    ClusterReplicasResponse:
+      type: object
+      required: [role, term, last_lsn, replicas]
+      properties:
+        role: { type: string, enum: [PRIMARY, FOLLOWER] }
+        term: { type: integer, format: int64, minimum: 0 }
+        last_lsn: { type: integer, format: int64, minimum: 0 }
+        replicas:
+          type: array
+          items:
+            type: object
+            required: [replica_id, acked_lsn, lag_lsn]
+            properties:
+              replica_id: { type: integer, format: int64, minimum: 0 }
+              acked_lsn: { type: integer, format: int64, minimum: 0 }
+              lag_lsn: { type: integer, format: int64, minimum: 0 }
+
+    ClusterTopologyResponse:
+      type: object
+      required: [epoch, strategy, num_buckets, shard_count, bucket_counts, shards]
+      properties:
+        epoch: { type: integer, format: int64, minimum: 0 }
+        strategy: { type: string, enum: [modulo, hash, virtual_buckets] }
+        num_buckets: { type: integer, minimum: 0 }
+        shard_count: { type: integer, format: int64, minimum: 1 }
+        bucket_counts:
+          type: array
+          items:
+            type: integer
+            format: int64
+            minimum: 0
+        shards:
+          type: array
+          items:
+            type: object
+            required: [shard_id, term, active_primary_idx, active_addr, replicas]
+            properties:
+              shard_id: { type: integer, minimum: 0 }
+              term: { type: integer, format: int64, minimum: 0 }
+              active_primary_idx: { type: integer, format: int64, minimum: 0 }
+              active_addr: { type: string }
+              replicas:
+                type: array
+                items:
+                  type: string

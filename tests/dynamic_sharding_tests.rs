@@ -7,16 +7,20 @@
 
 #![allow(clippy::field_reassign_with_default)]
 
+mod common;
+
 use anvil::{
     AccountFlags, AccountType, AuthConfig, BankService, BinaryServer, BinaryServerConfig,
     ClusterTopology, CoreBankEngine, CreateAccountInput, CreateCustomerInput, CreateProductInput,
-    Currency, CustomerType, DayCountConvention, EngineConfig, ErrorCode, FixedStr,
-    FollowerReplicator, InFlightBucketMigration, KycTier, MigratingAccountPlan, NodeRole,
-    ProductCategory, RemoteShardConfig, ReplicationPolicy, RouterServer, RouterServerConfig,
-    ShardEndpoint, ShardStrategy, ShardedCluster, ShardedTransferResult, SyncPolicy, TransferFlags,
-    TransferInput, bucket_of_account, build_client_tls_config, build_server_tls_config,
+    Currency, CustomerStatus, CustomerType, DayCountConvention, EngineConfig, ErrorCode, FixedStr,
+    FollowerReplicator, InFlightBucketMigration, KycTier, LocalRoutedRecord, LocalTxState,
+    MigratingAccountPlan, NodeRole, ProductCategory, RemoteShardConfig, ReplicationPolicy,
+    RouterServer, RouterServerConfig, ShardEndpoint, ShardStrategy, ShardedCluster,
+    ShardedTransferResult, SyncPolicy, TransferFlags, TransferInput, TransferOutcome,
+    TransferStatus, bucket_of_account, build_client_tls_config, build_server_tls_config,
     transfer_code, transit_gl_account_id,
 };
+use common::encode_coord_aloc_v2_frame;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -1346,5 +1350,1183 @@ fn test_dedicated_router_auto_failover_and_admin_scaling() {
     let _ = fs::remove_dir_all(&dir_s0f);
     let _ = fs::remove_dir_all(&dir_s1p);
     let _ = fs::remove_dir_all(&dir_s2p);
+    let _ = fs::remove_dir_all(&coord_dir);
+}
+
+#[test]
+fn test_router_full_client_retail_api_cold_statements_loans_and_rbac() {
+    let dir_s0 = tmp_dir("router_full_s0");
+    let dir_s1 = tmp_dir("router_full_s1");
+    let coord_dir = tmp_dir("router_full_coord");
+
+    let mk_cfg = |d: PathBuf| {
+        let mut cfg = EngineConfig::durable(d);
+        cfg.sync_policy = SyncPolicy::None;
+        cfg.retention_mode = anvil::RetentionMode::ColdSstable;
+        cfg.max_hot_transfers = 0;
+        cfg
+    };
+
+    let svc_s0 = BankService::start(
+        CoreBankEngine::open(mk_cfg(dir_s0.clone())).unwrap(),
+        256,
+        64,
+    )
+    .unwrap();
+    let svc_s1 = BankService::start(
+        CoreBankEngine::open(mk_cfg(dir_s1.clone())).unwrap(),
+        256,
+        64,
+    )
+    .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let shard_bin_cfg = || BinaryServerConfig {
+        auth: AuthConfig {
+            api_token: None,
+            admin_token: Some("shard-secret".to_string()),
+            replication_token: None,
+        },
+        allow_admin_opcodes: true,
+        ..BinaryServerConfig::default()
+    };
+    let srv_s0 = BinaryServer::start_with_config(
+        "127.0.0.1:0",
+        svc_s0.client(),
+        Arc::clone(&stop),
+        shard_bin_cfg(),
+    )
+    .unwrap();
+    let srv_s1 = BinaryServer::start_with_config(
+        "127.0.0.1:0",
+        svc_s1.client(),
+        Arc::clone(&stop),
+        shard_bin_cfg(),
+    )
+    .unwrap();
+
+    let ep_s0 = ShardEndpoint::remote_with_config(
+        RemoteShardConfig::single(srv_s0.local_addr()).with_auth_token("shard-secret"),
+    )
+    .unwrap();
+    let ep_s1 = ShardEndpoint::remote_with_config(
+        RemoteShardConfig::single(srv_s1.local_addr()).with_auth_token("shard-secret"),
+    )
+    .unwrap();
+
+    let cluster = Arc::new(
+        ShardedCluster::new(
+            vec![ep_s0, ep_s1],
+            ShardStrategy::VirtualBuckets { num_buckets: 16 },
+            Some(coord_dir.clone()),
+            false,
+        )
+        .unwrap(),
+    );
+
+    let auth = AuthConfig {
+        api_token: Some("client-tok".to_string()),
+        admin_token: Some("admin-tok".to_string()),
+        replication_token: None,
+    };
+    // Isolated Client listener (allow_admin_routes = false) + dedicated Admin listener!
+    let client_srv = RouterServer::start(
+        "127.0.0.1:0",
+        Arc::clone(&cluster),
+        Arc::clone(&stop),
+        RouterServerConfig {
+            auth: auth.clone(),
+            allow_admin_routes: false,
+            recovery_interval: None,
+            health_check_interval: None,
+            shard_auth_token: Some("shard-secret".to_string()),
+            ..RouterServerConfig::default()
+        },
+    )
+    .unwrap();
+    let admin_srv = RouterServer::start(
+        "127.0.0.1:0",
+        Arc::clone(&cluster),
+        Arc::clone(&stop),
+        RouterServerConfig {
+            auth,
+            allow_admin_routes: true,
+            recovery_interval: None,
+            health_check_interval: None,
+            shard_auth_token: Some("shard-secret".to_string()),
+            ..RouterServerConfig::default()
+        },
+    )
+    .unwrap();
+    let caddr = client_srv.local_addr();
+    let aaddr = admin_srv.local_addr();
+
+    // 1. Ledgers: custom currency + ISO-4217 + GET /v1/ledgers
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/ledgers",
+        Some("admin-tok"),
+        Some(r#"{"ledger_id":1,"currency":"IDR"}"#),
+    );
+    assert_eq!(st, 201, "register IDR failed: {body}");
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/ledgers",
+        Some("admin-tok"),
+        Some(r#"{"ledger_id":2,"currency":"XAU","numeric":959,"decimals":4}"#),
+    );
+    assert_eq!(st, 201, "register custom XAU failed: {body}");
+    let (st, body) = send_http(caddr, "GET", "/v1/ledgers", Some("client-tok"), None);
+    assert_eq!(st, 200, "list ledgers failed: {body}");
+    assert!(body.contains(r#""currency":"IDR""#) && body.contains(r#""currency":"XAU""#));
+
+    // 2. Customers: POST + GET + PATCH (Admin-isolated: 403 on client plane, 200 on admin plane!)
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/customers",
+        Some("client-tok"),
+        Some(r#"{"id":1001,"name":"Siti Aminah","kyc_tier":"BASIC","daily_debit_limit":50000000}"#),
+    );
+    assert_eq!(st, 201, "create customer failed: {body}");
+    let (st, body) = send_http(caddr, "GET", "/v1/customers/1001", Some("client-tok"), None);
+    assert_eq!(st, 200, "get customer failed: {body}");
+    assert!(body.contains(r#""name":"Siti Aminah""#) && body.contains(r#""kyc_tier":"BASIC""#));
+
+    let (st, _) = send_http(
+        caddr,
+        "PATCH",
+        "/v1/customers/1001",
+        Some("admin-tok"),
+        Some(r#"{"kyc_tier":"FULL"}"#),
+    );
+    assert_eq!(
+        st, 403,
+        "PATCH /v1/customers must be blocked on client listener"
+    );
+    let (st, body) = send_http(
+        aaddr,
+        "PATCH",
+        "/v1/customers/1001",
+        Some("admin-tok"),
+        Some(r#"{"kyc_tier":"FULL","daily_debit_limit":100000000}"#),
+    );
+    assert_eq!(st, 200, "PATCH customer failed: {body}");
+    assert!(
+        body.contains(r#""kyc_tier":"FULL""#)
+            && body.contains(r#""daily_debit_limit":"100000000""#)
+    );
+
+    // Pick accounts guaranteed on Shard 0 and Shard 1
+    let mut s0_ids = Vec::new();
+    let mut s1_ids = Vec::new();
+    for id in 2000u128..2300 {
+        if cluster.shard_of(id) == 0 && s0_ids.len() < 6 {
+            s0_ids.push(id);
+        } else if cluster.shard_of(id) == 1 && s1_ids.len() < 3 {
+            s1_ids.push(id);
+        }
+        if s0_ids.len() >= 6 && s1_ids.len() >= 3 {
+            break;
+        }
+    }
+    let (vault_s0, fee_gl_s0, int_gl_s0, alice_s0, charlie_s0, loan_s0) = (
+        s0_ids[0], s0_ids[1], s0_ids[2], s0_ids[3], s0_ids[4], s0_ids[5],
+    );
+    let bob_s1 = s1_ids[0];
+
+    // Admin creates Vault GL on Shard 0 and shared product GLs (FEE-GL, INT-GL) on every shard
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/accounts",
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"id":{vault_s0},"ledger_id":1,"account_type":"ASSET","flags":{},"shard_id":0,"name":"VAULT-S0"}}"#,
+            AccountFlags::IS_SYSTEM_GL.bits()
+        )),
+    );
+    assert_eq!(st, 201, "create VAULT-S0 failed: {body}");
+    for shard_id in 0..2 {
+        for (gid, atype, name) in [
+            (fee_gl_s0, "REVENUE", "FEE-GL"),
+            (int_gl_s0, "REVENUE", "INT-GL"),
+        ] {
+            let (st, body) = send_http(
+                aaddr,
+                "POST",
+                "/v1/accounts",
+                Some("admin-tok"),
+                Some(&format!(
+                    r#"{{"id":{gid},"ledger_id":1,"account_type":"{atype}","flags":{},"shard_id":{shard_id},"name":"{name}"}}"#,
+                    AccountFlags::IS_SYSTEM_GL.bits()
+                )),
+            );
+            assert_eq!(
+                st, 201,
+                "create GL {name} on shard {shard_id} failed: {body}"
+            );
+        }
+    }
+
+    // 3. Products: POST + GET /v1/products + GET /v1/products/{id}
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/products",
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"id":10,"code":"SAV-STD","name":"Standard Savings","category":"SAVINGS","ledger_id":1,"transfer_fee_flat":2500,"fee_income_gl_account_id":{fee_gl_s0}}}"#
+        )),
+    );
+    assert_eq!(st, 201, "create savings product failed: {body}");
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/products",
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"id":20,"code":"LOAN-KTA","name":"Personal Loan","category":"LOAN","ledger_id":1,"annual_interest_rate_ppm":120000,"interest_gl_account_id":{int_gl_s0}}}"#
+        )),
+    );
+    assert_eq!(st, 201, "create loan product failed: {body}");
+
+    let (st, body) = send_http(caddr, "GET", "/v1/products", Some("client-tok"), None);
+    assert_eq!(st, 200, "list products failed: {body}");
+    assert!(body.contains(r#""code":"SAV-STD""#) && body.contains(r#""code":"LOAN-KTA""#));
+    let (st, body) = send_http(caddr, "GET", "/v1/products/10", Some("client-tok"), None);
+    assert_eq!(st, 200, "get product 10 failed: {body}");
+    assert!(body.contains(r#""transfer_fee_flat":"2500""#));
+
+    // 4. Accounts: POST without account_type (defaults from product_id) + PATCH /v1/accounts/{id}
+    for (aid, name) in [
+        (alice_s0, "ALICE"),
+        (charlie_s0, "CHARLIE"),
+        (bob_s1, "BOB"),
+    ] {
+        let (st, body) = send_http(
+            caddr,
+            "POST",
+            "/v1/accounts",
+            Some("client-tok"),
+            Some(&format!(
+                r#"{{"id":{aid},"customer_id":1001,"ledger_id":1,"product_id":10,"name":"{name}"}}"#
+            )),
+        );
+        assert_eq!(st, 201, "create account {name} failed: {body}");
+    }
+    // Admin creates customer Loan account on Shard 0
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/accounts",
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"id":{loan_s0},"customer_id":1001,"ledger_id":1,"product_id":20,"name":"LOAN-ALICE"}}"#
+        )),
+    );
+    assert_eq!(st, 201, "create loan account failed: {body}");
+
+    // PATCH /v1/accounts/{id}: blocked on client plane; admin rejects SYSTEM_TRANSIT/MIGRATED; allows min_balance
+    let (st, _) = send_http(
+        caddr,
+        "PATCH",
+        &format!("/v1/accounts/{alice_s0}"),
+        Some("admin-tok"),
+        Some(r#"{"min_balance":1000}"#),
+    );
+    assert_eq!(st, 403);
+    let (st, _) = send_http(
+        aaddr,
+        "PATCH",
+        &format!("/v1/accounts/{alice_s0}"),
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"flags":{}}}"#,
+            AccountFlags::SYSTEM_TRANSIT.bits()
+        )),
+    );
+    assert_eq!(st, 403);
+    let (st, body) = send_http(
+        aaddr,
+        "PATCH",
+        &format!("/v1/accounts/{alice_s0}"),
+        Some("admin-tok"),
+        Some(r#"{"min_balance":1000}"#),
+    );
+    assert_eq!(st, 200, "PATCH account failed: {body}");
+
+    // Fund Alice on Shard 0 (1_000_000)
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":50001,"debit_account_id":{vault_s0},"credit_account_id":{alice_s0},"ledger_id":1,"amount":1000000,"memo":"seed-alice"}}"#
+        )),
+    );
+    assert_eq!(st, 200, "fund alice failed: {body}");
+
+    // 5. Transfers: boolean convenience flags (pending + post_pending via omitted account IDs),
+    // apply_product_fee, intra-shard LINKED batch, cross-shard 2PC, and cross-shard LINKED rejection!
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":50002,"debit_account_id":{alice_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":50000,"pending":true,"memo":"hold"}}"#
+        )),
+    );
+    assert_eq!(st, 200, "pending hold failed: {body}");
+    assert!(body.contains(r#""status":"PENDING""#), "got: {body}");
+
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(
+            r#"{"id":50003,"pending_id":50002,"amount":50000,"post_pending":true,"memo":"capture"}"#,
+        ),
+    );
+    assert_eq!(st, 200, "post_pending failed: {body}");
+    assert!(body.contains(r#""status":"POSTED""#), "got: {body}");
+
+    // Transfer with automatic product fee (2_500 flat)
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":50004,"debit_account_id":{alice_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":100000,"apply_product_fee":true,"fee_transfer_id":50005,"memo":"with-fee"}}"#
+        )),
+    );
+    assert_eq!(st, 200, "transfer with fee failed: {body}");
+    assert!(body.contains(r#""computed_fee":"2500""#), "got: {body}");
+
+    // Intra-shard atomic LINKED batch
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"transfers":[{{"id":50006,"debit_account_id":{alice_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":10000,"linked":true,"memo":"leg1"}},{{"id":50007,"debit_account_id":{charlie_s0},"credit_account_id":{alice_s0},"ledger_id":1,"amount":5000,"memo":"leg2"}}]}}"#
+        )),
+    );
+    assert_eq!(st, 200, "intra-shard LINKED batch failed: {body}");
+    assert!(body.contains(r#""id":"50006""#) && body.contains(r#""id":"50007""#));
+
+    // Cross-shard LINKED batch MUST be rejected (400 InvalidInput)
+    let (st, _) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"transfers":[{{"id":50008,"debit_account_id":{alice_s0},"credit_account_id":{bob_s1},"ledger_id":1,"amount":1000,"linked":true}},{{"id":50009,"debit_account_id":{bob_s1},"credit_account_id":{alice_s0},"ledger_id":1,"amount":1000}}]}}"#
+        )),
+    );
+    assert_eq!(
+        st, 400,
+        "cross-shard LINKED chain must fail closed with 400"
+    );
+
+    // Cross-shard 2PC transfer (Alice S0 -> Bob S1: 20_000)
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":50010,"debit_account_id":{alice_s0},"credit_account_id":{bob_s1},"ledger_id":1,"amount":20000,"memo":"xshard-2pc"}}"#
+        )),
+    );
+    assert_eq!(st, 200, "cross-shard 2PC failed: {body}");
+    assert!(
+        body.contains(r#""mode":"cross_shard_committed""#),
+        "got: {body}"
+    );
+
+    // 6. Loans: schedule + disburse (Admin-only) + repay (Client)
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/loans/schedule",
+        Some("client-tok"),
+        Some(r#"{"principal":1200000,"annual_rate_ppm":120000,"term_months":12}"#),
+    );
+    assert_eq!(st, 200, "loan schedule failed: {body}");
+    assert!(body.contains(r#""term_months":12"#) && body.contains(r#""installment_no":12"#));
+
+    let (st, _) = send_http(
+        caddr,
+        "POST",
+        "/v1/loans/disburse",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"transfer_id":50011,"loan_account_id":{loan_s0},"target_account_id":{alice_s0},"amount":300000}}"#
+        )),
+    );
+    assert_eq!(st, 403, "loan disburse must be blocked on client plane");
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/loans/disburse",
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"transfer_id":50011,"loan_account_id":{loan_s0},"target_account_id":{alice_s0},"amount":300000}}"#
+        )),
+    );
+    assert_eq!(st, 200, "loan disburse failed: {body}");
+    assert!(body.contains(r#""outcome":"COMMITTED""#));
+
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/loans/repay",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"principal_transfer_id":50012,"interest_transfer_id":50013,"source_account_id":{alice_s0},"loan_account_id":{loan_s0},"principal_amount":50000,"interest_amount":3000}}"#
+        )),
+    );
+    assert_eq!(st, 200, "loan repay failed: {body}");
+    assert!(body.contains(r#""id":"50012""#) && body.contains(r#""id":"50013""#));
+
+    // 7. Spill Shard 0 to Cold SSTables, then verify BOTH GET /v1/transfers/{id} AND
+    //    GET /v1/accounts/{id}/statement work transparently via anvil-router!
+    let spilled = svc_s0.client().spill_cold_storage(2).unwrap();
+    assert!(
+        spilled >= 4,
+        "expected cold spill >= 4 transfers, got {spilled}"
+    );
+
+    // Cold local transfer lookup via router
+    let (st, body) = send_http(
+        caddr,
+        "GET",
+        "/v1/transfers/50001",
+        Some("client-tok"),
+        None,
+    );
+    assert_eq!(st, 200, "cold GET /v1/transfers/50001 failed: {body}");
+    assert!(body.contains(r#""amount":"1000000""#) && body.contains(r#""memo":"seed-alice""#));
+
+    // Cross-shard 2PC transfer lookup via router (CoordinatorLog)
+    let (st, body) = send_http(
+        caddr,
+        "GET",
+        "/v1/transfers/50010",
+        Some("client-tok"),
+        None,
+    );
+    assert_eq!(st, 200, "2PC GET /v1/transfers/50010 failed: {body}");
+    assert!(
+        body.contains(r#""status":"POSTED""#)
+            && body.contains(r#""amount":"20000""#)
+            && body.contains(r#""memo":"xshard-2pc""#),
+        "got: {body}"
+    );
+
+    // Hot + Cold SSTable statement via router with ?from=0
+    let (st, body) = send_http(
+        caddr,
+        "GET",
+        &format!("/v1/accounts/{alice_s0}/statement?from=0"),
+        Some("client-tok"),
+        None,
+    );
+    assert_eq!(st, 200, "GET /v1/accounts/{{id}}/statement failed: {body}");
+    // Expected Alice closing balance:
+    // +1_000_000 - 50_000 - 100_000 - 2_500 - 10_000 + 5_000 - 20_000 + 300_000 - 50_000 - 3_000 = 1_069_500
+    assert!(
+        body.contains(r#""closing_balance":"1069500""#)
+            && body.contains(r#""sha256_digest":""#)
+            && body.contains(r#""transfer_id":"50001""#)
+            && body.contains(r#""transfer_id":"50013""#),
+        "unexpected statement body: {body}"
+    );
+
+    // 8. Regression checks for audit fixes:
+    //    - Duplicate TransferId in batch / repay_loan / transfer_with_fee -> 400
+    //    - Malformed ?from / ?to query params -> 400 InvalidTimestamp
+    //    - Nonexistent transfer lookup -> 404
+    //    - Deterministic pre-commit failure cleans ALOC(Intent) (allows clean retry with same id)
+    //    - Post-migration idempotency of disburse_loan, repay_loan, and submit_transfer_with_fee
+    let (st, _) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"transfers":[{{"id":50090,"debit_account_id":{alice_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":100}},{{"id":50090,"debit_account_id":{alice_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":100}}]}}"#
+        )),
+    );
+    assert_eq!(st, 400, "duplicate TransferId in batch must return 400");
+
+    let (st, _) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":50091,"debit_account_id":{alice_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":10000,"apply_product_fee":true,"fee_transfer_id":50091}}"#
+        )),
+    );
+    assert_eq!(
+        st, 400,
+        "principal.id == fee_transfer_id must be rejected with 400"
+    );
+
+    let (st, _) = send_http(
+        caddr,
+        "POST",
+        "/v1/loans/repay",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"principal_transfer_id":50092,"interest_transfer_id":50092,"source_account_id":{alice_s0},"loan_account_id":{loan_s0},"principal_amount":1000,"interest_amount":100}}"#
+        )),
+    );
+    assert_eq!(
+        st, 400,
+        "principal_transfer_id == interest_transfer_id must return 400"
+    );
+
+    let (st, _) = send_http(
+        caddr,
+        "GET",
+        &format!("/v1/accounts/{alice_s0}/statement?from=not-a-number"),
+        Some("client-tok"),
+        None,
+    );
+    assert_eq!(st, 400, "malformed ?from query must return 400");
+
+    let (st, _) = send_http(
+        caddr,
+        "GET",
+        &format!("/v1/accounts/{alice_s0}/statement?to=-1"),
+        Some("client-tok"),
+        None,
+    );
+    assert_eq!(st, 400, "negative ?to query must return 400");
+
+    let (st, _) = send_http(
+        caddr,
+        "GET",
+        "/v1/transfers/9999999",
+        Some("client-tok"),
+        None,
+    );
+    assert_eq!(st, 404, "missing transfer must return 404");
+
+    // Pre-commit error on disburse_loan (nonexistent target account on same shard) must NOT leak ALOC(Intent)
+    let missing_same_shard = (3000u128..3500)
+        .find(|&id| cluster.shard_of(id) == 0)
+        .unwrap();
+    let (st, _) = send_http(
+        aaddr,
+        "POST",
+        "/v1/loans/disburse",
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"transfer_id":50095,"loan_account_id":{loan_s0},"target_account_id":{missing_same_shard},"amount":10000}}"#
+        )),
+    );
+    assert_eq!(st, 404, "disburse to nonexistent target must return 404");
+    // Retry same transfer_id 50095 with valid target succeeds cleanly!
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/loans/disburse",
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"transfer_id":50095,"loan_account_id":{loan_s0},"target_account_id":{alice_s0},"amount":10000}}"#
+        )),
+    );
+    assert_eq!(st, 200, "retry after pre-commit failure failed: {body}");
+    assert!(body.contains(r#""outcome":"COMMITTED""#), "got: {body}");
+
+    // Zero-fee product: apply_product_fee with omitted fee_transfer_id succeeds without leaking Intent!
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/products",
+        Some("admin-tok"),
+        Some(
+            r#"{"id":30,"code":"SAV-FREE","name":"Zero Fee Savings","category":"SAVINGS","ledger_id":1}"#,
+        ),
+    );
+    assert_eq!(st, 201, "create zero-fee product failed: {body}");
+    let free_acct_s0 = (4000u128..4500)
+        .find(|&id| cluster.shard_of(id) == 0)
+        .unwrap();
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/accounts",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":{free_acct_s0},"customer_id":1001,"ledger_id":1,"product_id":30,"name":"FREE-S0"}}"#
+        )),
+    );
+    assert_eq!(st, 201, "create zero-fee account failed: {body}");
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":50096,"debit_account_id":{vault_s0},"credit_account_id":{free_acct_s0},"ledger_id":1,"amount":50000}}"#
+        )),
+    );
+    assert_eq!(st, 200, "fund zero-fee account failed: {body}");
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":50097,"debit_account_id":{free_acct_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":10000,"apply_product_fee":true,"fee_transfer_id":50098}}"#
+        )),
+    );
+    assert_eq!(st, 200, "zero-fee apply_product_fee failed: {body}");
+    assert!(body.contains(r#""computed_fee":"0""#), "got: {body}");
+    // Unused fee_transfer_id 50098 MUST NOT have leaked into ALOC — reusing 50098 as a fresh transfer succeeds!
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":50098,"debit_account_id":{free_acct_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":1000}}"#
+        )),
+    );
+    assert_eq!(
+        st, 200,
+        "unused zero-fee fee_transfer_id 50098 leaked into ALOC: {body}"
+    );
+    assert!(body.contains(r#""outcome":"committed""#), "got: {body}");
+    assert_eq!(
+        cluster.recover_in_flight().unwrap(),
+        (0, 0),
+        "no lingering ALOC(Intent) records should remain after clean operations"
+    );
+
+    // Online bucket migration of Alice's bucket from Shard 0 -> Shard 1, then verify
+    // idempotent replay of disburse_loan, repay_loan, and submit_transfer_with_fee!
+    let alice_bucket = cluster.bucket_of(alice_s0).unwrap();
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/admin/migrate-bucket",
+        Some("admin-tok"),
+        Some(&format!(r#"{{"bucket":{alice_bucket},"target_shard":1}}"#)),
+    );
+    assert_eq!(st, 200, "migrate Alice's bucket to Shard 1 failed: {body}");
+
+    // Replay transfer with fee (50004/50005) after Alice moved to Shard 1 -> IDEMPOTENT_EXISTS
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":50004,"debit_account_id":{alice_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":100000,"apply_product_fee":true,"fee_transfer_id":50005,"memo":"with-fee"}}"#
+        )),
+    );
+    assert_eq!(st, 200, "post-migration replay with-fee failed: {body}");
+    assert!(
+        body.contains(r#""outcome":"IDEMPOTENT_EXISTS""#),
+        "got: {body}"
+    );
+
+    // Replay loan disbursement (50011) after Alice moved to Shard 1 -> IDEMPOTENT_EXISTS
+    let (st, body) = send_http(
+        aaddr,
+        "POST",
+        "/v1/loans/disburse",
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"transfer_id":50011,"loan_account_id":{loan_s0},"target_account_id":{alice_s0},"amount":300000}}"#
+        )),
+    );
+    assert_eq!(
+        st, 200,
+        "post-migration replay disburse_loan failed: {body}"
+    );
+    assert!(
+        body.contains(r#""outcome":"IDEMPOTENT_EXISTS""#),
+        "got: {body}"
+    );
+
+    // Conflicting loan disbursement replay (same id 50011, different amount) -> 409 Conflict
+    let (st, _) = send_http(
+        aaddr,
+        "POST",
+        "/v1/loans/disburse",
+        Some("admin-tok"),
+        Some(&format!(
+            r#"{{"transfer_id":50011,"loan_account_id":{loan_s0},"target_account_id":{alice_s0},"amount":999999}}"#
+        )),
+    );
+    assert_eq!(st, 409, "conflicting disburse_loan replay must return 409");
+
+    // Replay loan repayment (50012/50013) after Alice moved to Shard 1 -> IDEMPOTENT_EXISTS
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/loans/repay",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"principal_transfer_id":50012,"interest_transfer_id":50013,"source_account_id":{alice_s0},"loan_account_id":{loan_s0},"principal_amount":50000,"interest_amount":3000}}"#
+        )),
+    );
+    assert_eq!(st, 200, "post-migration replay repay_loan failed: {body}");
+    assert!(
+        body.contains(r#""outcome":"IDEMPOTENT_EXISTS""#),
+        "got: {body}"
+    );
+
+    // Replay intra-shard LINKED batch (50006/50007) AFTER Alice moved to Shard 1 (now split across S1 & S0!)
+    // MUST return 200 IDEMPOTENT_EXISTS instead of 400 cross-shard LINKED rejection!
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"transfers":[{{"id":50006,"debit_account_id":{alice_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":10000,"linked":true,"memo":"leg1"}},{{"id":50007,"debit_account_id":{charlie_s0},"credit_account_id":{alice_s0},"ledger_id":1,"amount":5000,"memo":"leg2"}}]}}"#
+        )),
+    );
+    assert_eq!(
+        st, 200,
+        "post-migration replay of previously-committed LINKED batch failed: {body}"
+    );
+    assert!(
+        body.contains(r#""id":"50006""#)
+            && body.contains(r#""id":"50007""#)
+            && body.contains(r#""outcome":"IDEMPOTENT_EXISTS""#),
+        "got: {body}"
+    );
+
+    // Transfer id == 0 MUST be rejected upfront with 400 without writing ALOC(Intent)
+    let (st, _) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"id":0,"debit_account_id":{alice_s0},"credit_account_id":{bob_s1},"ledger_id":1,"amount":100}}"#
+        )),
+    );
+    assert_eq!(st, 400, "transfer id=0 must be rejected upfront with 400");
+
+    // Multi-shard non-linked batch with 1 valid leg + 1 deterministic-error leg (e.g. cross-shard PENDING)
+    // MUST return 200 with BOTH outcomes (COMMITTED + REJECTED) rather than hiding leg 0 behind a 400!
+    let (st, body) = send_http(
+        caddr,
+        "POST",
+        "/v1/transfers",
+        Some("client-tok"),
+        Some(&format!(
+            r#"{{"transfers":[{{"id":50099,"debit_account_id":{alice_s0},"credit_account_id":{bob_s1},"ledger_id":1,"amount":5000}},{{"id":50100,"debit_account_id":{alice_s0},"credit_account_id":{charlie_s0},"ledger_id":1,"amount":1000,"pending":true}}]}}"#
+        )),
+    );
+    assert_eq!(
+        st, 200,
+        "multi-shard batch must preserve leg 0 COMMITTED outcome alongside leg 1 REJECTED: {body}"
+    );
+    assert!(
+        body.contains(r#""id":"50099""#)
+            && body.contains(r#""outcome":"COMMITTED""#)
+            && body.contains(r#""id":"50100""#)
+            && body.contains(r#""outcome":"REJECTED""#),
+        "expected leg 0 COMMITTED and leg 1 REJECTED, got: {body}"
+    );
+
+    // Verify Alice's balance remained exact (1_079_500 - 5_000 from tx 50099 = 1_074_500)
+    let (st, body) = send_http(
+        caddr,
+        "GET",
+        &format!("/v1/accounts/{alice_s0}"),
+        Some("client-tok"),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(
+        body.contains(r#""posted_balance":"1074500""#),
+        "unexpected post-migration Alice balance: {body}"
+    );
+
+    // 9. GET /metrics aggregated across both shards + Global Trial Balance
+    let (st, body) = send_http(caddr, "GET", "/metrics", Some("client-tok"), None);
+    assert_eq!(st, 200, "GET /metrics failed: {body}");
+    assert!(
+        body.contains(r#""service":"anvil-router""#)
+            && body.contains(r#""shard_count":2"#)
+            && body.contains(r#""ledger_count":2"#),
+        "got: {body}"
+    );
+
+    let (st, body) = send_http(caddr, "GET", "/v1/trial-balance", Some("client-tok"), None);
+    assert_eq!(st, 200, "trial balance failed: {body}");
+    assert!(
+        body.contains(r#""all_globally_balanced":true"#),
+        "got: {body}"
+    );
+
+    client_srv.stop();
+    admin_srv.stop();
+    srv_s0.stop();
+    srv_s1.stop();
+    svc_s0.shutdown(false).unwrap();
+    svc_s1.shutdown(false).unwrap();
+    let _ = fs::remove_dir_all(&dir_s0);
+    let _ = fs::remove_dir_all(&dir_s1);
+    let _ = fs::remove_dir_all(&coord_dir);
+}
+
+#[test]
+fn test_preexisting_aloc_intent_not_erased_and_migrated_linked_intent_recovery() {
+    let dir_s0 = tmp_dir("aloc_p0_s0");
+    let dir_s1 = tmp_dir("aloc_p0_s1");
+    let coord_dir = tmp_dir("aloc_p0_coord");
+
+    let mk_cfg = |d: PathBuf| {
+        let mut cfg = EngineConfig::durable(d);
+        cfg.sync_policy = SyncPolicy::None;
+        cfg
+    };
+    let svc_s0 = BankService::start(
+        CoreBankEngine::open(mk_cfg(dir_s0.clone())).unwrap(),
+        128,
+        32,
+    )
+    .unwrap();
+    let svc_s1 = BankService::start(
+        CoreBankEngine::open(mk_cfg(dir_s1.clone())).unwrap(),
+        128,
+        32,
+    )
+    .unwrap();
+
+    let cluster = ShardedCluster::new(
+        vec![
+            ShardEndpoint::local(svc_s0.client()),
+            ShardEndpoint::local(svc_s1.client()),
+        ],
+        ShardStrategy::VirtualBuckets { num_buckets: 16 },
+        Some(coord_dir.clone()),
+        false,
+    )
+    .unwrap();
+
+    cluster.register_ledger(1, Currency::IDR).unwrap();
+    cluster
+        .create_customer(&CreateCustomerInput {
+            id: 1001,
+            customer_type: CustomerType::Individual,
+            kyc_tier: KycTier::Full,
+            name: FixedStr::from_str_trunc("Budi"),
+            external_ref: FixedStr::empty(),
+            daily_debit_limit: 0,
+        })
+        .unwrap();
+
+    // Pick accounts on Shard 0 in DISTINCT virtual buckets so we can migrate Alice alone!
+    let mut s0_by_bucket: Vec<(u16, u128)> = Vec::new();
+    for id in 6000u128..6500 {
+        if cluster.shard_of(id) == 0 {
+            let b = cluster.bucket_of(id).unwrap();
+            if !s0_by_bucket.iter().any(|(eb, _)| *eb == b) {
+                s0_by_bucket.push((b, id));
+                if s0_by_bucket.len() == 4 {
+                    break;
+                }
+            }
+        }
+    }
+    let (_, int_gl) = s0_by_bucket[0];
+    let (alice_bucket, alice_s0) = s0_by_bucket[1];
+    let (_, charlie_s0) = s0_by_bucket[2];
+    let (_, loan_s0) = s0_by_bucket[3];
+
+    for sid in 0..2 {
+        cluster
+            .create_account_on_shard(
+                sid,
+                &CreateAccountInput {
+                    id: int_gl,
+                    customer_id: 0,
+                    product_id: 0,
+                    ledger_id: 1,
+                    account_type: AccountType::Revenue,
+                    flags: AccountFlags::IS_SYSTEM_GL,
+                    overdraft_limit: None,
+                    min_balance: None,
+                    max_single_debit: None,
+                    code: 0,
+                    name: FixedStr::from_str_trunc("INT-GL"),
+                },
+            )
+            .unwrap();
+    }
+    cluster
+        .create_product(&CreateProductInput {
+            id: 20,
+            code: FixedStr::from_str_trunc("LOAN-1"),
+            name: FixedStr::from_str_trunc("Personal Loan"),
+            category: ProductCategory::Loan,
+            ledger_id: 1,
+            annual_interest_rate_ppm: 120_000,
+            day_count: DayCountConvention::Act365Fixed,
+            min_balance_for_interest: 0,
+            monthly_maintenance_fee: 0,
+            transfer_fee_flat: 0,
+            transfer_fee_bps: 0,
+            transfer_fee_min: 0,
+            transfer_fee_max: 0,
+            default_overdraft_limit: 0,
+            min_balance: 0,
+            max_single_debit: 0,
+            interest_gl_account_id: int_gl,
+            fee_income_gl_account_id: 0,
+        })
+        .unwrap();
+    for (aid, atype, prod_id, name) in [
+        (alice_s0, AccountType::Liability, 0, "ALICE"),
+        (charlie_s0, AccountType::Liability, 0, "CHARLIE"),
+        (loan_s0, AccountType::Asset, 20, "LOAN"),
+    ] {
+        cluster
+            .create_account(&CreateAccountInput {
+                id: aid,
+                customer_id: 1001,
+                product_id: prod_id,
+                ledger_id: 1,
+                account_type: atype,
+                flags: AccountFlags::NONE,
+                overdraft_limit: Some(0),
+                min_balance: Some(0),
+                max_single_debit: Some(0),
+                code: 0,
+                name: FixedStr::from_str_trunc(name),
+            })
+            .unwrap();
+    }
+
+    // 1. Simulate coordinator crash right after Shard 0 committed `disburse_loan(70001)` (250_000)
+    //    AND after Shard 0 committed an atomic LINKED batch (`70002`, `70003`) — leaving ALOC(Intent)s!
+    let disb_out = svc_s0
+        .client()
+        .disburse_loan(70001, loan_s0, alice_s0, 250_000, FixedStr::empty())
+        .unwrap();
+    assert!(matches!(disb_out, TransferOutcome::Committed { .. }));
+    let disb_tx = TransferInput {
+        id: 70001,
+        debit_account_id: loan_s0,
+        credit_account_id: alice_s0,
+        ledger_id: 1,
+        amount: 250_000,
+        pending_id: 0,
+        timeout_secs: 0,
+        code: transfer_code::LOAN_DISBURSEMENT,
+        flags: TransferFlags::NONE,
+        memo: FixedStr::empty(),
+    };
+
+    let leg1 = TransferInput {
+        id: 70002,
+        debit_account_id: alice_s0,
+        credit_account_id: charlie_s0,
+        ledger_id: 1,
+        amount: 40_000,
+        pending_id: 0,
+        timeout_secs: 0,
+        code: transfer_code::STANDARD,
+        flags: TransferFlags::LINKED,
+        memo: FixedStr::from_str_trunc("l1"),
+    };
+    let leg2 = TransferInput {
+        id: 70003,
+        debit_account_id: charlie_s0,
+        credit_account_id: alice_s0,
+        ledger_id: 1,
+        amount: 10_000,
+        pending_id: 0,
+        timeout_secs: 0,
+        code: transfer_code::STANDARD,
+        flags: TransferFlags::NONE,
+        memo: FixedStr::from_str_trunc("l2"),
+    };
+    let linked_outs = svc_s0
+        .client()
+        .submit_transfers(vec![leg1.clone(), leg2.clone()])
+        .unwrap();
+    assert!(
+        linked_outs
+            .iter()
+            .all(|o| matches!(o, TransferOutcome::Committed { .. }))
+    );
+    drop(cluster);
+
+    let mut log_bytes = fs::read(coord_dir.join("coord-2pc.log")).unwrap_or_default();
+    for (tid, fp) in [
+        (70001, disb_tx.canonical_fingerprint()),
+        (70002, leg1.canonical_fingerprint()),
+        (70003, leg2.canonical_fingerprint()),
+    ] {
+        log_bytes.extend_from_slice(&encode_coord_aloc_v2_frame(&LocalRoutedRecord {
+            tx_id: tid,
+            state: LocalTxState::Intent,
+            origin_shard: 0,
+            fingerprint: fp,
+            lsn: 0,
+            amount: 0,
+            status: TransferStatus::Pending,
+        }));
+    }
+    fs::write(coord_dir.join("coord-2pc.log"), &log_bytes).unwrap();
+
+    // Restart coordinator WITHOUT running `recover_in_flight()` yet!
+    let cluster2 = ShardedCluster::new(
+        vec![
+            ShardEndpoint::local(svc_s0.client()),
+            ShardEndpoint::local(svc_s1.client()),
+        ],
+        ShardStrategy::VirtualBuckets { num_buckets: 16 },
+        Some(coord_dir.clone()),
+        false,
+    )
+    .unwrap();
+
+    // P0 #1 attack A: Temporarily freeze customer 1001, retry `disburse_loan(70001)` -> returns
+    // `Err(CustomerInactive)`. Pre-existing ALOC(Intent) MUST NOT be erased!
+    cluster2
+        .update_customer(1001, Some(CustomerStatus::Frozen), None, None)
+        .unwrap();
+    let err = cluster2
+        .disburse_loan(70001, loan_s0, alice_s0, 250_000, FixedStr::empty())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CustomerInactive);
+
+    // Unfreeze customer before running unprivileged Client-plane erasure attacks on Shard 0!
+    cluster2
+        .update_customer(1001, Some(CustomerStatus::Active), None, None)
+        .unwrap();
+
+    // P0 #1 attack B (LINKED short-circuit): Unprivileged client wraps pre-existing ALOC(Intent)
+    // tx 70001 (and 70002) as leg 1 behind a deliberately failing leg 0 (`ZeroAmountTransfer`, LINKED).
+    // `record_local_outcomes` MUST NOT erase 70001 (it reconciles it read-only to Committed)!
+    let poison_leg0 = TransferInput {
+        id: 70090,
+        debit_account_id: alice_s0,
+        credit_account_id: charlie_s0,
+        ledger_id: 1,
+        amount: 0, // deterministic failure!
+        pending_id: 0,
+        timeout_secs: 0,
+        code: transfer_code::STANDARD,
+        flags: TransferFlags::LINKED,
+        memo: FixedStr::empty(),
+    };
+    let attack_batch = cluster2
+        .submit_transfers_batch(vec![poison_leg0, disb_tx.clone()])
+        .unwrap();
+    assert!(matches!(
+        attack_batch[1],
+        TransferOutcome::Rejected {
+            id: 70001,
+            code: ErrorCode::LinkedTransferFailed,
+            ..
+        }
+    ));
+
+    // P0 #1 attack C (unknown / internal flag bits stripped by canonical_fingerprint):
+    // MUST be rejected upfront with InvalidTransferFlags without touching ALOC(Intent)!
+    let mut bad_flags_leg1 = leg1.clone();
+    bad_flags_leg1.flags = TransferFlags::from_bits(leg1.flags.bits() | (1 << 10));
+    assert_eq!(
+        cluster2.submit_transfer(bad_flags_leg1).unwrap_err().code,
+        ErrorCode::InvalidTransferFlags
+    );
+    let mut internal_flags_leg1 = leg1.clone();
+    internal_flags_leg1.flags = leg1.flags.union(TransferFlags::SYSTEM_EXEMPT_LIMITS);
+    assert_eq!(
+        cluster2
+            .submit_transfer(internal_flags_leg1)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidTransferFlags
+    );
+
+    // Now migrate Alice's bucket to Shard 1 (splitting Alice from Loan & Charlie!)
+    cluster2.migrate_bucket(alice_bucket, 1).unwrap();
+
+    // Retry `disburse_loan(70001)` after migration -> MUST resolve pre-existing Intent on Shard 0
+    // and return IdempotentExists (ZERO double-disbursement!)
+    let retry_disb = cluster2
+        .disburse_loan(70001, loan_s0, alice_s0, 250_000, FixedStr::empty())
+        .unwrap();
+    assert!(
+        matches!(
+            retry_disb,
+            TransferOutcome::IdempotentExists {
+                id: 70001,
+                amount: 250_000,
+                ..
+            }
+        ),
+        "pre-existing ALOC(Intent) was erased! got: {retry_disb:?}"
+    );
+
+    // P2 #5: Retry migrated LINKED batch (70002, 70003) whose Intent was NEVER recovered before migration
+    // -> MUST resolve both Intents on Shard 0 and return IdempotentExists (NOT 400 cross-shard LINKED)!
+    let retry_linked = cluster2.submit_transfers_batch(vec![leg1, leg2]).unwrap();
+    assert_eq!(retry_linked.len(), 2);
+    assert!(
+        matches!(
+            retry_linked[0],
+            TransferOutcome::IdempotentExists {
+                id: 70002,
+                amount: 40_000,
+                ..
+            }
+        ) && matches!(
+            retry_linked[1],
+            TransferOutcome::IdempotentExists {
+                id: 70003,
+                amount: 10_000,
+                ..
+            }
+        ),
+        "expected IdempotentExists for migrated LINKED batch, got: {retry_linked:?}"
+    );
+
+    // Verify Alice's exact balance (+250_000 - 40_000 + 10_000 = 220_000) & global balance!
+    assert_eq!(
+        cluster2
+            .get_account(alice_s0)
+            .unwrap()
+            .posted_balance()
+            .unwrap(),
+        220_000
+    );
+    assert!(
+        cluster2
+            .consolidated_trial_balance()
+            .unwrap()
+            .all_globally_balanced
+    );
+
+    svc_s0.shutdown(false).unwrap();
+    svc_s1.shutdown(false).unwrap();
+    let _ = fs::remove_dir_all(&dir_s0);
+    let _ = fs::remove_dir_all(&dir_s1);
     let _ = fs::remove_dir_all(&coord_dir);
 }

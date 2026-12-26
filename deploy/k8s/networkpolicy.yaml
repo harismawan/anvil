@@ -87,7 +87,8 @@ spec:
 ---
 # Router accepts client HTTP (8080) ONLY from Axle Ingress controller (`axle-system`)
 # and designated ops pods (`anvil.io/role: ops`), and admin HTTP (9090) ONLY from ops pods.
-# Router egress is strictly confined to backend shard Binary TCP (7000), defeating SSRF / metadata exfil.
+# Router egress is strictly confined to backend shard Binary TCP (7000) and PostgreSQL
+# (5432 in the `database` namespace for RYOW Hybrid Statements), defeating SSRF / metadata exfil.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -129,6 +130,13 @@ spec:
       ports:
         - protocol: TCP
           port: 7000
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: database
+      ports:
+        - protocol: TCP
+          port: 5432
 ---
 # CDC workers accept no ingress and may ONLY egress to shard Binary TCP (7000)
 # and PostgreSQL (5432 in the `database` namespace).

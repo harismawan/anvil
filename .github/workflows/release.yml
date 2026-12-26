@@ -21,7 +21,7 @@ jobs:
       created: ${{ steps.meta.outputs.created }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Verify tag matches Cargo.toml, CHANGELOG.md, Dockerfile, and K8s kustomization
+      - name: Verify tag matches Cargo.toml, CHANGELOG.md, Dockerfile, OpenAPI, and K8s kustomization
         id: meta
         run: |
           python3 - <<'PY'
@@ -53,6 +53,14 @@ jobs:
               got = m_df.group(1) if m_df else "<missing>"
               sys.exit(
                   f"ERROR: Dockerfile ARG VERSION='{got}' does not match tag version '{tag_version}'"
+              )
+
+          openapi = open("docs/openapi.yaml", encoding="utf-8").read()
+          m_oa = re.search(r'^  version:\s*["\']?([^"\'\s]+)["\']?\s*$', openapi, re.M)
+          if not m_oa or m_oa.group(1) != tag_version:
+              got = m_oa.group(1) if m_oa else "<missing>"
+              sys.exit(
+                  f"ERROR: docs/openapi.yaml info.version='{got}' does not match tag version '{tag_version}'"
               )
 
           is_prerelease = "-" in tag_version

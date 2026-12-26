@@ -155,10 +155,12 @@ Measured on Linux 6.12 x86_64 (Intel Core i5-13400, 8 cores, `rustc 1.100.1`, re
 
 | Benchmark | Throughput | Latency / Efficiency |
 |---|---:|---|
-| In-Memory Batch Engine (`batch=1000`, 100k txs) | **4,530,580 TPS** | 100k transfers in **22.07 ms** (full reconciliation OK) |
-| In-Memory Single Transfer (50k txs) | **3,088,693 TPS** | p50 = **256 ns**, p95 = 362 ns, p99 = 647 ns, p99.9 = 4.94 µs |
-| Durable WAL Batch (`fdatasync`, CRC32C + SHA-256) | **317,292 TPS** | 50k txs in 157.58 ms; cold recovery + SHA-256 audit in **38.42 ms** |
-| Binary TCP Group-Commit (8 workers, `fdatasync`) | **30,216 TPS** | p50 batch = **4.47 ms**, p95 = 11.52 ms, p99 = 11.84 ms (1,500 batches merged) |
-| Beyond-RAM Tiered Cold SSTable (`max_hot=5000`, `fdatasync`) | **110,469 TPS** | **49.9x RAM reduction** (136 KB vs ~6,796 KB), cold lookup p50 = **2 µs**, p99 = 6 µs, recovery **54.34 ms** |
-| 3-Node HA SyncQuorum Replication (**RPO=0**, `fdatasync`) | **30,210 TPS** | Quorum p50 = **6.38 ms**, p95 = 9.66 ms, p99 = 9.85 ms (Primary/Follower `fdatasync` + SHA-256 parity) |
-| 4-Shard Horizontal Scale-Out (Binary TCP, `fdatasync`) | **352,203 TPS** (intra) / **127 TPS** (8-worker ACID 2PC) | 80k intra-shard txs in 227.14 ms; 2PC p50 = 59.21 ms; `∑TransitGL == 0` |
+| In-Memory Batch Engine (`batch=1000`, 100k txs) | **4,929,195 TPS** | 100k transfers in **20.29 ms** (full reconciliation OK) |
+| In-Memory Single Transfer (50k txs) | **3,143,049 TPS** | p50 = **250 ns**, p95 = 379 ns, p99 = 663 ns, p99.9 = 4.76 µs |
+| Durable WAL Batch (`fdatasync`, CRC32C + SHA-256) | **217,290 TPS** | 50k txs in 230.11 ms; cold recovery + SHA-256 audit in **38.20 ms** |
+| Binary TCP Group-Commit (8 workers, `fdatasync`) | **35,692 TPS** | p50 batch = **4.40 ms**, p95 = 4.70 ms, p99 = 7.63 ms (1,500 batches merged) |
+| Beyond-RAM Tiered Cold SSTable (`max_hot=5000`, `fdatasync`) | **112,098 TPS** (write) / **384,236 RPS** (cold lookup) | **49.9x RAM reduction** (136 KB vs ~6,796 KB), cold lookup p50 = **2 µs**, p99 = 6 µs, recovery **52.60 ms** |
+| 3-Node HA SyncQuorum Replication (**RPO=0**, `fdatasync`) | **32,290 TPS** | Quorum p50 = **6.28 ms**, p95 = 6.83 ms, p99 = 7.60 ms (Primary/Follower `fdatasync` + SHA-256 parity) |
+| 4-Shard Horizontal Scale-Out (Binary TCP, `fdatasync`) | **365,698 TPS** (intra) / **129 TPS** (8-worker ACID 2PC) | 80k intra-shard txs in 218.76 ms; 2PC p50 = 58.70 ms; `∑TransitGL == 0` |
+| End-to-End HTTP/1.1 Router Gateway (`anvil-router`, VirtualBuckets=64, 2 shards, Cold SSTable, 8 workers) | **8,100 TPS** (batch=50) / **116 TPS** (2PC) / **4,075 RPS** (cold stmt) / **51,939 RPS** (cold lookup) | Batch p50 = **46.04 ms**; Cold Stmt p50 = **1.72 ms** (p99 = 3.51 ms); Cold Lookup p50 = **76 µs** (p99 = 498 µs) |
+| Live PostgreSQL 16 Hybrid CDC + Router RYOW (`--pg-dsn`, `scram-sha-256`, `PgPool`, 2 shards, 8 workers) | **32,847 TPS** (Set-Based CDC) / **2,371 RPS** (RYOW stmt) / **11,392 RPS** (PG lookup) | 3,940 txs evicted (`0` Cold SSTables); RYOW Stmt p50 = **2.84 ms** (p99 = 8.05 ms); PG Lookup p50 = **585 µs** (p99 = 1.62 ms); EOD reconcile **0 drift** |

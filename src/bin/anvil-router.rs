@@ -8,9 +8,9 @@
 //! - Persistent 2PC & bucket-migration crash recovery sweeper
 
 use anvil::{
-    AuthConfig, DEFAULT_VIRTUAL_BUCKETS, NetEndpoint, RemoteShardConfig, RemoteShardTemplate,
-    RouterServer, RouterServerConfig, ShardEndpoint, ShardStrategy, ShardedCluster,
-    build_client_tls_config, build_server_tls_config, signal,
+    AuthConfig, DEFAULT_VIRTUAL_BUCKETS, NetEndpoint, PgConfig, RemoteShardConfig,
+    RemoteShardTemplate, RouterServer, RouterServerConfig, ShardEndpoint, ShardStrategy,
+    ShardedCluster, build_client_tls_config, build_server_tls_config, signal,
 };
 use std::env;
 use std::path::PathBuf;
@@ -48,11 +48,14 @@ fn print_help() {
            --shard-tls-key PATH          Optional router client key PEM for backend shard mTLS\n\
            --shard-tls-server-name NAME  TLS SNI server name for backend shards (default IP)\n\
            --allowed-shard-ips IP,...    Comma-separated IP allowlist for POST /v1/admin/shards (anti-SSRF)\n\
+           --pg-dsn URI                  Optional PostgreSQL DSN for RYOW hybrid statements & archived transfer lookup\n\
+           --pg-dsn-file PATH            Read optional PostgreSQL DSN from file (keeps credentials out of argv)\n\
          \n\
          Environment Variables:\n\
            ANVIL_API_TOKEN               Client Bearer token accepted on --http-addr\n\
            ANVIL_ADMIN_TOKEN             Cluster Admin Bearer token for /v1/admin/*\n\
-           ANVIL_SHARD_ADMIN_TOKEN       Internal privileged token used by router -> backend shards"
+           ANVIL_SHARD_ADMIN_TOKEN       Internal privileged token used by router -> backend shards\n\
+           ANVIL_PG_DSN                  Optional PostgreSQL DSN for RYOW hybrid statements"
     );
 }
 
@@ -81,6 +84,7 @@ fn main() {
     let mut shard_tls_key: Option<PathBuf> = None;
     let mut shard_tls_sni: Option<String> = None;
     let mut allowed_shard_ips: Option<Vec<std::net::IpAddr>> = None;
+    let mut pg_dsn: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -170,6 +174,16 @@ fn main() {
                 }
                 allowed_shard_ips = Some(ips);
             }
+            "--pg-dsn" => {
+                i += 1;
+                pg_dsn = Some(next_arg(&args, i, "--pg-dsn"));
+            }
+            "--pg-dsn-file" => {
+                i += 1;
+                let path = next_arg(&args, i, "--pg-dsn-file");
+                let content = std::fs::read_to_string(&path).unwrap_or_else(die);
+                pg_dsn = Some(content.trim().to_string());
+            }
             other => die(format!("unknown argument '{other}'")),
         }
         i += 1;
@@ -258,6 +272,10 @@ fn main() {
         replication_token: None,
     };
 
+    let pg_config = pg_dsn
+        .or_else(|| env::var("ANVIL_PG_DSN").ok().filter(|s| !s.is_empty()))
+        .map(|dsn| PgConfig::parse_dsn(&dsn).unwrap_or_else(die));
+
     signal::install_shutdown_handlers();
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -279,6 +297,7 @@ fn main() {
         shard_server_name: shard_tls_sni.clone(),
         shard_auth_token: shard_auth_token.clone(),
         allowed_shard_ips: allowed_shard_ips.clone(),
+        pg_config: pg_config.clone(),
         ..RouterServerConfig::default()
     };
 
@@ -293,6 +312,7 @@ fn main() {
             shard_server_name: shard_tls_sni,
             shard_auth_token,
             allowed_shard_ips,
+            pg_config,
             ..RouterServerConfig::default()
         };
         let srv = RouterServer::start(a_addr, Arc::clone(&cluster), Arc::clone(&stop), admin_cfg)

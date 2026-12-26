@@ -9,7 +9,7 @@
 | `anvil-cdc` | Pure-Rust PostgreSQL WAL CDC streamer, checkpoint manager, and cross-system EOD reconciler |
 | `anvil-cluster` | Administrative CLI for multi-shard cluster operations (`add-shard`, `rebalance`, `migrate-bucket`, `failover`, `trial-balance`) |
 | `anvil-cli` | Single-node Binary TCP CLI client & offline cryptographic WAL/Snapshot auditor (`audit <data_dir>`) |
-| `anvil-bench` | Full benchmark suite (in-memory, WAL, group-commit, Cold SSTable, 3-node SyncQuorum HA, 4-shard 2PC) |
+| `anvil-bench` | Full benchmark suite (in-memory, WAL, group-commit, Cold SSTable, 3-node SyncQuorum HA, 4-shard 2PC, HTTP/1.1 `anvil-router` gateway, optional live PostgreSQL Hybrid CDC + RYOW via `--pg-dsn` / `--pg-only`) |
 
 Run any binary with `--help` for complete CLI flags.
 
@@ -112,25 +112,11 @@ Credentials are read from environment variables (or `--pg-dsn-file`) so secrets 
 | `ANVIL_REPLICATION_TOKEN` | `anvil-server`, `anvil-cdc` | Replication & CDC WAL streaming token |
 | `ANVIL_SHARD_ADMIN_TOKEN` | `anvil-router`, `anvil-cluster` | Internal privileged token used by router/CLI → backend shards |
 | `ANVIL_AUTH_TOKEN` | `anvil-cli`, `anvil-cdc` | Generic Binary TCP auth token override |
-| `ANVIL_PG_DSN` | `anvil-cdc` | PostgreSQL DSN (preferred over `--pg-dsn`) |
+| `ANVIL_PG_DSN` | `anvil-cdc`, `anvil-router`, `anvil-bench` (`--pg-bench`/`--pg-only`) | PostgreSQL DSN (CDC streaming in `anvil-cdc`, optional RYOW hybrid statements & archived transfer lookup in `anvil-router`, optional live PG benchmark in `anvil-bench`; preferred over `--pg-dsn`) |
 
-## HTTP/1.1 REST API Reference
+## HTTP/1.1 REST & Binary API Reference
 
-### Single-Node (`anvil-server`)
-
-| Scope | Endpoints |
-|---|---|
-| **Public** | `GET /health` |
-| **Client** | `GET /metrics`, `GET /v1/ledgers`, `POST /v1/customers`, `GET /v1/customers/{id}`, `GET /v1/products`, `GET /v1/products/{id}`, `POST /v1/accounts`, `GET /v1/accounts/{id}`, `GET /v1/accounts/{id}/statement`, `POST /v1/transfers`, `GET /v1/transfers/{id}`, `POST /v1/loans/repay`, `POST /v1/loans/schedule`, `GET /v1/trial-balance` |
-| **Admin** (`--admin-http-addr`) | `POST /v1/ledgers`, `PATCH /v1/customers/{id}`, `POST /v1/products`, `PATCH /v1/accounts/{id}`, `POST /v1/loans/disburse`, `POST /v1/eod`, `POST /v1/snapshots`, `GET /v1/integrity`, `POST /v1/admin/{spill,compact,prune-wal,cdc-ack,promote}`, `GET /v1/cluster/replicas` |
-
-### Cluster Gateway (`anvil-router`)
-
-| Scope | Endpoints |
-|---|---|
-| **Public** | `GET /health` |
-| **Client** | `POST /v1/customers`, `POST /v1/accounts`, `GET /v1/accounts/{id}`, `POST /v1/transfers`, `GET /v1/trial-balance` |
-| **Admin** (`--admin-http-addr`) | `GET /v1/cluster/topology`, `POST /v1/ledgers`, `POST /v1/products`, `POST /v1/admin/{shards,rebalance,migrate-bucket,failover,recover-2pc}` |
+For full endpoint documentation, request/response schemas, RBAC scopes, `ErrorCode` mappings, and Binary TCP opcodes, see **[API.md](API.md)** and the machine-readable OpenAPI 3.1 specification at **[docs/openapi.yaml](docs/openapi.yaml)**.
 
 ## Container & Kubernetes Deployment
 

@@ -1002,7 +1002,12 @@ fn test_ha_failback_ring_continuity_u64_max_term_sync_quorum_ack_forgery_and_idl
             flags: TransferFlags::NONE,
             memo: FixedStr::empty(),
         };
-        assert!(svc0.client().submit_transfers(vec![tx_real]).unwrap()[0].is_ok());
+        assert!(
+            svc0.client()
+                .submit_transfers(vec![tx_real.clone()])
+                .unwrap()[0]
+                .is_ok()
+        );
         drop(cluster);
 
         // Inject conflicting ALOC(Intent) for tx 999 with DIFFERENT amount = 999_999!
@@ -1037,20 +1042,44 @@ fn test_ha_failback_ring_continuity_u64_max_term_sync_quorum_ack_forgery_and_idl
             true,
         )
         .unwrap();
-        let (rec_c, _) = cluster2.recover_in_flight().unwrap();
+        let (rec_c, rec_a) = cluster2.recover_in_flight().unwrap();
         assert_eq!(
             rec_c, 0,
             "mismatched ALOC(Intent) MUST NOT be promoted to Committed"
         );
+        assert_eq!(
+            rec_a, 1,
+            "mismatched ALOC(Intent) must be reconciled as aborted while preserving real tx fingerprint"
+        );
         // Retrying conflicting tx 999 MUST be rejected with IdempotencyConflict!
-        let retry = cluster2.submit_transfer(tx_conflict).unwrap();
-        assert!(matches!(
-            retry,
-            ShardedTransferResult::Local(TransferOutcome::Rejected {
-                code: ErrorCode::IdempotencyConflict,
-                ..
-            })
-        ));
+        let retry = cluster2.submit_transfer(tx_conflict);
+        assert!(
+            matches!(
+                &retry,
+                Err(e) if e.code == ErrorCode::IdempotencyConflict
+            ) || matches!(
+                &retry,
+                Ok(ShardedTransferResult::Local(TransferOutcome::Rejected {
+                    code: ErrorCode::IdempotencyConflict,
+                    ..
+                }))
+            ),
+            "expected IdempotencyConflict for conflicting retry, got: {retry:?}"
+        );
+        // Meanwhile, retrying the REAL tx 999 (amount=100) MUST still replay idempotently
+        // from CoordinatorLog so future bucket migrations can never double-spend it!
+        let real_retry = cluster2.submit_transfer(tx_real).unwrap();
+        assert!(
+            matches!(
+                real_retry,
+                ShardedTransferResult::Local(TransferOutcome::IdempotentExists {
+                    id: 999,
+                    amount: 100,
+                    ..
+                })
+            ),
+            "expected IdempotentExists for real tx 999, got: {real_retry:?}"
+        );
     }
 
     svc0.shutdown(false).unwrap();

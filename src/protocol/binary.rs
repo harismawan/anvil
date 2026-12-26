@@ -15,6 +15,7 @@ use crate::domain::customer::{
 };
 use crate::domain::eod::{EodOptions, EodReport, LedgerTrialBalance, TrialBalanceReport};
 use crate::domain::product::{CreateProductInput, DayCountConvention, Product, ProductCategory};
+use crate::domain::statement::{AccountStatement, EntryDirection, StatementEntry};
 use crate::domain::transfer::{Transfer, TransferFlags, TransferInput, TransferStatus};
 use crate::engine::{BankClient, EngineMetrics, ExecutionOrigin, TransferOutcome};
 use crate::error::{BankError, BankResult, ErrorCode};
@@ -26,7 +27,9 @@ use crate::protocol::{
 };
 use crate::storage::codec::{BinReader, BinWriter};
 use crate::tls::parse_server_name;
-use crate::types::{AccountId, Currency, CustomerId, LedgerId, ProductId, TransferId};
+use crate::types::{
+    AccountId, Amount, Currency, CustomerId, FixedStr, LedgerId, ProductId, TimestampNs, TransferId,
+};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -92,6 +95,14 @@ pub enum WireOpcode {
     UpdateCustomer = 35,
     /// Admin demote & retarget follower replicator to a newly promoted Primary (D-P1-01).
     FollowLeader = 36,
+    /// Fetch tamper-evident account statement over `[from_ts_ns, to_ts_ns]` (Hot RAM + Cold SSTables).
+    GetAccountStatement = 37,
+    /// Admin loan disbursement from a Loan account to a target customer account.
+    DisburseLoan = 38,
+    /// Client loan principal and/or interest repayment.
+    RepayLoan = 39,
+    /// Client transfer submission with automatic product fee calculation and atomic 2-leg posting.
+    SubmitTransferWithFee = 40,
 }
 
 impl WireOpcode {
@@ -133,6 +144,10 @@ impl WireOpcode {
             34 => Ok(Self::ListCustomersPage),
             35 => Ok(Self::UpdateCustomer),
             36 => Ok(Self::FollowLeader),
+            37 => Ok(Self::GetAccountStatement),
+            38 => Ok(Self::DisburseLoan),
+            39 => Ok(Self::RepayLoan),
+            40 => Ok(Self::SubmitTransferWithFee),
             _ => Err(BankError::new(
                 ErrorCode::ProtocolError,
                 format!("unknown wire opcode: {v}"),
@@ -163,7 +178,8 @@ impl WireOpcode {
             | Self::ListAccounts
             | Self::ListAccountsPage
             | Self::ListCustomers
-            | Self::ListCustomersPage => AuthScope::Admin,
+            | Self::ListCustomersPage
+            | Self::DisburseLoan => AuthScope::Admin,
             _ => AuthScope::Client,
         }
     }
@@ -191,6 +207,7 @@ impl WireOpcode {
                 | Self::ListAccountsPage
                 | Self::ListCustomers
                 | Self::ListCustomersPage
+                | Self::DisburseLoan
         )
     }
 
@@ -1213,6 +1230,64 @@ fn dispatch_wire_command(
             }
             Ok(())
         }
+        WireOpcode::GetAccountStatement => {
+            let account_id = r.read_u128()?;
+            let from_ts_ns = r.read_u64()?;
+            let to_ts_ns = r.read_u64()?;
+            let stmt = bank.get_statement(account_id, from_ts_ns, to_ts_ns)?;
+            write_account_statement(out, &stmt);
+            Ok(())
+        }
+        WireOpcode::DisburseLoan => {
+            let transfer_id = r.read_u128()?;
+            let loan_account_id = r.read_u128()?;
+            let target_account_id = r.read_u128()?;
+            let amount = r.read_u128()?;
+            let memo = r.read_fixed_str::<64>()?;
+            let outcome = bank.disburse_loan(
+                transfer_id,
+                loan_account_id,
+                target_account_id,
+                amount,
+                memo,
+            )?;
+            write_transfer_outcome(out, &outcome);
+            Ok(())
+        }
+        WireOpcode::RepayLoan => {
+            let principal_tx_id = r.read_u128()?;
+            let interest_tx_id = r.read_u128()?;
+            let source_account_id = r.read_u128()?;
+            let loan_account_id = r.read_u128()?;
+            let principal_amount = r.read_u128()?;
+            let interest_amount = r.read_u128()?;
+            let memo = r.read_fixed_str::<64>()?;
+            let outcomes = bank.repay_loan(
+                principal_tx_id,
+                interest_tx_id,
+                source_account_id,
+                loan_account_id,
+                principal_amount,
+                interest_amount,
+                memo,
+            )?;
+            out.write_u32(outcomes.len() as u32);
+            for o in &outcomes {
+                write_transfer_outcome(out, o);
+            }
+            Ok(())
+        }
+        WireOpcode::SubmitTransferWithFee => {
+            let principal = read_transfer_input(&mut r)?;
+            let fee_transfer_id = r.read_u128()?;
+            let (outcomes, fee) = bank.submit_transfer_with_fee(principal, fee_transfer_id)?;
+            out.write_u128(fee);
+            out.write_u32(outcomes.len() as u32);
+            for o in &outcomes {
+                write_transfer_outcome(out, o);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1964,11 +2039,183 @@ impl BinaryClient {
         let payload = self.call(WireOpcode::UpdateCustomer)?;
         BinReader::new(&payload).read_customer()
     }
+
+    pub fn get_account_statement(
+        &mut self,
+        account_id: AccountId,
+        from_ts_ns: TimestampNs,
+        to_ts_ns: TimestampNs,
+    ) -> BankResult<AccountStatement> {
+        self.req_buf.clear();
+        self.req_buf.write_u128(account_id);
+        self.req_buf.write_u64(from_ts_ns);
+        self.req_buf.write_u64(to_ts_ns);
+        let payload = self.call(WireOpcode::GetAccountStatement)?;
+        read_account_statement(&mut BinReader::new(&payload))
+    }
+
+    pub fn disburse_loan(
+        &mut self,
+        transfer_id: TransferId,
+        loan_account_id: AccountId,
+        target_account_id: AccountId,
+        amount: Amount,
+        memo: FixedStr<64>,
+    ) -> BankResult<TransferOutcome> {
+        self.req_buf.clear();
+        self.req_buf.write_u128(transfer_id);
+        self.req_buf.write_u128(loan_account_id);
+        self.req_buf.write_u128(target_account_id);
+        self.req_buf.write_u128(amount);
+        self.req_buf.write_fixed_str(&memo);
+        let payload = self.call(WireOpcode::DisburseLoan)?;
+        read_transfer_outcome(&mut BinReader::new(&payload))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repay_loan(
+        &mut self,
+        principal_tx_id: TransferId,
+        interest_tx_id: TransferId,
+        source_account_id: AccountId,
+        loan_account_id: AccountId,
+        principal_amount: Amount,
+        interest_amount: Amount,
+        memo: FixedStr<64>,
+    ) -> BankResult<Vec<TransferOutcome>> {
+        self.req_buf.clear();
+        self.req_buf.write_u128(principal_tx_id);
+        self.req_buf.write_u128(interest_tx_id);
+        self.req_buf.write_u128(source_account_id);
+        self.req_buf.write_u128(loan_account_id);
+        self.req_buf.write_u128(principal_amount);
+        self.req_buf.write_u128(interest_amount);
+        self.req_buf.write_fixed_str(&memo);
+        let payload = self.call(WireOpcode::RepayLoan)?;
+        let mut r = BinReader::new(&payload);
+        let count = r.read_u32_count(19)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(read_transfer_outcome(&mut r)?);
+        }
+        Ok(out)
+    }
+
+    pub fn submit_transfer_with_fee(
+        &mut self,
+        principal: &TransferInput,
+        fee_transfer_id: TransferId,
+    ) -> BankResult<(Vec<TransferOutcome>, Amount)> {
+        self.req_buf.clear();
+        write_transfer_input(&mut self.req_buf, principal);
+        self.req_buf.write_u128(fee_transfer_id);
+        let payload = self.call(WireOpcode::SubmitTransferWithFee)?;
+        let mut r = BinReader::new(&payload);
+        let fee = r.read_u128()?;
+        let count = r.read_u32_count(19)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(read_transfer_outcome(&mut r)?);
+        }
+        Ok((out, fee))
+    }
 }
 
 // ============================================================================
 // Wire Payload Serialization Helpers
 // ============================================================================
+
+fn write_account_statement(w: &mut BinWriter, s: &AccountStatement) {
+    w.write_u128(s.account_id);
+    w.write_u32(s.ledger_id);
+    w.write_currency(&s.currency);
+    w.write_u8(s.account_type as u8);
+    w.write_u64(s.from_ts_ns);
+    w.write_u64(s.to_ts_ns);
+    w.write_i128(s.opening_balance);
+    w.write_i128(s.closing_balance);
+    w.write_u128(s.total_debits);
+    w.write_u128(s.total_credits);
+    w.write_bytes(&s.sha256_digest);
+    w.write_u32(s.entries.len() as u32);
+    for e in &s.entries {
+        w.write_u128(e.transfer_id);
+        w.write_u64(e.lsn);
+        w.write_u64(e.timestamp_ns);
+        w.write_u8(match e.direction {
+            EntryDirection::Debit => 1,
+            EntryDirection::Credit => 2,
+        });
+        w.write_u128(e.counterparty_account_id);
+        w.write_u128(e.amount);
+        w.write_i128(e.running_balance);
+        w.write_u16(e.code);
+        w.write_fixed_str(&e.memo);
+    }
+}
+
+fn read_account_statement(r: &mut BinReader<'_>) -> BankResult<AccountStatement> {
+    let account_id = r.read_u128()?;
+    let ledger_id = r.read_u32()?;
+    let currency = r.read_currency()?;
+    let account_type = AccountType::from_u8(r.read_u8()?)?;
+    let from_ts_ns = r.read_u64()?;
+    let to_ts_ns = r.read_u64()?;
+    let opening_balance = r.read_i128()?;
+    let closing_balance = r.read_i128()?;
+    let total_debits = r.read_u128()?;
+    let total_credits = r.read_u128()?;
+    let mut sha256_digest = [0u8; 32];
+    sha256_digest.copy_from_slice(r.read_exact(32)?);
+    // Each serialized StatementEntry is at least 16+8+8+1+16+16+16+2+1 = 84 bytes.
+    let count = r.read_u32_count(84)?;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let transfer_id = r.read_u128()?;
+        let lsn = r.read_u64()?;
+        let timestamp_ns = r.read_u64()?;
+        let direction = match r.read_u8()? {
+            1 => EntryDirection::Debit,
+            2 => EntryDirection::Credit,
+            other => {
+                return Err(BankError::new(
+                    ErrorCode::ProtocolError,
+                    format!("invalid statement EntryDirection: {other}"),
+                ));
+            }
+        };
+        let counterparty_account_id = r.read_u128()?;
+        let amount = r.read_u128()?;
+        let running_balance = r.read_i128()?;
+        let code = r.read_u16()?;
+        let memo = r.read_fixed_str::<64>()?;
+        entries.push(StatementEntry {
+            transfer_id,
+            lsn,
+            timestamp_ns,
+            direction,
+            counterparty_account_id,
+            amount,
+            running_balance,
+            code,
+            memo,
+        });
+    }
+    Ok(AccountStatement {
+        account_id,
+        ledger_id,
+        currency,
+        account_type,
+        from_ts_ns,
+        to_ts_ns,
+        opening_balance,
+        closing_balance,
+        total_debits,
+        total_credits,
+        entries,
+        sha256_digest,
+    })
+}
 
 fn write_opt_u128(w: &mut BinWriter, v: Option<u128>) {
     match v {

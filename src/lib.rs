@@ -25,7 +25,7 @@ pub mod storage;
 pub mod tls;
 pub mod types;
 
-pub use cdc::pg_wire::{PgConfig, PgConnection, PgSslMode};
+pub use cdc::pg_wire::{PgConfig, PgConnection, PgPool, PgPoolGuard, PgSslMode};
 pub use cdc::postgres::{
     CdcSink, CdcWorker, CrossSystemReconcileReport, PG_SCHEMA_SQL, PgLedgerReconcileRow,
     PostgresSink, build_hybrid_ryow_statement, build_init_schema_sql, compile_wal_batch_to_pg_sql,

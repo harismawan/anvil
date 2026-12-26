@@ -263,7 +263,60 @@ fn test_pg_cdc_schema_cte_scram_and_sqli_guards() {
     .unwrap();
     assert!(sql.contains("pg_advisory_xact_lock"));
     assert!(sql.contains("WITH ins AS (INSERT INTO anvil_transfers"));
+    assert!(sql.contains("GROUP BY account_id"));
     assert!(sql.contains("WHERE anvil_cdc_checkpoints.last_lsn < EXCLUDED.last_lsn"));
+
+    // Verify Set-Based Batch CTE merges multiple consecutive standard POSTED transfers into ONE
+    // multi-row INSERT + pre-aggregated `GROUP BY account_id` UPDATE, while flushing strictly
+    // before non-standard (PENDING/REVERSAL) transfers!
+    let mut enc2 = anvil::storage::codec::BinWriter::with_capacity(512);
+    enc2.write_u32(3);
+    for (tid, flags) in [
+        (101u128, TransferFlags::NONE),
+        (102u128, TransferFlags::NONE),
+        (103u128, TransferFlags::PENDING),
+    ] {
+        enc2.write_transfer(&anvil::Transfer {
+            id: tid,
+            debit_account_id: 1001,
+            credit_account_id: 2001,
+            ledger_id: 1,
+            requested_amount: 250,
+            amount: 250,
+            pending_id: 0,
+            timeout_secs: 0,
+            code: transfer_code::STANDARD,
+            flags,
+            status: if flags.contains(TransferFlags::PENDING) {
+                anvil::TransferStatus::Pending
+            } else {
+                anvil::TransferStatus::Posted
+            },
+            lsn: 2,
+            timestamp_ns: 999,
+            memo: FixedStr::empty(),
+        });
+    }
+    let batch_sql = compile_wal_batch_to_pg_sql(
+        0,
+        &[anvil::storage::wal::WalRecord {
+            lsn: 2,
+            timestamp_ns: 999,
+            record_type: WalRecordType::CommitTransferBatch,
+            prev_hash: [1u8; 32],
+            record_hash: [2u8; 32],
+            payload: enc2.into_vec(),
+        }],
+    )
+    .unwrap();
+    // 2 INSERT statements total: 1 batched (101 + 102) + 1 single PENDING (103)
+    assert_eq!(
+        batch_sql.matches("INSERT INTO anvil_transfers").count(),
+        2,
+        "expected 101+102 merged into 1 multi-row CTE and 103 flushed separately:\n{batch_sql}"
+    );
+    assert!(batch_sql.contains("VALUES (0, 101,") && batch_sql.contains(", (0, 102,"));
+    assert!(batch_sql.contains("VALUES (0, 103,"));
 
     // S-08: Unbounded PBKDF2 iterations (`u32::MAX`) and empty server nonce MUST be rejected!
     let mut scram = ScramClientState::new("clientnonce123");

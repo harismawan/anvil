@@ -12,15 +12,21 @@
 //! - **Hardened HTTP/1.1 Parser**: Same RFC 9112 anti-smuggling, `431` bounded header line,
 //!   Slowloris wall-clock deadline, and `max_connections` DoS protections as `HttpServer`.
 
+use crate::cdc::pg_wire::{PgConfig, PgPool};
 use crate::cluster::shard::{
     RemoteShardConfig, ShardEndpoint, ShardStrategy, ShardedCluster, ShardedTransferResult,
 };
 use crate::domain::account::{Account, AccountFlags, AccountType, CreateAccountInput};
-use crate::domain::customer::{CreateCustomerInput, CustomerType, KycTier};
-use crate::domain::product::{CreateProductInput, DayCountConvention, ProductCategory};
-use crate::domain::transfer::{TransferFlags, TransferInput, transfer_code};
-use crate::engine::{ExecutionOrigin, TransferOutcome};
+use crate::domain::customer::{
+    CreateCustomerInput, Customer, CustomerStatus, CustomerType, KycTier,
+};
+use crate::domain::interest::{LoanAmortizationSchedule, generate_loan_schedule};
+use crate::domain::product::{CreateProductInput, DayCountConvention, Product, ProductCategory};
+use crate::domain::statement::AccountStatement;
+use crate::domain::transfer::{Transfer, TransferFlags, TransferInput, transfer_code};
+use crate::engine::{ExecutionOrigin, MAX_TRANSFER_BATCH_SIZE, TransferOutcome};
 use crate::error::{BankError, BankResult, ErrorCode};
+use crate::hash::hex_encode;
 use crate::protocol::json::{JsonValue, JsonWriter, parse_json};
 use crate::protocol::{
     AuthConfig, AuthScope, ConnectionGuard, NetEndpoint, NetStream, canonical_ip,
@@ -61,6 +67,9 @@ pub struct RouterServerConfig {
     pub shard_auth_token: Option<String>,
     /// Optional explicit IP allowlist for `POST /v1/admin/shards` (defeats SSRF/token exfil, R2-P1-04).
     pub allowed_shard_ips: Option<Vec<IpAddr>>,
+    /// Optional PostgreSQL CDC archive config enabling automatic cluster-wide RYOW Hybrid
+    /// Statements (`GET /v1/accounts/{id}/statement`) and evicted transfer lookups (`GET /v1/transfers/{id}`).
+    pub pg_config: Option<PgConfig>,
 }
 
 impl Default for RouterServerConfig {
@@ -79,6 +88,7 @@ impl Default for RouterServerConfig {
             shard_server_name: None,
             shard_auth_token: None,
             allowed_shard_ips: None,
+            pg_config: None,
         }
     }
 }
@@ -113,6 +123,10 @@ impl RouterServer {
         let active_conns = Arc::new(AtomicUsize::new(0));
         let active_accept = Arc::clone(&active_conns);
         let stop = Arc::clone(&shutdown);
+        let pg_pool = cfg
+            .pg_config
+            .clone()
+            .map(|pc| Arc::new(PgPool::new(pc, 16)));
         let cfg = Arc::new(cfg);
 
         // Background 2PC & migration recovery sweeper
@@ -160,6 +174,7 @@ impl RouterServer {
         let accept_cluster = Arc::clone(&cluster);
         let accept_stop = Arc::clone(&stop);
         let accept_cfg = Arc::clone(&cfg);
+        let accept_pg_pool = pg_pool.clone();
         let accept_handle = thread::Builder::new()
             .name("anvil-router-accept".to_string())
             .spawn(move || {
@@ -180,11 +195,12 @@ impl RouterServer {
                             let c = Arc::clone(&accept_cluster);
                             let cs = Arc::clone(&accept_stop);
                             let cc = Arc::clone(&accept_cfg);
+                            let cp = accept_pg_pool.clone();
                             let _ = thread::Builder::new()
                                 .name("anvil-router-conn".to_string())
                                 .spawn(move || {
                                     let _guard = guard;
-                                    handle_router_connection(stream, c, cs, cc);
+                                    handle_router_connection(stream, c, cs, cc, cp);
                                 });
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -312,6 +328,7 @@ fn handle_router_connection(
     cluster: Arc<ShardedCluster>,
     stop: Arc<AtomicBool>,
     cfg: Arc<RouterServerConfig>,
+    pg_pool: Option<Arc<PgPool>>,
 ) {
     let net = if let Some(tls_cfg) = &cfg.tls {
         match complete_server_tls_handshake(
@@ -524,10 +541,7 @@ fn handle_router_connection(
             break;
         }
 
-        let path = target
-            .split_once('?')
-            .map(|(p, _)| p)
-            .unwrap_or(target.as_str());
+        let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
         if path.contains("//") || path.contains("..") {
             let (st, j) = error_response(BankError::new(
                 ErrorCode::InvalidInput,
@@ -601,8 +615,16 @@ fn handle_router_connection(
         };
         reader.get_mut().set_read_deadline(None);
 
-        let (status, json_body) =
-            dispatch_router_http(&cluster, &cfg, &method, path, auth_header.as_deref(), &body);
+        let (status, json_body) = dispatch_router_http(
+            &cluster,
+            &cfg,
+            pg_pool.as_deref(),
+            &method,
+            path,
+            query,
+            auth_header.as_deref(),
+            &body,
+        );
 
         if write_http_response(
             reader.get_mut(),
@@ -620,16 +642,22 @@ fn handle_router_connection(
 }
 
 fn route_scope(method: &str, path: &str) -> (AuthScope, bool) {
-    if method == "GET" && path == "/health" {
-        return (AuthScope::Public, false);
+    let segs: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match (method, segs.as_slice()) {
+        ("GET", ["health"]) => (AuthScope::Public, false),
+        ("POST", ["v1", "admin", ..])
+        | ("GET", ["v1", "cluster", ..])
+        | ("POST", ["v1", "ledgers"])
+        | ("POST", ["v1", "products"])
+        | ("POST", ["v1", "loans", "disburse"])
+        | ("PATCH", ["v1", "accounts", _])
+        | ("PATCH", ["v1", "customers", _]) => (AuthScope::Admin, true),
+        _ => (AuthScope::Client, false),
     }
-    if path.starts_with("/v1/admin/")
-        || (method == "GET" && path == "/v1/cluster/topology")
-        || (method == "POST" && (path == "/v1/ledgers" || path == "/v1/products"))
-    {
-        return (AuthScope::Admin, true);
-    }
-    (AuthScope::Client, false)
 }
 
 fn extract_bearer_token(auth_header: Option<&str>) -> Option<&str> {
@@ -644,11 +672,14 @@ fn extract_bearer_token(auth_header: Option<&str>) -> Option<&str> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_router_http(
     cluster: &ShardedCluster,
     cfg: &RouterServerConfig,
+    pg_pool: Option<&PgPool>,
     method: &str,
     path: &str,
+    query: &str,
     auth_header: Option<&str>,
     body: &[u8],
 ) -> (u16, String) {
@@ -667,17 +698,29 @@ fn dispatch_router_http(
     let is_admin_caller = cfg.allow_admin_routes
         && (!cfg.auth.is_enabled() || cfg.auth.authorize(AuthScope::Admin, token).is_ok());
 
-    match route_request(cluster, cfg, method, path, is_admin_caller, body) {
+    match route_request(
+        cluster,
+        cfg,
+        pg_pool,
+        method,
+        path,
+        query,
+        is_admin_caller,
+        body,
+    ) {
         Ok((status, json)) => (status, json),
         Err(e) => error_response(e),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_request(
     cluster: &ShardedCluster,
     cfg: &RouterServerConfig,
+    pg_pool: Option<&PgPool>,
     method: &str,
     path: &str,
+    query: &str,
     is_admin_caller: bool,
     body: &[u8],
 ) -> BankResult<(u16, String)> {
@@ -687,8 +730,13 @@ fn route_request(
             "malformed path containing '//' or '..'",
         ));
     }
-    match (method, path) {
-        ("GET", "/health") => {
+    let segs: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match (method, segs.as_slice()) {
+        ("GET", ["health"]) => {
             let topo = cluster.topology_snapshot();
             let mut j = JsonWriter::new();
             j.push_char('{');
@@ -701,7 +749,75 @@ fn route_request(
             Ok((200, j.into_string()))
         }
 
-        ("GET", "/v1/cluster/topology") => {
+        ("GET", ["metrics"]) => {
+            let topo = cluster.topology_snapshot();
+            let shard_metrics = cluster.cluster_metrics()?;
+            let mut total_accounts = 0u64;
+            let mut total_transfers = 0u64;
+            let mut total_hot = 0u64;
+            let mut total_cold = 0u64;
+            let mut total_evicted = 0u64;
+            let mut total_pending = 0u64;
+            for (_, m) in &shard_metrics {
+                total_accounts = total_accounts.saturating_add(m.account_count);
+                total_transfers = total_transfers.saturating_add(m.transfer_count);
+                total_hot = total_hot.saturating_add(m.hot_transfer_count);
+                total_cold = total_cold.saturating_add(m.cold_transfer_count);
+                total_evicted = total_evicted.saturating_add(m.evicted_transfer_count);
+                total_pending = total_pending.saturating_add(m.open_pending_count);
+            }
+            let (ledger_count, customer_count, product_count) = shard_metrics
+                .first()
+                .map(|(_, m)| (m.ledger_count, m.customer_count, m.product_count))
+                .unwrap_or((0, 0, 0));
+            let mut j = JsonWriter::new();
+            j.push_char('{');
+            j.kv_str("service", "anvil-router", false);
+            j.kv_u64("epoch", topo.epoch, true);
+            j.kv_u64("shard_count", topo.shards.len() as u64, true);
+            j.kv_str("strategy", strategy_name(cluster.strategy()), true);
+            j.kv_u64("ledger_count", ledger_count, true);
+            j.kv_u64("customer_count", customer_count, true);
+            j.kv_u64("product_count", product_count, true);
+            j.kv_u64("total_accounts", total_accounts, true);
+            j.kv_u64("total_transfers", total_transfers, true);
+            j.kv_u64("total_hot_transfers", total_hot, true);
+            j.kv_u64("total_cold_transfers", total_cold, true);
+            j.kv_u64("total_evicted_transfers", total_evicted, true);
+            j.kv_u64("total_open_pending", total_pending, true);
+            j.push_key("shards", true);
+            j.push_char('[');
+            for (idx, (sid, m)) in shard_metrics.iter().enumerate() {
+                if idx > 0 {
+                    j.push_char(',');
+                }
+                j.push_char('{');
+                j.kv_u64("shard_id", *sid as u64, false);
+                j.kv_u64("last_lsn", m.last_lsn, true);
+                j.kv_str("head_hash", &hex_encode(&m.head_hash), true);
+                j.kv_str(
+                    "role",
+                    if m.role_is_primary {
+                        "PRIMARY"
+                    } else {
+                        "FOLLOWER"
+                    },
+                    true,
+                );
+                j.kv_u64("term", m.term, true);
+                j.kv_u64("account_count", m.account_count, true);
+                j.kv_u64("transfer_count", m.transfer_count, true);
+                j.kv_u64("hot_transfer_count", m.hot_transfer_count, true);
+                j.kv_u64("cold_transfer_count", m.cold_transfer_count, true);
+                j.kv_u64("evicted_transfer_count", m.evicted_transfer_count, true);
+                j.kv_u64("open_pending_count", m.open_pending_count, true);
+                j.push_char('}');
+            }
+            j.push_raw("]}");
+            Ok((200, j.into_string()))
+        }
+
+        ("GET", ["v1", "cluster", "topology"]) => {
             let topo = cluster.topology_snapshot();
             let counts = topo.bucket_counts();
             let mut j = JsonWriter::new();
@@ -745,10 +861,22 @@ fn route_request(
             Ok((200, j.into_string()))
         }
 
-        ("POST", "/v1/ledgers") => {
+        ("POST", ["v1", "ledgers"]) => {
             let v = parse_body_json(body)?;
             let ledger_id = v.get_u32("ledger_id")?;
-            let currency = Currency::from_code(v.get_str("currency")?)?;
+            let code = v.get_str("currency")?;
+            let currency = if let Some(num) = v.get_opt_u128("numeric")? {
+                let num_u16 = u16::try_from(num).map_err(|_| {
+                    BankError::new(
+                        ErrorCode::InvalidInput,
+                        "currency numeric code overflows u16",
+                    )
+                })?;
+                let dec = v.get_u8_or("decimals", 2)?;
+                Currency::new(code, num_u16, dec)?
+            } else {
+                Currency::from_code(code)?
+            };
             cluster.register_ledger(ledger_id, currency)?;
             let mut j = JsonWriter::new();
             j.push_char('{');
@@ -759,7 +887,26 @@ fn route_request(
             Ok((201, j.into_string()))
         }
 
-        ("POST", "/v1/customers") => {
+        ("GET", ["v1", "ledgers"]) => {
+            let ledgers = cluster.list_ledgers()?;
+            let mut j = JsonWriter::new();
+            j.push_raw("{\"ledgers\":[");
+            for (i, (id, c)) in ledgers.iter().enumerate() {
+                if i > 0 {
+                    j.push_char(',');
+                }
+                j.push_char('{');
+                j.kv_u32("ledger_id", *id, false);
+                j.kv_str("currency", c.code_str(), true);
+                j.kv_u32("numeric", c.numeric as u32, true);
+                j.kv_u32("decimals", c.decimals as u32, true);
+                j.push_char('}');
+            }
+            j.push_raw("]}");
+            Ok((200, j.into_string()))
+        }
+
+        ("POST", ["v1", "customers"]) => {
             let v = parse_body_json(body)?;
             let input = CreateCustomerInput {
                 id: v.get_u128("id")?,
@@ -767,10 +914,10 @@ fn route_request(
                     v.get_opt_str("customer_type")?.unwrap_or("INDIVIDUAL"),
                 )?,
                 kyc_tier: KycTier::from_str(v.get_opt_str("kyc_tier")?.unwrap_or("FULL"))?,
-                name: FixedStr::from_str_trunc(v.get_str("name")?),
-                external_ref: FixedStr::from_str_trunc(
+                name: FixedStr::from_str_checked(v.get_str("name")?)?,
+                external_ref: FixedStr::from_str_checked(
                     v.get_opt_str("external_ref")?.unwrap_or(""),
-                ),
+                )?,
                 daily_debit_limit: v.get_opt_u128("daily_debit_limit")?.unwrap_or(0),
             };
             let c = cluster.create_customer(&input)?;
@@ -784,26 +931,40 @@ fn route_request(
             Ok((201, j.into_string()))
         }
 
-        ("POST", "/v1/products") => {
+        ("GET", ["v1", "customers", id_str]) => {
+            let id = parse_path_u128(id_str)?;
+            let c = cluster.get_customer(id)?;
+            Ok((200, encode_customer_json(&c)))
+        }
+
+        ("PATCH", ["v1", "customers", id_str]) => {
+            let id = parse_path_u128(id_str)?;
+            let v = parse_body_json(body)?;
+            let status = match v.get_opt_str("status")? {
+                Some(s) => Some(CustomerStatus::from_str(s)?),
+                None => None,
+            };
+            let kyc_tier = match v.get_opt_str("kyc_tier")? {
+                Some(s) => Some(KycTier::from_str(s)?),
+                None => None,
+            };
+            let daily_debit_limit = v.get_opt_u128("daily_debit_limit")?;
+            let c = cluster.update_customer(id, status, kyc_tier, daily_debit_limit)?;
+            Ok((200, encode_customer_json(&c)))
+        }
+
+        ("POST", ["v1", "products"]) => {
             let v = parse_body_json(body)?;
             let input = CreateProductInput {
                 id: v.get_u32("id")?,
-                code: FixedStr::from_str_trunc(v.get_str("code")?),
-                name: FixedStr::from_str_trunc(v.get_str("name")?),
+                code: FixedStr::from_str_checked(v.get_str("code")?)?,
+                name: FixedStr::from_str_checked(v.get_str("name")?)?,
                 category: ProductCategory::from_str(v.get_str("category")?)?,
                 ledger_id: v.get_u32("ledger_id")?,
                 annual_interest_rate_ppm: v.get_u32_or("annual_interest_rate_ppm", 0)?,
-                day_count: match v.get_opt_str("day_count")?.unwrap_or("ACT_365") {
-                    "ACT365" | "ACT_365" => DayCountConvention::Act365Fixed,
-                    "ACT360" | "ACT_360" => DayCountConvention::Act360,
-                    "ACT366" | "ACT_366" => DayCountConvention::Act366,
-                    other => {
-                        return Err(BankError::new(
-                            ErrorCode::InvalidInput,
-                            format!("unsupported day_count '{other}'"),
-                        ));
-                    }
-                },
+                day_count: DayCountConvention::from_str(
+                    v.get_opt_str("day_count")?.unwrap_or("ACT_365"),
+                )?,
                 min_balance_for_interest: v.get_opt_u128("min_balance_for_interest")?.unwrap_or(0),
                 monthly_maintenance_fee: v.get_opt_u128("monthly_maintenance_fee")?.unwrap_or(0),
                 transfer_fee_flat: v.get_opt_u128("transfer_fee_flat")?.unwrap_or(0),
@@ -827,31 +988,86 @@ fn route_request(
             Ok((201, j.into_string()))
         }
 
-        ("POST", "/v1/accounts") => {
+        ("GET", ["v1", "products"]) => {
+            let prods = cluster.list_products()?;
+            let mut j = JsonWriter::new();
+            j.push_raw("{\"products\":[");
+            for (i, p) in prods.iter().enumerate() {
+                if i > 0 {
+                    j.push_char(',');
+                }
+                j.push_raw(&encode_product_json(p));
+            }
+            j.push_raw("]}");
+            Ok((200, j.into_string()))
+        }
+
+        ("GET", ["v1", "products", id_str]) => {
+            let id: u32 = id_str.parse().map_err(|_| {
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid product id '{id_str}'"),
+                )
+            })?;
+            let p = cluster.get_product(id)?;
+            Ok((200, encode_product_json(&p)))
+        }
+
+        ("POST", ["v1", "accounts"]) => {
             let v = parse_body_json(body)?;
-            let acct_type = AccountType::from_str(v.get_str("account_type")?)?;
+            let product_id = v.get_u32_or("product_id", 0)?;
+            let (default_type, default_flags) = if product_id != 0 {
+                if let Ok(p) = cluster.get_product(product_id) {
+                    (
+                        p.category.default_account_type(),
+                        p.category.default_account_flags(),
+                    )
+                } else {
+                    (
+                        AccountType::Liability,
+                        AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS,
+                    )
+                }
+            } else if is_admin_caller {
+                (AccountType::Asset, AccountFlags::NONE)
+            } else {
+                (
+                    AccountType::Liability,
+                    AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS,
+                )
+            };
+            let acct_type = match v.get_opt_str("account_type")? {
+                Some(s) => AccountType::from_str(s)?,
+                None => default_type,
+            };
             let flags = match v.get_opt_u128("flags")? {
                 Some(bits) => AccountFlags::from_bits(
                     u32::try_from(bits)
                         .map_err(|_| BankError::new(ErrorCode::InvalidInput, "flags overflow"))?,
                 ),
-                None => match acct_type {
-                    AccountType::Liability => AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS,
-                    _ => AccountFlags::NONE,
-                },
+                None => {
+                    if product_id != 0 {
+                        default_flags
+                    } else {
+                        match acct_type {
+                            AccountType::Liability => AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS,
+                            _ => AccountFlags::NONE,
+                        }
+                    }
+                }
             };
             let input = CreateAccountInput {
                 id: v.get_u128("id")?,
                 customer_id: v.get_opt_u128("customer_id")?.unwrap_or(0),
                 ledger_id: v.get_u32("ledger_id")?,
-                product_id: v.get_u32_or("product_id", 0)?,
+                product_id,
                 account_type: acct_type,
                 flags,
                 overdraft_limit: v.get_opt_u128("overdraft_limit")?,
                 min_balance: v.get_opt_u128("min_balance")?,
                 max_single_debit: v.get_opt_u128("max_single_debit")?,
                 code: v.get_u16_or("code", 0)?,
-                name: FixedStr::from_str_trunc(v.get_opt_str("name")?.unwrap_or("")),
+                name: FixedStr::from_str_checked(v.get_opt_str("name")?.unwrap_or(""))?,
             };
             let explicit_shard = match v.get_opt_u128("shard_id")? {
                 Some(s) => {
@@ -884,89 +1100,190 @@ fn route_request(
             ))
         }
 
-        ("POST", "/v1/transfers") => {
-            let v = parse_body_json(body)?;
-            let input = TransferInput {
-                id: v.get_u128("id")?,
-                debit_account_id: v.get_u128("debit_account_id")?,
-                credit_account_id: v.get_u128("credit_account_id")?,
-                ledger_id: v.get_u32("ledger_id")?,
-                amount: v.get_u128("amount")?,
-                pending_id: v.get_opt_u128("pending_id")?.unwrap_or(0),
-                timeout_secs: v.get_u32_or("timeout_secs", 0)?,
-                code: v.get_u16_or("code", transfer_code::STANDARD)?,
-                flags: TransferFlags::from_bits(v.get_u32_or("flags", 0)?),
-                memo: FixedStr::from_str_trunc(v.get_opt_str("memo")?.unwrap_or("")),
-            };
-            let res = cluster.submit_transfer(input)?;
-            let mut j = JsonWriter::new();
-            j.push_char('{');
-            match res {
-                ShardedTransferResult::Local(outcome) => {
-                    j.kv_str("mode", "local", false);
-                    match outcome {
-                        TransferOutcome::Committed {
-                            id,
-                            lsn,
-                            amount,
-                            status,
-                        } => {
-                            j.kv_str("outcome", "committed", true);
-                            j.kv_u128_str("id", id, true);
-                            j.kv_u64("lsn", lsn, true);
-                            j.kv_u128_str("amount", amount, true);
-                            j.kv_str("status", status.as_str(), true);
-                        }
-                        TransferOutcome::IdempotentExists {
-                            id,
-                            lsn,
-                            amount,
-                            status,
-                        } => {
-                            j.kv_str("outcome", "idempotent_exists", true);
-                            j.kv_u128_str("id", id, true);
-                            j.kv_u64("lsn", lsn, true);
-                            j.kv_u128_str("amount", amount, true);
-                            j.kv_str("status", status.as_str(), true);
-                        }
-                        TransferOutcome::Rejected { id, code, message } => {
-                            j.kv_str("outcome", "rejected", true);
-                            j.kv_u128_str("id", id, true);
-                            j.kv_u64("error_code", code.as_u16() as u64, true);
-                            j.kv_str("message", &message, true);
-                        }
-                    }
-                }
-                ShardedTransferResult::CrossShardCommitted {
-                    tx_id,
-                    debit_shard,
-                    credit_shard,
-                    amount,
-                } => {
-                    j.kv_str("mode", "cross_shard_committed", false);
-                    j.kv_u128_str("id", tx_id, true);
-                    j.kv_u64("debit_shard", debit_shard as u64, true);
-                    j.kv_u64("credit_shard", credit_shard as u64, true);
-                    j.kv_u128_str("amount", amount, true);
-                }
-                ShardedTransferResult::CrossShardAborted {
-                    tx_id,
-                    debit_shard,
-                    credit_shard,
-                    reason,
-                } => {
-                    j.kv_str("mode", "cross_shard_aborted", false);
-                    j.kv_u128_str("id", tx_id, true);
-                    j.kv_u64("debit_shard", debit_shard as u64, true);
-                    j.kv_u64("credit_shard", credit_shard as u64, true);
-                    j.kv_str("reason", &reason, true);
-                }
-            }
-            j.push_char('}');
-            Ok((200, j.into_string()))
+        ("GET", ["v1", "accounts", id_str]) => {
+            let id = parse_path_u128(id_str)?;
+            let (acct, shard_id) = cluster.get_account_with_shard(id)?;
+            Ok((
+                200,
+                encode_account_json(&acct, shard_id, cluster.bucket_of(id))?,
+            ))
         }
 
-        ("GET", "/v1/trial-balance") => {
+        ("PATCH", ["v1", "accounts", id_str]) => {
+            let id = parse_path_u128(id_str)?;
+            let v = parse_body_json(body)?;
+            let flags = match v.get_opt_u128("flags")? {
+                Some(bits) => {
+                    let b32 = u32::try_from(bits).map_err(|_| {
+                        BankError::new(ErrorCode::InvalidInput, "account flags overflow u32")
+                    })?;
+                    Some(AccountFlags::from_bits(b32))
+                }
+                None => None,
+            };
+            let (acct, shard_id) = cluster.update_account(
+                id,
+                flags,
+                v.get_opt_u128("overdraft_limit")?,
+                v.get_opt_u128("min_balance")?,
+                v.get_opt_u128("max_single_debit")?,
+            )?;
+            Ok((
+                200,
+                encode_account_json(&acct, shard_id, cluster.bucket_of(id))?,
+            ))
+        }
+
+        ("GET", ["v1", "accounts", id_str, "statement"]) => {
+            let id = parse_path_u128(id_str)?;
+            let from_ts = parse_query_u64(query, "from")?.unwrap_or(0);
+            let to_ts = parse_query_u64(query, "to")?.unwrap_or(u64::MAX);
+            let stmt = if let Some(pool) = pg_pool {
+                cluster.get_hybrid_ryow_statement_pooled(pool, id, from_ts, to_ts)?
+            } else {
+                cluster.get_account_statement(id, from_ts, to_ts)?
+            };
+            Ok((200, encode_statement_json(&stmt)))
+        }
+
+        ("POST", ["v1", "transfers"]) => {
+            let v = parse_body_json(body)?;
+            if let Some(arr) = v.get("transfers") {
+                let items = arr.as_array()?;
+                if items.len() > MAX_TRANSFER_BATCH_SIZE {
+                    return Err(BankError::new(
+                        ErrorCode::BatchTooLarge,
+                        format!(
+                            "batch size {} exceeds MAX_TRANSFER_BATCH_SIZE ({MAX_TRANSFER_BATCH_SIZE})",
+                            items.len()
+                        ),
+                    ));
+                }
+                let mut inputs = Vec::with_capacity(items.len());
+                for item in items {
+                    inputs.push(parse_transfer_json(item)?);
+                }
+                let outcomes = cluster.submit_transfers_batch(inputs)?;
+                Ok((200, encode_outcomes_json(&outcomes, None)))
+            } else if v.get_bool("apply_product_fee", false)? {
+                let principal = parse_transfer_json(&v)?;
+                let fee_id = v.get_u128("fee_transfer_id")?;
+                let (outcomes, fee) = cluster.submit_transfer_with_fee(principal, fee_id)?;
+                Ok((200, encode_outcomes_json(&outcomes, Some(fee))))
+            } else {
+                let input = parse_transfer_json(&v)?;
+                let res = cluster.submit_transfer(input)?;
+                let mut j = JsonWriter::new();
+                j.push_char('{');
+                match res {
+                    ShardedTransferResult::Local(outcome) => {
+                        j.kv_str("mode", "local", false);
+                        match outcome {
+                            TransferOutcome::Committed {
+                                id,
+                                lsn,
+                                amount,
+                                status,
+                            } => {
+                                j.kv_str("outcome", "committed", true);
+                                j.kv_u128_str("id", id, true);
+                                j.kv_u64("lsn", lsn, true);
+                                j.kv_u128_str("amount", amount, true);
+                                j.kv_str("status", status.as_str(), true);
+                            }
+                            TransferOutcome::IdempotentExists {
+                                id,
+                                lsn,
+                                amount,
+                                status,
+                            } => {
+                                j.kv_str("outcome", "idempotent_exists", true);
+                                j.kv_u128_str("id", id, true);
+                                j.kv_u64("lsn", lsn, true);
+                                j.kv_u128_str("amount", amount, true);
+                                j.kv_str("status", status.as_str(), true);
+                            }
+                            TransferOutcome::Rejected { id, code, message } => {
+                                j.kv_str("outcome", "rejected", true);
+                                j.kv_u128_str("id", id, true);
+                                j.kv_u64("error_code", code.as_u16() as u64, true);
+                                j.kv_str("message", &message, true);
+                            }
+                        }
+                    }
+                    ShardedTransferResult::CrossShardCommitted {
+                        tx_id,
+                        debit_shard,
+                        credit_shard,
+                        amount,
+                    } => {
+                        j.kv_str("mode", "cross_shard_committed", false);
+                        j.kv_u128_str("id", tx_id, true);
+                        j.kv_u64("debit_shard", debit_shard as u64, true);
+                        j.kv_u64("credit_shard", credit_shard as u64, true);
+                        j.kv_u128_str("amount", amount, true);
+                    }
+                    ShardedTransferResult::CrossShardAborted {
+                        tx_id,
+                        debit_shard,
+                        credit_shard,
+                        reason,
+                    } => {
+                        j.kv_str("mode", "cross_shard_aborted", false);
+                        j.kv_u128_str("id", tx_id, true);
+                        j.kv_u64("debit_shard", debit_shard as u64, true);
+                        j.kv_u64("credit_shard", credit_shard as u64, true);
+                        j.kv_str("reason", &reason, true);
+                    }
+                }
+                j.push_char('}');
+                Ok((200, j.into_string()))
+            }
+        }
+
+        ("GET", ["v1", "transfers", id_str]) => {
+            let id = parse_path_u128(id_str)?;
+            let tx = cluster.get_transfer_with_pg_pool(id, pg_pool)?;
+            Ok((200, encode_transfer_json(&tx)))
+        }
+
+        ("POST", ["v1", "loans", "disburse"]) => {
+            let v = parse_body_json(body)?;
+            let outcome = cluster.disburse_loan(
+                v.get_u128("transfer_id")?,
+                v.get_u128("loan_account_id")?,
+                v.get_u128("target_account_id")?,
+                v.get_u128("amount")?,
+                FixedStr::from_str_checked(v.get_opt_str("memo")?.unwrap_or("LOAN DISBURSEMENT"))?,
+            )?;
+            Ok((200, encode_outcomes_json(&[outcome], None)))
+        }
+
+        ("POST", ["v1", "loans", "repay"]) => {
+            let v = parse_body_json(body)?;
+            let outcomes = cluster.repay_loan(
+                v.get_opt_u128("principal_transfer_id")?.unwrap_or(0),
+                v.get_opt_u128("interest_transfer_id")?.unwrap_or(0),
+                v.get_u128("source_account_id")?,
+                v.get_u128("loan_account_id")?,
+                v.get_opt_u128("principal_amount")?.unwrap_or(0),
+                v.get_opt_u128("interest_amount")?.unwrap_or(0),
+                FixedStr::from_str_checked(v.get_opt_str("memo")?.unwrap_or("LOAN REPAYMENT"))?,
+            )?;
+            Ok((200, encode_outcomes_json(&outcomes, None)))
+        }
+
+        ("POST", ["v1", "loans", "schedule"]) => {
+            let v = parse_body_json(body)?;
+            let sched = generate_loan_schedule(
+                v.get_u128("principal")?,
+                v.get_u32("annual_rate_ppm")?,
+                v.get_u32("term_months")?,
+            )?;
+            Ok((200, encode_schedule_json(&sched)))
+        }
+
+        ("GET", ["v1", "trial-balance"]) => {
             let tb = cluster.consolidated_trial_balance()?;
             let mut j = JsonWriter::new();
             j.push_char('{');
@@ -999,7 +1316,7 @@ fn route_request(
         }
 
         // ==================== Cluster Admin Endpoints ====================
-        ("POST", "/v1/admin/shards") => {
+        ("POST", ["v1", "admin", "shards"]) => {
             let v = parse_body_json(body)?;
             let mut endpoints: Vec<NetEndpoint> = Vec::new();
             if let Some(arr_val) = v.get("replicas") {
@@ -1078,7 +1395,7 @@ fn route_request(
             Ok((201, j.into_string()))
         }
 
-        ("POST", "/v1/admin/rebalance") => {
+        ("POST", ["v1", "admin", "rebalance"]) => {
             let rep = cluster.rebalance()?;
             let mut j = JsonWriter::new();
             j.push_char('{');
@@ -1098,7 +1415,7 @@ fn route_request(
             Ok((200, j.into_string()))
         }
 
-        ("POST", "/v1/admin/migrate-bucket") => {
+        ("POST", ["v1", "admin", "migrate-bucket"]) => {
             let v = parse_body_json(body)?;
             let bucket = u16::try_from(v.get_u128("bucket")?)
                 .map_err(|_| BankError::new(ErrorCode::InvalidInput, "bucket overflow"))?;
@@ -1117,7 +1434,7 @@ fn route_request(
             Ok((200, j.into_string()))
         }
 
-        ("POST", "/v1/admin/failover") => {
+        ("POST", ["v1", "admin", "failover"]) => {
             let v = parse_body_json(body)?;
             let shard_id = usize::try_from(v.get_u128("shard_id")?)
                 .map_err(|_| BankError::new(ErrorCode::InvalidInput, "shard_id overflow"))?;
@@ -1148,7 +1465,7 @@ fn route_request(
             Ok((200, j.into_string()))
         }
 
-        ("POST", "/v1/admin/recover-2pc") => {
+        ("POST", ["v1", "admin", "recover-2pc"]) => {
             let (c, a, mig) = cluster.recover_all()?;
             let mut j = JsonWriter::new();
             j.push_char('{');
@@ -1159,24 +1476,250 @@ fn route_request(
             Ok((200, j.into_string()))
         }
 
-        // Dynamic path: GET /v1/accounts/{id}
-        ("GET", p) if p.starts_with("/v1/accounts/") => {
-            let raw_id = &p["/v1/accounts/".len()..];
-            let id: u128 = raw_id
-                .parse()
-                .map_err(|_| BankError::new(ErrorCode::InvalidInput, "invalid account id"))?;
-            let (acct, shard_id) = cluster.get_account_with_shard(id)?;
-            Ok((
-                200,
-                encode_account_json(&acct, shard_id, cluster.bucket_of(id))?,
-            ))
-        }
-
         _ => Err(BankError::new(
             ErrorCode::NotFound,
             format!("route not found: {method} {path}"),
         )),
     }
+}
+
+fn parse_path_u128(s: &str) -> BankResult<u128> {
+    s.parse::<u128>().map_err(|_| {
+        BankError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid u128 path id '{s}'"),
+        )
+    })
+}
+
+fn parse_query_u64(query: &str, key: &str) -> BankResult<Option<u64>> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            let parsed = v.parse::<u64>().map_err(|_| {
+                BankError::new(
+                    ErrorCode::InvalidTimestamp,
+                    format!("invalid u64 query parameter '{key}': '{v}'"),
+                )
+            })?;
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_transfer_json(v: &JsonValue) -> BankResult<TransferInput> {
+    let mut flags = TransferFlags::from_bits(v.get_u32_or("flags", 0)?);
+    if v.get_bool("linked", false)? {
+        flags = flags.union(TransferFlags::LINKED);
+    }
+    if v.get_bool("pending", false)? {
+        flags = flags.union(TransferFlags::PENDING);
+    }
+    if v.get_bool("post_pending", false)? {
+        flags = flags.union(TransferFlags::POST_PENDING);
+    }
+    if v.get_bool("void_pending", false)? {
+        flags = flags.union(TransferFlags::VOID_PENDING);
+    }
+    if v.get_bool("reversal", false)? {
+        flags = flags.union(TransferFlags::REVERSAL);
+    }
+    if v.get_bool("balancing_debit", false)? {
+        flags = flags.union(TransferFlags::BALANCING_DEBIT);
+    }
+    if v.get_bool("bypass_min_balance", false)? {
+        flags = flags.union(TransferFlags::BYPASS_MIN_BALANCE);
+    }
+
+    Ok(TransferInput {
+        id: v.get_u128("id")?,
+        debit_account_id: v.get_opt_u128("debit_account_id")?.unwrap_or(0),
+        credit_account_id: v.get_opt_u128("credit_account_id")?.unwrap_or(0),
+        ledger_id: v.get_u32_or("ledger_id", 0)?,
+        amount: v.get_opt_u128("amount")?.unwrap_or(0),
+        pending_id: v.get_opt_u128("pending_id")?.unwrap_or(0),
+        timeout_secs: v.get_u32_or("timeout_secs", 0)?,
+        code: v.get_u16_or("code", transfer_code::STANDARD)?,
+        flags,
+        memo: FixedStr::from_str_checked(v.get_opt_str("memo")?.unwrap_or(""))?,
+    })
+}
+
+fn encode_customer_json(c: &Customer) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_u128_str("id", c.id, false);
+    w.kv_str("customer_type", c.customer_type.as_str(), true);
+    w.kv_str("kyc_tier", c.kyc_tier.as_str(), true);
+    w.kv_str("status", c.status.as_str(), true);
+    w.kv_str("name", c.name.as_str(), true);
+    w.kv_str("external_ref", c.external_ref.as_str(), true);
+    w.kv_u128_str("daily_debit_limit", c.daily_debit_limit, true);
+    w.kv_u64("created_at_ns", c.created_at_ns, true);
+    w.kv_u64("updated_at_ns", c.updated_at_ns, true);
+    w.push_char('}');
+    w.into_string()
+}
+
+fn encode_product_json(p: &Product) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_u32("id", p.id, false);
+    w.kv_str("code", p.code.as_str(), true);
+    w.kv_str("name", p.name.as_str(), true);
+    w.kv_str("category", p.category.as_str(), true);
+    w.kv_u32("ledger_id", p.ledger_id, true);
+    w.kv_str("status", p.status.as_str(), true);
+    w.kv_u32("annual_interest_rate_ppm", p.annual_interest_rate_ppm, true);
+    w.kv_str("day_count", p.day_count.as_str(), true);
+    w.kv_u128_str("min_balance_for_interest", p.min_balance_for_interest, true);
+    w.kv_u128_str("monthly_maintenance_fee", p.monthly_maintenance_fee, true);
+    w.kv_u128_str("transfer_fee_flat", p.transfer_fee_flat, true);
+    w.kv_u32("transfer_fee_bps", p.transfer_fee_bps, true);
+    w.kv_u128_str("transfer_fee_min", p.transfer_fee_min, true);
+    w.kv_u128_str("transfer_fee_max", p.transfer_fee_max, true);
+    w.kv_u128_str("default_overdraft_limit", p.default_overdraft_limit, true);
+    w.kv_u128_str("min_balance", p.min_balance, true);
+    w.kv_u128_str("max_single_debit", p.max_single_debit, true);
+    w.kv_u128_str("interest_gl_account_id", p.interest_gl_account_id, true);
+    w.kv_u128_str("fee_income_gl_account_id", p.fee_income_gl_account_id, true);
+    w.push_char('}');
+    w.into_string()
+}
+
+fn encode_transfer_json(t: &Transfer) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_u128_str("id", t.id, false);
+    w.kv_u128_str("debit_account_id", t.debit_account_id, true);
+    w.kv_u128_str("credit_account_id", t.credit_account_id, true);
+    w.kv_u32("ledger_id", t.ledger_id, true);
+    w.kv_u128_str("amount", t.amount, true);
+    w.kv_u128_str("pending_id", t.pending_id, true);
+    w.kv_u32("code", t.code as u32, true);
+    w.kv_u32("flags", t.flags.bits(), true);
+    w.kv_str("status", t.status.as_str(), true);
+    w.kv_u64("lsn", t.lsn, true);
+    w.kv_u64("timestamp_ns", t.timestamp_ns, true);
+    w.kv_str("memo", t.memo.as_str(), true);
+    w.push_char('}');
+    w.into_string()
+}
+
+fn encode_outcomes_json(outcomes: &[TransferOutcome], fee: Option<u128>) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    if let Some(f) = fee {
+        w.kv_u128_str("computed_fee", f, false);
+        w.push_key("results", true);
+    } else {
+        w.push_key("results", false);
+    }
+    w.push_char('[');
+    for (i, o) in outcomes.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('{');
+        match o {
+            TransferOutcome::Committed {
+                id,
+                lsn,
+                amount,
+                status,
+            } => {
+                w.kv_str("outcome", "COMMITTED", false);
+                w.kv_u128_str("id", *id, true);
+                w.kv_u64("lsn", *lsn, true);
+                w.kv_u128_str("amount", *amount, true);
+                w.kv_str("status", status.as_str(), true);
+            }
+            TransferOutcome::IdempotentExists {
+                id,
+                lsn,
+                amount,
+                status,
+            } => {
+                w.kv_str("outcome", "IDEMPOTENT_EXISTS", false);
+                w.kv_u128_str("id", *id, true);
+                w.kv_u64("lsn", *lsn, true);
+                w.kv_u128_str("amount", *amount, true);
+                w.kv_str("status", status.as_str(), true);
+            }
+            TransferOutcome::Rejected { id, code, message } => {
+                w.kv_str("outcome", "REJECTED", false);
+                w.kv_u128_str("id", *id, true);
+                w.kv_u32("error_code", code.as_u16() as u32, true);
+                w.kv_str("error", &format!("{code:?}"), true);
+                w.kv_str("message", message, true);
+            }
+        }
+        w.push_char('}');
+    }
+    w.push_raw("]}");
+    w.into_string()
+}
+
+fn encode_statement_json(s: &AccountStatement) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_u128_str("account_id", s.account_id, false);
+    w.kv_u32("ledger_id", s.ledger_id, true);
+    w.kv_str("currency", s.currency.code_str(), true);
+    w.kv_i128_str("opening_balance", s.opening_balance, true);
+    w.kv_i128_str("closing_balance", s.closing_balance, true);
+    w.kv_u128_str("total_debits", s.total_debits, true);
+    w.kv_u128_str("total_credits", s.total_credits, true);
+    w.kv_str("sha256_digest", &hex_encode(&s.sha256_digest), true);
+    w.push_key("entries", true);
+    w.push_char('[');
+    for (i, e) in s.entries.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('{');
+        w.kv_u128_str("transfer_id", e.transfer_id, false);
+        w.kv_u64("lsn", e.lsn, true);
+        w.kv_u64("timestamp_ns", e.timestamp_ns, true);
+        w.kv_str("direction", e.direction.as_str(), true);
+        w.kv_u128_str("counterparty_account_id", e.counterparty_account_id, true);
+        w.kv_u128_str("amount", e.amount, true);
+        w.kv_i128_str("running_balance", e.running_balance, true);
+        w.kv_u32("code", e.code as u32, true);
+        w.kv_str("memo", e.memo.as_str(), true);
+        w.push_char('}');
+    }
+    w.push_raw("]}");
+    w.into_string()
+}
+
+fn encode_schedule_json(s: &LoanAmortizationSchedule) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_u128_str("principal", s.principal, false);
+    w.kv_u32("annual_rate_ppm", s.annual_rate_ppm, true);
+    w.kv_u32("term_months", s.term_months, true);
+    w.kv_u128_str("total_payment", s.total_payment, true);
+    w.kv_u128_str("total_interest", s.total_interest, true);
+    w.push_key("installments", true);
+    w.push_char('[');
+    for (i, row) in s.installments.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('{');
+        w.kv_u32("installment_no", row.installment_no, false);
+        w.kv_u128_str("opening_principal", row.opening_principal, true);
+        w.kv_u128_str("payment_amount", row.payment_amount, true);
+        w.kv_u128_str("principal_component", row.principal_component, true);
+        w.kv_u128_str("interest_component", row.interest_component, true);
+        w.kv_u128_str("closing_principal", row.closing_principal, true);
+        w.push_char('}');
+    }
+    w.push_raw("]}");
+    w.into_string()
 }
 
 fn strategy_name(s: ShardStrategy) -> &'static str {

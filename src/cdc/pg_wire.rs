@@ -10,7 +10,9 @@ use crate::protocol::{
 };
 use crate::tls::{build_client_tls_config, parse_server_name};
 use std::io::{Read, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 type RawPgQueryResult = BankResult<(BankResult<Vec<Vec<Option<String>>>>, u8)>;
@@ -200,6 +202,9 @@ fn percent_decode(s: &str) -> String {
 pub struct PgConnection {
     stream: NetStream,
     timeout: Duration,
+    closed: bool,
+    in_tx: bool,
+    broken: bool,
 }
 
 impl PgConnection {
@@ -272,8 +277,12 @@ impl PgConnection {
         let mut conn = Self {
             stream,
             timeout: cfg.timeout,
+            closed: true,
+            in_tx: false,
+            broken: false,
         };
         conn.startup_handshake(cfg)?;
+        conn.closed = false;
         Ok(conn)
     }
 
@@ -501,7 +510,20 @@ impl PgConnection {
         res
     }
 
+    /// Returns `true` iff this session is open, has suffered no transport/protocol errors,
+    /// and is in PostgreSQL Idle (`'I'`) transaction state (safe to return to a connection pool).
+    #[inline]
+    pub fn is_healthy_idle(&self) -> bool {
+        !self.closed && !self.broken && !self.in_tx
+    }
+
     fn query_rows_raw(&mut self, sql: &str) -> RawPgQueryResult {
+        if self.closed || self.broken {
+            return Err(BankError::new(
+                ErrorCode::StorageIo,
+                "PostgreSQL connection is closed or broken",
+            ));
+        }
         if sql.as_bytes().contains(&0) {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
@@ -514,6 +536,14 @@ impl PgConnection {
         let res = self.query_rows_raw_inner(sql, deadline);
         self.stream.set_read_deadline(None);
         self.stream.set_write_deadline(None);
+        match &res {
+            Ok((_, tx_status)) => {
+                self.in_tx = *tx_status != b'I';
+            }
+            Err(_) => {
+                self.broken = true;
+            }
+        }
         res
     }
 
@@ -545,7 +575,13 @@ impl PgConnection {
                     }
                 }
                 b'Z' => {
-                    let tx_status = payload.first().copied().unwrap_or(b'I');
+                    if payload.len() != 1 || !matches!(payload[0], b'I' | b'T' | b'E') {
+                        return Err(BankError::new(
+                            ErrorCode::ProtocolError,
+                            format!("invalid PostgreSQL ReadyForQuery payload: {payload:?}"),
+                        ));
+                    }
+                    let tx_status = payload[0];
                     if let Some(err) = first_error {
                         return Ok((Err(err), tx_status));
                     }
@@ -556,13 +592,22 @@ impl PgConnection {
         }
     }
 
-    /// Gracefully send PostgreSQL Terminate (`'X'`) and close the socket.
-    pub fn close(mut self) {
+    fn send_terminate(&mut self) {
+        if self.closed || self.broken {
+            self.closed = true;
+            return;
+        }
+        self.closed = true;
         self.stream.set_write_deadline(Some(
             Instant::now() + self.timeout.min(Duration::from_secs(2)),
         ));
         let _ = self.write_frontend_msg(b'X', &[]);
         self.stream.set_write_deadline(None);
+    }
+
+    /// Gracefully send PostgreSQL Terminate (`'X'`) and close the socket.
+    pub fn close(mut self) {
+        self.send_terminate();
     }
 
     fn write_frontend_msg(&mut self, tag: u8, body: &[u8]) -> BankResult<()> {
@@ -605,6 +650,250 @@ impl PgConnection {
             Vec::new()
         };
         Ok((tag, body))
+    }
+}
+
+impl Drop for PgConnection {
+    fn drop(&mut self) {
+        self.send_terminate();
+    }
+}
+
+// ============================================================================
+// Bounded Pure-Rust PostgreSQL Connection Pool (`PgPool`)
+// ============================================================================
+
+struct PooledEntry {
+    conn: PgConnection,
+    last_used: Instant,
+}
+
+struct PgPoolState {
+    idle: Vec<PooledEntry>,
+    active: usize,
+}
+
+struct SlotReservation<'a> {
+    pool: &'a PgPool,
+    committed: bool,
+}
+
+impl<'a> SlotReservation<'a> {
+    fn new(pool: &'a PgPool) -> Self {
+        Self {
+            pool,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SlotReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active = st.active.saturating_sub(1);
+            self.pool.cv.notify_one();
+        }
+    }
+}
+
+/// Bounded synchronous PostgreSQL Wire v3 connection pool.
+///
+/// Reuses authenticated TLS + SCRAM-SHA-256 sessions across concurrent HTTP
+/// threads (eliminating per-request TCP/TLS/PBKDF2 handshake overhead), drops
+/// dirty (`in_tx`) or broken sessions automatically, and transparently retries
+/// once when an idle connection was reaped by PostgreSQL or a network timeout.
+pub struct PgPool {
+    cfg: PgConfig,
+    max_size: usize,
+    idle_timeout: Duration,
+    state: Mutex<PgPoolState>,
+    cv: Condvar,
+}
+
+impl PgPool {
+    pub fn new(cfg: PgConfig, max_size: usize) -> Self {
+        Self {
+            cfg,
+            max_size: max_size.max(1),
+            idle_timeout: Duration::from_secs(60),
+            state: Mutex::new(PgPoolState {
+                idle: Vec::new(),
+                active: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    pub fn config(&self) -> &PgConfig {
+        &self.cfg
+    }
+
+    pub fn idle_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .idle
+            .len()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+
+    /// Check out an existing healthy idle connection or dial a new one (bounded by `max_size`).
+    pub fn get(&self) -> BankResult<PgPoolGuard<'_>> {
+        self.acquire(true)
+    }
+
+    /// Dial a brand-new connection within the pool's `max_size` bound (used for stale-socket retry).
+    pub fn get_fresh(&self) -> BankResult<PgPoolGuard<'_>> {
+        self.acquire(false)
+    }
+
+    fn acquire(&self, allow_idle: bool) -> BankResult<PgPoolGuard<'_>> {
+        let deadline = Instant::now() + self.cfg.timeout;
+        loop {
+            let mut expired: Vec<PgConnection> = Vec::new();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+
+            // Evict expired idle sessions (drop outside the mutex so `'X'` terminate never blocks pool).
+            let now = Instant::now();
+            let mut kept = Vec::with_capacity(st.idle.len());
+            for entry in st.idle.drain(..) {
+                if now.duration_since(entry.last_used) < self.idle_timeout
+                    && entry.conn.is_healthy_idle()
+                {
+                    kept.push(entry);
+                } else {
+                    expired.push(entry.conn);
+                }
+            }
+            st.idle = kept;
+
+            if st.active < self.max_size {
+                if allow_idle && let Some(entry) = st.idle.pop() {
+                    st.active += 1;
+                    drop(st);
+                    drop(expired);
+                    return Ok(PgPoolGuard {
+                        pool: self,
+                        conn: Some(entry.conn),
+                        was_reused: true,
+                    });
+                }
+                // Evict one excess idle connection if total live sessions would exceed `max_size`.
+                if st.active + st.idle.len() >= self.max_size
+                    && let Some(evicted) = st.idle.pop()
+                {
+                    expired.push(evicted.conn);
+                }
+                st.active += 1;
+                drop(st);
+                let reservation = SlotReservation::new(self);
+                drop(expired);
+
+                let conn = PgConnection::connect(&self.cfg)?;
+                reservation.commit();
+                return Ok(PgPoolGuard {
+                    pool: self,
+                    conn: Some(conn),
+                    was_reused: false,
+                });
+            }
+
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                drop(st);
+                drop(expired);
+                return Err(BankError::new(
+                    ErrorCode::ShardUnavailable,
+                    "PostgreSQL connection pool exhausted",
+                ));
+            };
+            drop(expired);
+            let _ = self.cv.wait_timeout(st, rem);
+        }
+    }
+
+    /// Execute a read-only / idempotent operation on a pooled connection, transparently
+    /// retrying ONCE on a fresh connection if an idle pooled socket had been closed by the peer.
+    pub fn with_conn<T, F>(&self, mut f: F) -> BankResult<T>
+    where
+        F: FnMut(&mut PgConnection) -> BankResult<T>,
+    {
+        let mut guard = self.get()?;
+        let res = f(&mut guard);
+        if guard.was_reused
+            && matches!(
+                &res,
+                Err(e) if matches!(e.code, ErrorCode::StorageIo | ErrorCode::ProtocolError)
+            )
+        {
+            guard.discard();
+            let mut fresh = self.get_fresh()?;
+            return f(&mut fresh);
+        }
+        res
+    }
+}
+
+/// RAII checkout guard returning healthy idle connections to [`PgPool`] on drop.
+pub struct PgPoolGuard<'a> {
+    pool: &'a PgPool,
+    conn: Option<PgConnection>,
+    was_reused: bool,
+}
+
+impl PgPoolGuard<'_> {
+    /// Explicitly discard this connection instead of returning it to the pool.
+    pub fn discard(mut self) {
+        let _ = self.conn.take();
+    }
+}
+
+impl Deref for PgPoolGuard<'_> {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("PgPoolGuard connection missing")
+    }
+}
+
+impl DerefMut for PgPoolGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("PgPoolGuard connection missing")
+    }
+}
+
+impl Drop for PgPoolGuard<'_> {
+    fn drop(&mut self) {
+        let mut to_drop: Option<PgConnection> = None;
+        {
+            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active = st.active.saturating_sub(1);
+            if let Some(conn) = self.conn.take() {
+                if conn.is_healthy_idle() && st.active + st.idle.len() < self.pool.max_size {
+                    st.idle.push(PooledEntry {
+                        conn,
+                        last_used: Instant::now(),
+                    });
+                } else {
+                    to_drop = Some(conn);
+                }
+            }
+            self.pool.cv.notify_one();
+        }
+        // Drop outside mutex so `'X'` Terminate write never stalls other pool callers.
+        drop(to_drop);
     }
 }
 
@@ -1118,5 +1407,148 @@ mod tests {
     fn test_parse_data_row_rejects_negative_columns() {
         let payload = (-1i16).to_be_bytes();
         assert!(parse_data_row(&payload).is_err());
+    }
+
+    #[test]
+    fn test_pg_pool_reuse_stale_retry_and_dirty_discard() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let stop_srv = Arc::clone(&stop);
+        let acc_srv = Arc::clone(&accepts);
+
+        let srv = std::thread::spawn(move || {
+            let send_msg = |s: &mut std::net::TcpStream, tag: u8, body: &[u8]| {
+                let len = (body.len() + 4) as i32;
+                let _ = s.write_all(&[tag]);
+                let _ = s.write_all(&len.to_be_bytes());
+                let _ = s.write_all(body);
+                let _ = s.flush();
+            };
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let conn_no = acc_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                // Read startup packet
+                let mut hdr = [0u8; 4];
+                if s.read_exact(&mut hdr).is_err() {
+                    continue;
+                }
+                let len = i32::from_be_bytes(hdr) as usize;
+                let mut buf = vec![0u8; len.saturating_sub(4)];
+                if s.read_exact(&mut buf).is_err() {
+                    continue;
+                }
+                // AuthenticationOk + standard_conforming_strings=on + ReadyForQuery('I')
+                send_msg(&mut s, b'R', &0i32.to_be_bytes());
+                send_msg(&mut s, b'S', b"standard_conforming_strings\0on\0");
+                send_msg(&mut s, b'Z', b"I");
+
+                let mut query_idx = 0usize;
+                loop {
+                    let mut mhdr = [0u8; 5];
+                    if s.read_exact(&mut mhdr).is_err() {
+                        break;
+                    }
+                    let mlen = i32::from_be_bytes([mhdr[1], mhdr[2], mhdr[3], mhdr[4]]) as usize;
+                    let mut mbody = vec![0u8; mlen.saturating_sub(4)];
+                    if !mbody.is_empty() && s.read_exact(&mut mbody).is_err() {
+                        break;
+                    }
+                    if mhdr[0] == b'X' {
+                        break;
+                    }
+                    if mhdr[0] == b'Q' {
+                        query_idx += 1;
+                        let sql = std::str::from_utf8(&mbody)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        if sql == "DROP_ME" {
+                            // Simulate server killing idle socket mid-request -> client must retry fresh!
+                            break;
+                        }
+                        if sql == "LEAVE_IN_TX" {
+                            send_msg(&mut s, b'C', b"BEGIN\0");
+                            send_msg(&mut s, b'Z', b"T");
+                            continue;
+                        }
+                        // Return single DataRow with `conn_no:query_idx`
+                        let val = format!("{conn_no}:{query_idx}");
+                        let mut row = Vec::new();
+                        row.extend_from_slice(&1i16.to_be_bytes());
+                        row.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                        row.extend_from_slice(val.as_bytes());
+                        send_msg(&mut s, b'D', &row);
+                        send_msg(&mut s, b'C', b"SELECT 1\0");
+                        send_msg(&mut s, b'Z', b"I");
+                    }
+                }
+            }
+        });
+
+        let cfg = PgConfig::parse_dsn(&format!(
+            "postgres://u:p@127.0.0.1:{port}/db?sslmode=disable"
+        ))
+        .unwrap();
+        let pool = PgPool::new(cfg, 4);
+
+        // 1. Reuses the exact same authenticated session across 5 sequential queries!
+        for expected_q in 1..=5 {
+            let val = pool
+                .with_conn(|c| {
+                    let rows = c.query_rows("SELECT 1")?;
+                    Ok(rows[0][0].clone().unwrap())
+                })
+                .unwrap();
+            assert_eq!(val, format!("1:{expected_q}"));
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.idle_count(), 1);
+        assert_eq!(pool.active_count(), 0);
+
+        // 2. Dirty (`in_tx`) connection is automatically discarded on return (never reused!)
+        {
+            let mut g = pool.get().unwrap();
+            g.execute("LEAVE_IN_TX").unwrap();
+            assert!(!g.is_healthy_idle());
+        }
+        assert_eq!(pool.idle_count(), 0);
+        assert_eq!(pool.active_count(), 0);
+
+        // 3. Next query dials conn #2, then simulating stale server EOF retries transparently on conn #3!
+        let v2 = pool
+            .with_conn(|c| Ok(c.query_rows("SELECT 1")?[0][0].clone().unwrap()))
+            .unwrap();
+        assert_eq!(v2, "2:1");
+        let mut first_try = true;
+        let v3 = pool
+            .with_conn(|c| {
+                let sql = if first_try {
+                    first_try = false;
+                    "DROP_ME"
+                } else {
+                    "SELECT 1"
+                };
+                Ok(c.query_rows(sql)?[0][0].clone().unwrap())
+            })
+            .unwrap();
+        assert_eq!(v3, "3:1");
+        assert_eq!(pool.idle_count(), 1);
+        assert_eq!(pool.active_count(), 0);
+
+        stop.store(true, Ordering::SeqCst);
+        drop(pool);
+        let _ = srv.join();
     }
 }

@@ -26,7 +26,7 @@ use crate::storage::codec::BinReader;
 use crate::storage::wal::{
     GENESIS_HASH, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION, WalRecord, WalRecordType,
 };
-use crate::types::{AccountId, Amount, Currency, FixedStr, LedgerId, Lsn, TimestampNs};
+use crate::types::{AccountId, Amount, Currency, FixedStr, LedgerId, Lsn, TimestampNs, TransferId};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -36,6 +36,8 @@ use std::time::Duration;
 
 const PG_ADVISORY_LOCK_NS: i32 = 728_391_042;
 const PG_INIT_SCHEMA_LOCK_KEY: i32 = -1;
+/// Maximum standard `POSTED` transfers folded into one multi-row Set-Based Batch CTE statement.
+const MAX_PG_BATCH_INSERT_ROWS: usize = 1_000;
 
 /// Build an advisory-locked schema initialization transaction so concurrent multi-shard
 /// `anvil-cdc --init-schema` startups never race on PostgreSQL `pg_type_typname_nsp_index`
@@ -160,6 +162,15 @@ CREATE INDEX IF NOT EXISTS idx_anvil_transfers_credit_time
 
 CREATE INDEX IF NOT EXISTS idx_anvil_transfers_lsn
     ON anvil_transfers (shard_id, lsn);
+
+CREATE INDEX IF NOT EXISTS idx_anvil_transfers_transfer_id
+    ON anvil_transfers (transfer_id);
+
+CREATE INDEX IF NOT EXISTS idx_anvil_transfers_debit_global
+    ON anvil_transfers (debit_account_id, timestamp_ns, lsn);
+
+CREATE INDEX IF NOT EXISTS idx_anvil_transfers_credit_global
+    ON anvil_transfers (credit_account_id, timestamp_ns, lsn);
 "#;
 
 // ============================================================================
@@ -276,13 +287,15 @@ pub fn compile_wal_batch_to_pg_sql(shard_id: u32, records: &[WalRecord]) -> Bank
     let mut max_lsn = 0u64;
     let mut max_ts = 0u64;
     let mut head_hash = GENESIS_HASH;
+    let mut posted_buf: Vec<Transfer> = Vec::new();
 
     for rec in records {
         max_lsn = rec.lsn;
         max_ts = rec.timestamp_ns;
         head_hash = rec.record_hash;
-        emit_wal_record_sql(shard_id, rec, &mut sql)?;
+        emit_wal_record_sql(shard_id, rec, &mut posted_buf, &mut sql)?;
     }
+    flush_standard_posted_batch(shard_id, &mut posted_buf, &mut sql);
 
     // Monotonic checkpoint upsert: a stale replaying worker can never regress last_lsn.
     let _ = writeln!(
@@ -300,7 +313,15 @@ pub fn compile_wal_batch_to_pg_sql(shard_id: u32, records: &[WalRecord]) -> Bank
     Ok(sql)
 }
 
-fn emit_wal_record_sql(shard_id: u32, rec: &WalRecord, sql: &mut String) -> BankResult<()> {
+fn emit_wal_record_sql(
+    shard_id: u32,
+    rec: &WalRecord,
+    posted_buf: &mut Vec<Transfer>,
+    sql: &mut String,
+) -> BankResult<()> {
+    if rec.record_type != WalRecordType::CommitTransferBatch {
+        flush_standard_posted_batch(shard_id, posted_buf, sql);
+    }
     let mut r = BinReader::new(&rec.payload);
     match rec.record_type {
         WalRecordType::RegisterLedger => {
@@ -493,7 +514,19 @@ fn emit_wal_record_sql(shard_id: u32, rec: &WalRecord, sql: &mut String) -> Bank
             let count = r.read_u32_count(100)?;
             for _ in 0..count {
                 let tx = r.read_transfer()?;
-                emit_transfer_projection_sql(shard_id, &tx, sql);
+                let is_standard_posted = !tx.flags.contains(TransferFlags::PENDING)
+                    && !tx.flags.contains(TransferFlags::POST_PENDING)
+                    && !tx.flags.contains(TransferFlags::VOID_PENDING)
+                    && !(tx.flags.contains(TransferFlags::REVERSAL) && tx.pending_id != 0);
+                if is_standard_posted {
+                    posted_buf.push(tx);
+                    if posted_buf.len() >= MAX_PG_BATCH_INSERT_ROWS {
+                        flush_standard_posted_batch(shard_id, posted_buf, sql);
+                    }
+                } else {
+                    flush_standard_posted_batch(shard_id, posted_buf, sql);
+                    emit_transfer_projection_sql(shard_id, &tx, sql);
+                }
             }
         }
         WalRecordType::AccrueInterestBatch => {
@@ -574,6 +607,63 @@ fn emit_wal_record_sql(shard_id: u32, rec: &WalRecord, sql: &mut String) -> Bank
         }
     }
     Ok(())
+}
+
+fn flush_standard_posted_batch(shard_id: u32, posted_buf: &mut Vec<Transfer>, sql: &mut String) {
+    if posted_buf.is_empty() {
+        return;
+    }
+    // Single Set-Based Multi-Row CTE per chunk (up to 1,000 standard POSTED transfers):
+    // 1x parse/plan, 1x bulk INSERT ON CONFLICT DO NOTHING RETURNING, and 1x pre-aggregated
+    // `GROUP BY account_id` UPDATE on `anvil_accounts` (eliminating per-tx MVCC churn while
+    // remaining 100% replay-idempotent and free of PostgreSQL `TM_SelfModified` collisions!).
+    sql.push_str(
+        "WITH ins AS (INSERT INTO anvil_transfers \
+         (shard_id, transfer_id, debit_account_id, credit_account_id, ledger_id, requested_amount, amount, \
+          pending_id, timeout_secs, code, flags, status, lsn, timestamp_ns, memo) VALUES ",
+    );
+    for (i, tx) in posted_buf.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        let _ = write!(
+            sql,
+            "({shard_id}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+            tx.id,
+            tx.debit_account_id,
+            tx.credit_account_id,
+            tx.ledger_id,
+            tx.requested_amount,
+            tx.amount,
+            tx.pending_id,
+            tx.timeout_secs,
+            tx.code,
+            tx.flags.bits(),
+            sql_quote_str(tx.status.as_str()),
+            tx.lsn,
+            tx.timestamp_ns,
+            sql_quote_str(tx.memo.as_str())
+        );
+    }
+    let _ = writeln!(
+        sql,
+        " ON CONFLICT (shard_id, transfer_id) DO NOTHING \
+         RETURNING debit_account_id, credit_account_id, amount, timestamp_ns), \
+         agg AS (\
+           SELECT account_id, SUM(d_amt) AS d_sum, SUM(c_amt) AS c_sum, MAX(ts) AS max_ts \
+           FROM (\
+             SELECT debit_account_id AS account_id, amount AS d_amt, 0::NUMERIC AS c_amt, timestamp_ns AS ts FROM ins \
+             UNION ALL \
+             SELECT credit_account_id AS account_id, 0::NUMERIC AS d_amt, amount AS c_amt, timestamp_ns AS ts FROM ins\
+           ) u GROUP BY account_id\
+         ) \
+         UPDATE anvil_accounts a \
+         SET debits_posted = a.debits_posted + agg.d_sum, \
+             credits_posted = a.credits_posted + agg.c_sum, \
+             updated_at_ns = GREATEST(a.updated_at_ns, agg.max_ts) \
+         FROM agg WHERE a.shard_id = {shard_id} AND a.account_id = agg.account_id;"
+    );
+    posted_buf.clear();
 }
 
 fn emit_transfer_projection_sql(shard_id: u32, tx: &Transfer, sql: &mut String) {
@@ -766,6 +856,10 @@ pub struct CrossSystemReconcileReport {
     pub ok: bool,
 }
 
+/// Snapshot tuple returned by [`PostgresSink::query_cluster_account_transfers_snapshot`]:
+/// `(per_shard_checkpoints, account_transfers)`.
+pub type ClusterTransferSnapshot = (Vec<(u32, Lsn)>, Vec<Transfer>);
+
 /// Live PostgreSQL CDC Sink built on Anvil's pure-Rust PG Wire v3 client.
 pub struct PostgresSink {
     cfg: PgConfig,
@@ -810,24 +904,99 @@ impl PostgresSink {
                     "unexpected column count from PostgreSQL anvil_transfers query",
                 ));
             }
-            out.push(Transfer {
-                id: parse_col_u128(&row[0])?,
-                debit_account_id: parse_col_u128(&row[1])?,
-                credit_account_id: parse_col_u128(&row[2])?,
-                ledger_id: parse_col_u64(&row[3])? as u32,
-                requested_amount: parse_col_u128(&row[4])?,
-                amount: parse_col_u128(&row[5])?,
-                pending_id: parse_col_u128(&row[6])?,
-                timeout_secs: parse_col_u64(&row[7])? as u32,
-                code: parse_col_u64(&row[8])? as u16,
-                flags: TransferFlags::from_bits(parse_col_u64(&row[9])? as u32),
-                status: parse_transfer_status(row[10].as_deref().unwrap_or(""))?,
-                lsn: parse_col_u64(&row[11])?,
-                timestamp_ns: parse_col_u64(&row[12])?,
-                memo: FixedStr::from_str_trunc(row[13].as_deref().unwrap_or("")),
-            });
+            out.push(decode_pg_transfer_row(&row)?);
         }
         Ok(out)
+    }
+
+    /// Query a single consistent `REPEATABLE READ READ ONLY` snapshot across ALL shards:
+    /// returns `(checkpoints_per_shard, all_account_transfers_up_to_to_ts_ns)` so
+    /// `anvil-router` can build zero-gap, cross-migration RYOW Hybrid Statements.
+    pub fn query_cluster_account_transfers_snapshot(
+        &mut self,
+        account_id: AccountId,
+        to_ts_ns: TimestampNs,
+    ) -> BankResult<ClusterTransferSnapshot> {
+        Self::query_cluster_account_transfers_snapshot_on(&mut self.conn, account_id, to_ts_ns)
+    }
+
+    /// Execute cluster-wide `REPEATABLE READ READ ONLY` snapshot query on an existing [`PgConnection`].
+    pub fn query_cluster_account_transfers_snapshot_on(
+        conn: &mut PgConnection,
+        account_id: AccountId,
+        to_ts_ns: TimestampNs,
+    ) -> BankResult<ClusterTransferSnapshot> {
+        conn.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")?;
+        let res = (|| -> BankResult<ClusterTransferSnapshot> {
+            let ckpt_rows = conn.query_rows(
+                "SELECT shard_id, last_lsn FROM anvil_cdc_checkpoints ORDER BY shard_id ASC;",
+            )?;
+            let mut ckpts = Vec::with_capacity(ckpt_rows.len());
+            for row in ckpt_rows {
+                if row.len() < 2 {
+                    return Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "unexpected column count from PostgreSQL checkpoints query",
+                    ));
+                }
+                let sid = parse_col_u64(&row[0])? as u32;
+                let lsn = parse_col_u64(&row[1])?;
+                ckpts.push((sid, lsn));
+            }
+            let tx_sql = format!(
+                "SELECT transfer_id, debit_account_id, credit_account_id, ledger_id, requested_amount, \
+                        amount, pending_id, timeout_secs, code, flags, status, lsn, timestamp_ns, memo \
+                 FROM anvil_transfers \
+                 WHERE (debit_account_id = {account_id} OR credit_account_id = {account_id}) \
+                   AND timestamp_ns <= {to_ts_ns} \
+                   AND code <> {} \
+                 ORDER BY timestamp_ns ASC, lsn ASC, transfer_id ASC;",
+                crate::domain::transfer::transfer_code::SHARD_MIGRATION
+            );
+            let tx_rows = conn.query_rows(&tx_sql)?;
+            let mut txs = Vec::with_capacity(tx_rows.len());
+            for row in tx_rows {
+                txs.push(decode_pg_transfer_row(&row)?);
+            }
+            Ok((ckpts, txs))
+        })();
+        match res {
+            Ok(vals) => {
+                conn.execute("COMMIT;")?;
+                Ok(vals)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    /// Look up a single transfer by ID across all shards in PostgreSQL `anvil_transfers`.
+    pub fn query_transfer_by_id(
+        &mut self,
+        transfer_id: TransferId,
+    ) -> BankResult<Option<Transfer>> {
+        Self::query_transfer_by_id_on(&mut self.conn, transfer_id)
+    }
+
+    /// Look up a single transfer by ID on an existing [`PgConnection`].
+    pub fn query_transfer_by_id_on(
+        conn: &mut PgConnection,
+        transfer_id: TransferId,
+    ) -> BankResult<Option<Transfer>> {
+        let sql = format!(
+            "SELECT transfer_id, debit_account_id, credit_account_id, ledger_id, requested_amount, \
+                    amount, pending_id, timeout_secs, code, flags, status, lsn, timestamp_ns, memo \
+             FROM anvil_transfers \
+             WHERE transfer_id = {transfer_id} \
+             LIMIT 1;"
+        );
+        let rows = conn.query_rows(&sql)?;
+        match rows.first() {
+            Some(row) => Ok(Some(decode_pg_transfer_row(row)?)),
+            None => Ok(None),
+        }
     }
 
     /// Query PostgreSQL per-ledger aggregate sums for Cross-System EOD Reconciliation.
@@ -1441,6 +1610,31 @@ fn parse_col_u64(col: &Option<String>) -> BankResult<u64> {
         .trim()
         .parse::<u64>()
         .map_err(|_| BankError::new(ErrorCode::ProtocolError, "invalid u64 from PostgreSQL"))
+}
+
+fn decode_pg_transfer_row(row: &[Option<String>]) -> BankResult<Transfer> {
+    if row.len() < 14 {
+        return Err(BankError::new(
+            ErrorCode::ProtocolError,
+            "unexpected column count from PostgreSQL anvil_transfers query",
+        ));
+    }
+    Ok(Transfer {
+        id: parse_col_u128(&row[0])?,
+        debit_account_id: parse_col_u128(&row[1])?,
+        credit_account_id: parse_col_u128(&row[2])?,
+        ledger_id: parse_col_u64(&row[3])? as u32,
+        requested_amount: parse_col_u128(&row[4])?,
+        amount: parse_col_u128(&row[5])?,
+        pending_id: parse_col_u128(&row[6])?,
+        timeout_secs: parse_col_u64(&row[7])? as u32,
+        code: parse_col_u64(&row[8])? as u16,
+        flags: TransferFlags::from_bits(parse_col_u64(&row[9])? as u32),
+        status: parse_transfer_status(row[10].as_deref().unwrap_or(""))?,
+        lsn: parse_col_u64(&row[11])?,
+        timestamp_ns: parse_col_u64(&row[12])?,
+        memo: FixedStr::from_str_trunc(row[13].as_deref().unwrap_or("")),
+    })
 }
 
 fn parse_transfer_status(s: &str) -> BankResult<TransferStatus> {

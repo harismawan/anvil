@@ -916,8 +916,8 @@ fn route_request(
         }
         ("GET", ["v1", "accounts", id_str, "statement"]) => {
             let id = parse_path_u128(id_str)?;
-            let from_ts = parse_query_u64(&req.query, "from").unwrap_or(0);
-            let to_ts = parse_query_u64(&req.query, "to").unwrap_or(u64::MAX);
+            let from_ts = parse_query_u64(&req.query, "from")?.unwrap_or(0);
+            let to_ts = parse_query_u64(&req.query, "to")?.unwrap_or(u64::MAX);
             let stmt = bank.get_statement(id, from_ts, to_ts)?;
             Ok((200, statement_to_json(&stmt)))
         }
@@ -1131,15 +1131,21 @@ fn parse_path_u128(s: &str) -> BankResult<u128> {
     })
 }
 
-fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
+fn parse_query_u64(query: &str, key: &str) -> BankResult<Option<u64>> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && k == key
         {
-            return v.parse::<u64>().ok();
+            let parsed = v.parse::<u64>().map_err(|_| {
+                BankError::new(
+                    ErrorCode::InvalidTimestamp,
+                    format!("invalid u64 query parameter '{key}': '{v}'"),
+                )
+            })?;
+            return Ok(Some(parsed));
         }
     }
-    None
+    Ok(None)
 }
 
 fn parse_transfer_json(v: &JsonValue) -> BankResult<TransferInput> {

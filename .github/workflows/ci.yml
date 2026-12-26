@@ -40,6 +40,73 @@ jobs:
           set -euo pipefail
           bash -n scripts/build_pgo.sh
           docker compose config --quiet
+      - name: Validate OpenAPI 3.1 specification
+        run: |
+          set -euo pipefail
+          SPEC_JSON="$(mktemp)"
+          trap 'rm -f "$SPEC_JSON"' EXIT
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -ryaml -rjson -e 'puts JSON.generate(YAML.safe_load(File.read("docs/openapi.yaml")))' > "$SPEC_JSON"
+          else
+            python3 -c 'import json, yaml; print(json.dumps(yaml.safe_load(open("docs/openapi.yaml", encoding="utf-8"))))' > "$SPEC_JSON"
+          fi
+          python3 - "$SPEC_JSON" <<'PY'
+          import json, re, sys, tomllib
+
+          spec = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert spec["openapi"] == "3.1.0", f"expected openapi 3.1.0, got {spec.get('openapi')}"
+          cargo_ver = tomllib.load(open("Cargo.toml", "rb"))["package"]["version"]
+          assert spec["info"]["version"] == cargo_ver, (
+              f"docs/openapi.yaml info.version '{spec['info']['version']}' != Cargo.toml '{cargo_ver}'"
+          )
+
+          def resolve(ref):
+              assert ref.startswith("#/"), f"unsupported external ref: {ref}"
+              cur = spec
+              for part in ref[2:].split("/"):
+                  part = part.replace("~1", "/").replace("~0", "~")
+                  assert part in cur, f"dangling $ref: {ref}"
+                  cur = cur[part]
+              return cur
+
+          def walk(node):
+              if isinstance(node, dict):
+                  if "$ref" in node:
+                      resolve(node["$ref"])
+                  for val in node.values():
+                      walk(val)
+              elif isinstance(node, list):
+                  for item in node:
+                      walk(item)
+
+          walk(spec)
+
+          ops = set()
+          for path, item in spec["paths"].items():
+              assert path.startswith("/"), f"invalid path: {path}"
+              path_params = set(re.findall(r"\{([^}]+)\}", path))
+              shared_params = {
+                  (resolve(p["$ref"]) if "$ref" in p else p)["name"]
+                  for p in item.get("parameters", [])
+                  if (resolve(p["$ref"]) if "$ref" in p else p).get("in") == "path"
+              }
+              for method in ("get", "post", "put", "patch", "delete", "head", "options"):
+                  if method not in item:
+                      continue
+                  op = item[method]
+                  oid = op["operationId"]
+                  assert oid not in ops, f"duplicate operationId: {oid}"
+                  ops.add(oid)
+                  op_params = set(shared_params) | {
+                      (resolve(p["$ref"]) if "$ref" in p else p)["name"]
+                      for p in op.get("parameters", [])
+                      if (resolve(p["$ref"]) if "$ref" in p else p).get("in") == "path"
+                  }
+                  assert path_params == op_params, f"{method.upper()} {path}: {path_params} != {op_params}"
+                  assert op.get("responses"), f"{method.upper()} {path} missing responses"
+
+          print(f"OpenAPI 3.1.0 OK: {len(spec['paths'])} paths, {len(ops)} operations")
+          PY
       - name: Validate Kubernetes manifests with kubeconform
         run: |
           set -euo pipefail
