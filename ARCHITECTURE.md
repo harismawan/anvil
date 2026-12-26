@@ -151,14 +151,14 @@ Anvil supports two beyond-RAM storage strategies selectable at startup via `--re
 
 ## Measured Benchmarks
 
-Measured on Linux x86_64 via `cargo run --release --bin anvil-bench` (release LTO, post-hardening):
+Measured on Linux 6.12 x86_64 (Intel Core i5-13400, 8 cores, `rustc 1.100.1`, release fat-LTO, `unsafe_code = "forbid"`) via `cargo run --release --bin anvil-bench`:
 
 | Benchmark | Throughput | Latency / Efficiency |
 |---|---:|---|
-| In-Memory Batch Engine (`batch=1000`) | **2,576,378 TPS** | 100k transfers in 38.81 ms (full reconciliation OK) |
-| In-Memory Single Transfer | **2,553,457 TPS** | p50 = **295 ns**, p95 = 482 ns, p99 = 757 ns |
-| Durable WAL Batch (`fdatasync`, CRC32C + SHA-256) | **323,887 TPS** | Cold recovery 50k txs + SHA-256 audit in **33.66 ms** |
-| Binary TCP Group-Commit (8 workers, `fdatasync`) | **31,944 TPS** | p50 batch = 4.64 ms (1,500 client batches coalesced) |
-| Beyond-RAM Tiered Cold SSTable (`max_hot=5000`, `fdatasync`) | **111,270 TPS** | **49.9x RAM reduction**, cold lookup p50 = **2 µs**, recovery 51.37 ms |
-| 3-Node HA SyncQuorum Replication (**RPO=0**, `fdatasync`) | **4,497 TPS** | Term-bound quorum ACK + Primary/Follower `fdatasync` & SHA-256 parity |
-| 4-Shard Horizontal Scale-Out (Binary TCP, `fdatasync`) | **173,741 TPS** (intra) / **128 TPS** (8-worker ACID 2PC) | Consolidated Global Trial Balance: `∑TransitGL == 0` |
+| In-Memory Batch Engine (`batch=1000`, 100k txs) | **4,530,580 TPS** | 100k transfers in **22.07 ms** (full reconciliation OK) |
+| In-Memory Single Transfer (50k txs) | **3,088,693 TPS** | p50 = **256 ns**, p95 = 362 ns, p99 = 647 ns, p99.9 = 4.94 µs |
+| Durable WAL Batch (`fdatasync`, CRC32C + SHA-256) | **317,292 TPS** | 50k txs in 157.58 ms; cold recovery + SHA-256 audit in **38.42 ms** |
+| Binary TCP Group-Commit (8 workers, `fdatasync`) | **30,216 TPS** | p50 batch = **4.47 ms**, p95 = 11.52 ms, p99 = 11.84 ms (1,500 batches merged) |
+| Beyond-RAM Tiered Cold SSTable (`max_hot=5000`, `fdatasync`) | **110,469 TPS** | **49.9x RAM reduction** (136 KB vs ~6,796 KB), cold lookup p50 = **2 µs**, p99 = 6 µs, recovery **54.34 ms** |
+| 3-Node HA SyncQuorum Replication (**RPO=0**, `fdatasync`) | **30,210 TPS** | Quorum p50 = **6.38 ms**, p95 = 9.66 ms, p99 = 9.85 ms (Primary/Follower `fdatasync` + SHA-256 parity) |
+| 4-Shard Horizontal Scale-Out (Binary TCP, `fdatasync`) | **352,203 TPS** (intra) / **127 TPS** (8-worker ACID 2PC) | 80k intra-shard txs in 227.14 ms; 2PC p50 = 59.21 ms; `∑TransitGL == 0` |
