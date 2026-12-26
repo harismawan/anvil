@@ -1358,14 +1358,26 @@ fn bench_http_router_gateway(
     let _ = fs::remove_dir_all(&dir_s1);
     let _ = fs::remove_dir_all(&coord_dir);
 
+    // 8d. Head-to-head Static Sharding (`ShardStrategy::Hash`) HTTP Batch under identical
+    //     2-shard, 8-worker, batch=50, ColdSstable, Keep-Alive, RBAC, fdatasync conditions
+    //     (bypasses `ALOC(Intent)` -> 1-fsync fast path!).
+    let (static_elapsed, static_lats_us) =
+        bench_http_router_static_hash_batch(workers, batches_per_worker, batch_size);
+
     println!(
-        "[8] End-to-End HTTP/1.1 Router Gateway (anvil-router, VirtualBuckets=64, 2 Shards, Keep-Alive, fdatasync):"
+        "[8] End-to-End HTTP/1.1 Router Gateway (anvil-router, 2 Shards, Keep-Alive, fdatasync):"
     );
     println!(
-        "    HTTP Batch:   {:.0} durable TPS ({workers} workers, batch={batch_size}, total={total_batch_txs}, p50={}us  p99={}us)",
+        "    HTTP Batch:   {:.0} durable TPS (VirtualBuckets=64, {workers} workers, batch={batch_size}, total={total_batch_txs}, p50={}us  p99={}us)",
         (total_batch_txs as f64) / batch_elapsed.as_secs_f64(),
         percentile(&batch_lats_us, 50.0),
         percentile(&batch_lats_us, 99.0)
+    );
+    println!(
+        "    Static Batch: {:.0} durable TPS (Static Hash, {workers} workers, batch={batch_size}, total={total_batch_txs}, p50={}us  p99={}us, 1-fsync fast path)",
+        (total_batch_txs as f64) / static_elapsed.as_secs_f64(),
+        percentile(&static_lats_us, 50.0),
+        percentile(&static_lats_us, 99.0)
     );
     println!(
         "    HTTP 2PC:     {:.0} cross-shard ACID 2PC txs/sec ({workers} workers, p50={}us  p99={}us)",
@@ -1385,6 +1397,224 @@ fn bench_http_router_gateway(
         percentile(&lookup_lats_us, 50.0),
         percentile(&lookup_lats_us, 99.0)
     );
+}
+
+fn bench_http_router_static_hash_batch(
+    workers: usize,
+    batches_per_worker: usize,
+    batch_size: usize,
+) -> (Duration, Vec<u64>) {
+    let dir_s0 = temp_bench_dir("router_static_s0");
+    let dir_s1 = temp_bench_dir("router_static_s1");
+    let coord_dir = temp_bench_dir("router_static_coord");
+
+    let mk_cfg = |d: PathBuf| {
+        let mut cfg = EngineConfig::durable(d);
+        cfg.sync_policy = SyncPolicy::Fdatasync;
+        cfg.retention_mode = RetentionMode::ColdSstable;
+        cfg.max_hot_transfers = 2_000;
+        cfg.auto_compact_cold_tables = 4;
+        cfg
+    };
+
+    let svc_s0 = BankService::start(
+        CoreBankEngine::open(mk_cfg(dir_s0.clone())).unwrap(),
+        8_192,
+        128,
+    )
+    .unwrap();
+    let svc_s1 = BankService::start(
+        CoreBankEngine::open(mk_cfg(dir_s1.clone())).unwrap(),
+        8_192,
+        128,
+    )
+    .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let shard_bin_cfg = || BinaryServerConfig {
+        auth: AuthConfig {
+            api_token: None,
+            admin_token: Some("bench-shard-adm".to_string()),
+            replication_token: None,
+        },
+        allow_admin_opcodes: true,
+        ..BinaryServerConfig::default()
+    };
+    let srv_s0 = BinaryServer::start_with_config(
+        "127.0.0.1:0",
+        svc_s0.client(),
+        Arc::clone(&stop),
+        shard_bin_cfg(),
+    )
+    .unwrap();
+    let srv_s1 = BinaryServer::start_with_config(
+        "127.0.0.1:0",
+        svc_s1.client(),
+        Arc::clone(&stop),
+        shard_bin_cfg(),
+    )
+    .unwrap();
+
+    let ep_s0 = ShardEndpoint::remote_with_config(
+        RemoteShardConfig::single(srv_s0.local_addr()).with_auth_token("bench-shard-adm"),
+    )
+    .unwrap();
+    let ep_s1 = ShardEndpoint::remote_with_config(
+        RemoteShardConfig::single(srv_s1.local_addr()).with_auth_token("bench-shard-adm"),
+    )
+    .unwrap();
+
+    let cluster = Arc::new(
+        ShardedCluster::new(
+            vec![ep_s0, ep_s1],
+            ShardStrategy::Hash,
+            Some(coord_dir.clone()),
+            true,
+        )
+        .unwrap(),
+    );
+    let router = RouterServer::start(
+        "127.0.0.1:0",
+        Arc::clone(&cluster),
+        Arc::clone(&stop),
+        RouterServerConfig {
+            auth: AuthConfig {
+                api_token: Some("bench-api".to_string()),
+                admin_token: Some("bench-adm".to_string()),
+                replication_token: None,
+            },
+            allow_admin_routes: true,
+            recovery_interval: None,
+            health_check_interval: None,
+            shard_auth_token: Some("bench-shard-adm".to_string()),
+            ..RouterServerConfig::default()
+        },
+    )
+    .unwrap();
+    let raddr = router.local_addr();
+
+    let mut setup_cli = BenchHttpClient::connect(raddr);
+    let (st, _) = setup_cli.request(
+        "POST",
+        "/v1/ledgers",
+        "bench-adm",
+        Some(r#"{"ledger_id":1,"currency":"IDR"}"#),
+    );
+    assert_eq!(st, 201);
+    for (sid, vid) in [(0usize, 100u128), (1usize, 101u128)] {
+        let (st, _) = setup_cli.request(
+            "POST",
+            "/v1/accounts",
+            "bench-adm",
+            Some(&format!(
+                r#"{{"id":{vid},"ledger_id":1,"account_type":"ASSET","flags":{},"shard_id":{sid},"name":"VAULT-{sid}"}}"#,
+                AccountFlags::IS_SYSTEM_GL.bits()
+            )),
+        );
+        assert_eq!(st, 201);
+    }
+
+    let mut s0_accts = Vec::new();
+    let mut s1_accts = Vec::new();
+    let mut candidate = 10_000u128;
+    while s0_accts.len() < 40 || s1_accts.len() < 40 {
+        let sid = cluster.shard_of(candidate);
+        if sid == 0 && s0_accts.len() < 40 {
+            s0_accts.push(candidate);
+        } else if sid == 1 && s1_accts.len() < 40 {
+            s1_accts.push(candidate);
+        }
+        candidate += 1;
+    }
+    for (sid, vid, accts) in [(0usize, 100u128, &s0_accts), (1usize, 101u128, &s1_accts)] {
+        let mut seed_json = String::from(r#"{"transfers":["#);
+        for (i, &aid) in accts.iter().enumerate() {
+            let (st, _) = setup_cli.request(
+                "POST",
+                "/v1/accounts",
+                "bench-api",
+                Some(&format!(
+                    r#"{{"id":{aid},"ledger_id":1,"account_type":"LIABILITY","name":"RC-{aid}"}}"#
+                )),
+            );
+            assert_eq!(st, 201);
+            if i > 0 {
+                seed_json.push(',');
+            }
+            let tid = ((sid + 1) as u128) * 100_000 + i as u128 + 1;
+            seed_json.push_str(&format!(
+                r#"{{"id":{tid},"debit_account_id":{vid},"credit_account_id":{aid},"ledger_id":1,"amount":100000000}}"#
+            ));
+        }
+        seed_json.push_str("]}");
+        let (st, _) = setup_cli.request("POST", "/v1/transfers", "bench-api", Some(&seed_json));
+        assert_eq!(st, 200);
+    }
+    drop(setup_cli);
+
+    let s0_arc = Arc::new(s0_accts);
+    let s1_arc = Arc::new(s1_accts);
+
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(workers);
+    for w in 0..workers {
+        let accts = if w % 2 == 0 {
+            Arc::clone(&s0_arc)
+        } else {
+            Arc::clone(&s1_arc)
+        };
+        handles.push(thread::spawn(move || {
+            let mut cli = BenchHttpClient::connect(raddr);
+            let mut lats = Vec::with_capacity(batches_per_worker);
+            let base_id = 70_000_000u128 + (w as u128) * 1_000_000;
+            let mut payload = String::with_capacity(batch_size * 120);
+            for b in 0..batches_per_worker {
+                payload.clear();
+                payload.push_str(r#"{"transfers":["#);
+                for j in 0..batch_size {
+                    if j > 0 {
+                        payload.push(',');
+                    }
+                    let seq = b * batch_size + j;
+                    let src = accts[(w * 5 + seq) % accts.len()];
+                    let dst = accts[(w * 5 + seq + 1) % accts.len()];
+                    let tid = base_id + seq as u128;
+                    payload.push_str(&format!(
+                        r#"{{"id":{tid},"debit_account_id":{src},"credit_account_id":{dst},"ledger_id":1,"amount":50}}"#
+                    ));
+                }
+                payload.push_str("]}");
+                let t0 = Instant::now();
+                let (st, _) = cli.request("POST", "/v1/transfers", "bench-api", Some(&payload));
+                lats.push(t0.elapsed().as_micros() as u64);
+                assert_eq!(st, 200);
+            }
+            lats
+        }));
+    }
+    let mut lats_us = Vec::with_capacity(workers * batches_per_worker);
+    for h in handles {
+        lats_us.extend(h.join().unwrap());
+    }
+    let elapsed = start.elapsed();
+    lats_us.sort_unstable();
+
+    let mut verify_cli = BenchHttpClient::connect(raddr);
+    let (st, tb_body) = verify_cli.request("GET", "/v1/trial-balance", "bench-api", None);
+    assert_eq!(st, 200);
+    assert!(tb_body.contains(r#""all_globally_balanced":true"#));
+    drop(verify_cli);
+
+    router.stop();
+    drop(cluster);
+    srv_s0.stop();
+    srv_s1.stop();
+    svc_s0.shutdown(false).unwrap();
+    svc_s1.shutdown(false).unwrap();
+    let _ = fs::remove_dir_all(&dir_s0);
+    let _ = fs::remove_dir_all(&dir_s1);
+    let _ = fs::remove_dir_all(&coord_dir);
+
+    (elapsed, lats_us)
 }
 
 fn bench_pg_hybrid_cdc_and_router_ryow(

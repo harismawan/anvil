@@ -1379,24 +1379,76 @@ fn derive_migration_leg_id(
     u128::from_le_bytes(raw)
 }
 
-/// Durable CRC32C-protected append-only log for 2PC coordinator decisions & routed
-/// local-transfer idempotency fingerprints, featuring exclusive OS `LOCK`, `fsync_dir`
-/// on creation, single-buffer write with truncate rollback, and I/O poisoning (D-05, R2-P1-11).
-pub struct CoordinatorLog {
-    _lock_file: Option<File>,
-    file: Option<File>,
+struct CoordFile {
+    file: File,
     file_size: u64,
+    dirty_unsynced: bool,
+}
+
+struct PendingCoordWrite {
+    seq: u64,
+    bytes: Vec<u8>,
+    force_sync: bool,
+    tx_update: Option<CoordTxRecord>,
+    local_updates: Vec<LocalRoutedRecord>,
+}
+
+struct CoordLogState {
     poisoned: bool,
-    sync_on_write: bool,
+    flushing: bool,
+    next_seq: u64,
+    flushed_seq: u64,
+    pending: Vec<PendingCoordWrite>,
+    failed_seqs: HashMap<u64, (ErrorCode, String)>,
     records: FastMap<TransferId, CoordTxRecord>,
     local_records: FastMap<TransferId, LocalRoutedRecord>,
+}
+
+struct CoordLeaderGuard<'a> {
+    log: &'a CoordinatorLog,
+    finished: bool,
+    in_flight_range: Option<(u64, u64)>,
+}
+
+impl Drop for CoordLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut st = self.log.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.poisoned = true;
+            if let Some((min_seq, max_seq)) = self.in_flight_range {
+                for seq in min_seq..=max_seq {
+                    st.failed_seqs.insert(
+                        seq,
+                        (
+                            ErrorCode::StorageIo,
+                            "CoordinatorLog leader panicked during group-commit flush".to_string(),
+                        ),
+                    );
+                }
+                st.flushed_seq = st.flushed_seq.max(max_seq);
+            }
+            st.flushing = false;
+            self.log.cv.notify_all();
+        }
+    }
+}
+
+/// Durable CRC32C-protected append-only log for 2PC coordinator decisions & routed
+/// local-transfer idempotency fingerprints, featuring exclusive OS `LOCK`, `fsync_dir`
+/// on creation, Leader-Follower group-commit `fdatasync`, single-buffer write with
+/// truncate rollback, and I/O poisoning (D-05, R2-P1-11).
+pub struct CoordinatorLog {
+    _lock_file: Option<File>,
+    io_file: Mutex<Option<CoordFile>>,
+    sync_on_write: bool,
+    state: Mutex<CoordLogState>,
+    cv: Condvar,
 }
 
 impl CoordinatorLog {
     pub fn open(dir: Option<&Path>, sync_on_write: bool) -> BankResult<Self> {
         let mut records = FastMap::with_capacity(256);
         let mut local_records = FastMap::with_capacity(1_024);
-        let mut file_size = 0u64;
 
         let (lock_file, file) = if let Some(d) = dir {
             let lock = acquire_dir_lock(d)?;
@@ -1468,156 +1520,384 @@ impl CoordinatorLog {
             if !existed {
                 fsync_dir(d)?;
             }
-            file_size = valid_end as u64;
+            let file_size = valid_end as u64;
             f.seek(SeekFrom::Start(file_size))?;
-            (Some(lock), Some(f))
+            (
+                Some(lock),
+                Some(CoordFile {
+                    file: f,
+                    file_size,
+                    dirty_unsynced: false,
+                }),
+            )
         } else {
             (None, None)
         };
 
         Ok(Self {
             _lock_file: lock_file,
-            file,
-            file_size,
-            poisoned: false,
+            io_file: Mutex::new(file),
             sync_on_write,
-            records,
-            local_records,
+            state: Mutex::new(CoordLogState {
+                poisoned: false,
+                flushing: false,
+                next_seq: 1,
+                flushed_seq: 0,
+                pending: Vec::new(),
+                failed_seqs: HashMap::new(),
+                records,
+                local_records,
+            }),
+            cv: Condvar::new(),
         })
     }
 
-    pub fn get(&self, tx_id: TransferId) -> Option<&CoordTxRecord> {
-        self.records.get(&tx_id)
+    pub fn get(&self, tx_id: TransferId) -> Option<CoordTxRecord> {
+        self.state.lock().unwrap().records.get(&tx_id).cloned()
     }
 
-    pub fn get_local(&self, tx_id: TransferId) -> Option<&LocalRoutedRecord> {
-        self.local_records.get(&tx_id)
+    pub fn get_local(&self, tx_id: TransferId) -> Option<LocalRoutedRecord> {
+        self.state
+            .lock()
+            .unwrap()
+            .local_records
+            .get(&tx_id)
+            .copied()
     }
 
-    fn write_record_atomic(
-        &mut self,
-        magic: [u8; 4],
-        payload: &[u8],
+    pub fn get_both(
+        &self,
+        tx_id: TransferId,
+    ) -> (Option<CoordTxRecord>, Option<LocalRoutedRecord>) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.records.get(&tx_id).cloned(),
+            st.local_records.get(&tx_id).copied(),
+        )
+    }
+
+    /// Check in ONE lock whether every transfer in `inputs` is already `LocalTxState::Committed`.
+    /// Returns `Ok(Some(cached_outcomes))` if all are committed with matching fingerprints,
+    /// `Err(IdempotencyConflict)` if any committed leg has a mismatched fingerprint, or
+    /// `Ok(None)` immediately on the first non-committed leg (1 lock vs N locks).
+    pub fn check_all_committed_local(
+        &self,
+        inputs: &[TransferInput],
+    ) -> BankResult<Option<Vec<TransferOutcome>>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cached = Vec::with_capacity(inputs.len());
+        for leg in inputs {
+            if let Some(loc) = st.local_records.get(&leg.id)
+                && loc.state == LocalTxState::Committed
+            {
+                if loc.fingerprint != leg.canonical_fingerprint() {
+                    return Err(BankError::new(
+                        ErrorCode::IdempotencyConflict,
+                        format!(
+                            "transfer {} already exists locally with different parameters",
+                            leg.id
+                        ),
+                    ));
+                }
+                cached.push(TransferOutcome::IdempotentExists {
+                    id: loc.tx_id,
+                    lsn: loc.lsn,
+                    amount: loc.amount,
+                    status: loc.status,
+                });
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(cached))
+    }
+
+    /// Snapshot `(2pc_record, local_record)` for a batch of transfer IDs under ONE lock.
+    pub fn get_both_batch(
+        &self,
+        ids: &[TransferId],
+    ) -> Vec<(Option<CoordTxRecord>, Option<LocalRoutedRecord>)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            out.push((
+                st.records.get(&id).cloned(),
+                st.local_records.get(&id).copied(),
+            ));
+        }
+        out
+    }
+
+    /// Snapshot `local_records` for a batch of transfer IDs under ONE lock.
+    pub fn get_locals_batch(&self, ids: &[TransferId]) -> Vec<Option<LocalRoutedRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            out.push(st.local_records.get(&id).copied());
+        }
+        out
+    }
+
+    fn encode_frame(magic: [u8; 4], payload: &[u8], out: &mut Vec<u8>) {
+        let frame_start = out.len();
+        out.extend_from_slice(&magic);
+        out.push(COORD_VERSION);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let crc = crc32c_update(crc32c(&out[frame_start..frame_start + 9]), payload);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    fn run_leader_flush<'a>(
+        &'a self,
+        st: std::sync::MutexGuard<'a, CoordLogState>,
+    ) -> std::sync::MutexGuard<'a, CoordLogState> {
+        let mut guard = CoordLeaderGuard {
+            log: self,
+            finished: false,
+            in_flight_range: None,
+        };
+        // Re-bind `st` AFTER `guard` so LIFO drop order guarantees `st` releases
+        // `self.state` BEFORE `CoordLeaderGuard::drop` runs on any panic unwind.
+        let mut st = st;
+        while !st.pending.is_empty() {
+            let batch = std::mem::take(&mut st.pending);
+            let batch_min_seq = batch[0].seq;
+            let batch_max_seq = batch.last().unwrap().seq;
+            guard.in_flight_range = Some((batch_min_seq, batch_max_seq));
+            let any_sync = batch.iter().any(|w| w.force_sync);
+            let already_poisoned = st.poisoned;
+            drop(st);
+
+            let io_res: Result<(), (ErrorCode, String, bool)> = if already_poisoned {
+                Err((
+                    ErrorCode::StorageIo,
+                    "CoordinatorLog is poisoned after prior durability failure".to_string(),
+                    true,
+                ))
+            } else {
+                let mut file_guard = self.io_file.lock().unwrap();
+                if let Some(cf) = file_guard.as_mut() {
+                    let prev_len = cf.file_size;
+                    let (write_res, written_len) = if batch.len() == 1 {
+                        let b = &batch[0].bytes;
+                        (cf.file.write_all(b), b.len())
+                    } else {
+                        let total_len: usize = batch.iter().map(|w| w.bytes.len()).sum();
+                        let mut combined = Vec::with_capacity(total_len);
+                        for w in &batch {
+                            combined.extend_from_slice(&w.bytes);
+                        }
+                        (cf.file.write_all(&combined), combined.len())
+                    };
+                    if let Err(e) = write_res {
+                        let poison_now = cf.file.set_len(prev_len).is_err()
+                            || cf.file.seek(SeekFrom::Start(prev_len)).is_err()
+                            || cf.file.sync_all().is_err();
+                        Err((ErrorCode::StorageIo, format!("I/O error: {e}"), poison_now))
+                    } else if any_sync && self.sync_on_write {
+                        if let Err(e) = cf.file.sync_data() {
+                            Err((ErrorCode::StorageIo, format!("I/O error: {e}"), true))
+                        } else {
+                            cf.file_size += written_len as u64;
+                            cf.dirty_unsynced = false;
+                            Ok(())
+                        }
+                    } else {
+                        cf.file_size += written_len as u64;
+                        if self.sync_on_write {
+                            cf.dirty_unsynced = true;
+                        }
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                }
+            };
+
+            st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match io_res {
+                Ok(()) => {
+                    for w in batch {
+                        if let Some(rec) = w.tx_update {
+                            st.records.insert(rec.tx_id, rec);
+                        }
+                        for loc in w.local_updates {
+                            if loc.state == LocalTxState::Rejected {
+                                st.local_records.remove(&loc.tx_id);
+                            } else {
+                                st.local_records.insert(loc.tx_id, loc);
+                            }
+                        }
+                    }
+                }
+                Err((code, msg, poison_now)) => {
+                    if poison_now {
+                        st.poisoned = true;
+                    }
+                    for w in batch {
+                        st.failed_seqs.insert(w.seq, (code, msg.clone()));
+                    }
+                }
+            }
+            st.flushed_seq = batch_max_seq;
+            guard.in_flight_range = None;
+            self.cv.notify_all();
+        }
+        st.flushing = false;
+        guard.finished = true;
+        self.cv.notify_all();
+        st
+    }
+
+    fn enqueue_and_commit(
+        &self,
+        bytes: Vec<u8>,
         force_sync: bool,
+        tx_update: Option<CoordTxRecord>,
+        local_updates: Vec<LocalRoutedRecord>,
     ) -> BankResult<()> {
-        if self.poisoned {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.poisoned {
             return Err(BankError::new(
                 ErrorCode::StorageIo,
                 "CoordinatorLog is poisoned after prior durability failure",
             ));
         }
-        if let Some(f) = &mut self.file {
-            let mut buf = Vec::with_capacity(13 + payload.len());
-            buf.extend_from_slice(&magic);
-            buf.push(COORD_VERSION);
-            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            let crc = crc32c_update(crc32c(&buf[0..9]), payload);
-            buf.extend_from_slice(&crc.to_le_bytes());
-            buf.extend_from_slice(payload);
+        let my_seq = st.next_seq;
+        st.next_seq += 1;
+        st.pending.push(PendingCoordWrite {
+            seq: my_seq,
+            bytes,
+            force_sync,
+            tx_update,
+            local_updates,
+        });
 
-            let prev_len = self.file_size;
-            if let Err(e) = f.write_all(&buf) {
-                if f.set_len(prev_len).is_err()
-                    || f.seek(SeekFrom::Start(prev_len)).is_err()
-                    || f.sync_all().is_err()
-                {
-                    self.poisoned = true;
+        loop {
+            if st.flushed_seq >= my_seq {
+                if let Some((code, msg)) = st.failed_seqs.remove(&my_seq) {
+                    return Err(BankError::new(code, msg));
                 }
-                return Err(BankError::io(e));
+                return Ok(());
             }
-            if force_sync
-                && self.sync_on_write
-                && let Err(e) = f.sync_data()
-            {
-                self.poisoned = true;
-                return Err(BankError::io(e));
+            if !st.flushing {
+                st.flushing = true;
+                st = self.run_leader_flush(st);
+                continue;
             }
-            self.file_size += buf.len() as u64;
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        Ok(())
     }
 
-    pub fn append(&mut self, rec: &CoordTxRecord) -> BankResult<()> {
+    pub fn append(&self, rec: &CoordTxRecord) -> BankResult<()> {
         let mut payload = BinWriter::with_capacity(256);
         rec.encode(&mut payload);
+        let mut frame = Vec::with_capacity(13 + payload.as_slice().len());
+        Self::encode_frame(COORD_MAGIC, payload.as_slice(), &mut frame);
         let force_sync = matches!(
             rec.state,
             CoordTxState::Preparing | CoordTxState::Committing | CoordTxState::Aborting
         );
-        self.write_record_atomic(COORD_MAGIC, payload.as_slice(), force_sync)?;
-        self.records.insert(rec.tx_id, rec.clone());
-        Ok(())
+        self.enqueue_and_commit(frame, force_sync, Some(rec.clone()), Vec::new())
     }
 
-    pub fn append_local(&mut self, rec: &LocalRoutedRecord) -> BankResult<()> {
+    pub fn append_local(&self, rec: &LocalRoutedRecord) -> BankResult<()> {
         self.append_local_batch(std::slice::from_ref(rec))
     }
 
-    /// Atomically append a batch of `ALOC` records in a single contiguous `write_all`
-    /// and a single `fdatasync` (when any record is `Intent` or `Committed` and `sync_on_write`
-    /// is enabled). Preserves identical per-frame CRC32C durability & crash-rollback guarantees
-    /// while eliminating O(N) sequential `fdatasync` overhead on multi-leg batches!
-    pub fn append_local_batch(&mut self, records: &[LocalRoutedRecord]) -> BankResult<()> {
-        if self.poisoned {
+    /// Atomically append a batch of `ALOC` records using Leader-Follower Group-Commit:
+    /// coalesces concurrent writers into a single contiguous `write_all` + single `fdatasync`
+    /// while preserving per-frame CRC32C durability and crash-rollback guarantees!
+    ///
+    /// Only write-ahead `LocalTxState::Intent` forces immediate `fdatasync`; terminal markers
+    /// (`Committed` / `Rejected`) are written to the OS page cache and become durable on the
+    /// next `Intent`/`Preparing` `fdatasync`, explicit [`Self::sync`], or clean [`Drop`].
+    pub fn append_local_batch(&self, records: &[LocalRoutedRecord]) -> BankResult<()> {
+        if records.is_empty() {
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .poisoned
+            {
+                return Err(BankError::new(
+                    ErrorCode::StorageIo,
+                    "CoordinatorLog is poisoned after prior durability failure",
+                ));
+            }
+            return Ok(());
+        }
+        let force_sync = records.iter().any(|r| r.state == LocalTxState::Intent);
+        let mut buf = Vec::with_capacity(records.len() * 80);
+        let mut payload = BinWriter::with_capacity(64);
+        for rec in records {
+            payload.clear();
+            rec.encode(&mut payload);
+            Self::encode_frame(COORD_LOCAL_MAGIC, payload.as_slice(), &mut buf);
+        }
+        self.enqueue_and_commit(buf, force_sync, None, records.to_vec())
+    }
+
+    /// Durably flush any pending writes and `fdatasync` any lazily-written terminal
+    /// records (`Committed` / `Aborted` / `ALOC(Committed)`) to stable storage.
+    pub fn sync(&self) -> BankResult<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.poisoned {
             return Err(BankError::new(
                 ErrorCode::StorageIo,
                 "CoordinatorLog is poisoned after prior durability failure",
             ));
         }
-        if records.is_empty() {
+        while st.flushing {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.poisoned {
+            return Err(BankError::new(
+                ErrorCode::StorageIo,
+                "CoordinatorLog is poisoned after prior durability failure",
+            ));
+        }
+        if !st.pending.is_empty() {
+            st.flushing = true;
+            st = self.run_leader_flush(st);
+            if st.poisoned {
+                return Err(BankError::new(
+                    ErrorCode::StorageIo,
+                    "CoordinatorLog is poisoned after prior durability failure",
+                ));
+            }
+        }
+        drop(st);
+
+        if !self.sync_on_write {
             return Ok(());
         }
-        let force_sync = records
-            .iter()
-            .any(|r| matches!(r.state, LocalTxState::Intent | LocalTxState::Committed));
-        if let Some(f) = &mut self.file {
-            let mut buf = Vec::with_capacity(records.len() * 80);
-            let mut payload = BinWriter::with_capacity(64);
-            for rec in records {
-                payload.clear();
-                rec.encode(&mut payload);
-                let frame_start = buf.len();
-                buf.extend_from_slice(&COORD_LOCAL_MAGIC);
-                buf.push(COORD_VERSION);
-                buf.extend_from_slice(&(payload.as_slice().len() as u32).to_le_bytes());
-                let crc = crc32c_update(
-                    crc32c(&buf[frame_start..frame_start + 9]),
-                    payload.as_slice(),
-                );
-                buf.extend_from_slice(&crc.to_le_bytes());
-                buf.extend_from_slice(payload.as_slice());
+        let mut fg = self.io_file.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cf) = fg.as_mut()
+            && cf.dirty_unsynced
+        {
+            if let Err(e) = cf.file.sync_data() {
+                drop(fg);
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .poisoned = true;
+                return Err(BankError::new(
+                    ErrorCode::StorageIo,
+                    format!("I/O error: {e}"),
+                ));
             }
-            let prev_len = self.file_size;
-            if let Err(e) = f.write_all(&buf) {
-                if f.set_len(prev_len).is_err()
-                    || f.seek(SeekFrom::Start(prev_len)).is_err()
-                    || f.sync_all().is_err()
-                {
-                    self.poisoned = true;
-                }
-                return Err(BankError::io(e));
-            }
-            if force_sync
-                && self.sync_on_write
-                && let Err(e) = f.sync_data()
-            {
-                self.poisoned = true;
-                return Err(BankError::io(e));
-            }
-            self.file_size += buf.len() as u64;
-        }
-        for rec in records {
-            if rec.state == LocalTxState::Rejected {
-                self.local_records.remove(&rec.tx_id);
-            } else {
-                self.local_records.insert(rec.tx_id, *rec);
-            }
+            cf.dirty_unsynced = false;
         }
         Ok(())
     }
 
     pub fn unresolved_records(&self) -> Vec<CoordTxRecord> {
-        self.records
+        self.state
+            .lock()
+            .unwrap()
+            .records
             .iter()
             .filter(|(_, r)| {
                 matches!(
@@ -1630,11 +1910,27 @@ impl CoordinatorLog {
     }
 
     pub fn unresolved_local_intents(&self) -> Vec<LocalRoutedRecord> {
-        self.local_records
+        self.state
+            .lock()
+            .unwrap()
+            .local_records
             .iter()
             .filter(|(_, r)| r.state == LocalTxState::Intent)
             .map(|(_, r)| *r)
             .collect()
+    }
+}
+
+impl Drop for CoordinatorLog {
+    fn drop(&mut self) {
+        if self.sync_on_write
+            && let Ok(mut fg) = self.io_file.lock()
+            && let Some(cf) = fg.as_mut()
+            && cf.dirty_unsynced
+        {
+            let _ = cf.file.sync_data();
+            cf.dirty_unsynced = false;
+        }
     }
 }
 
@@ -1893,7 +2189,8 @@ impl ClusterRuntime {
 pub struct ShardedCluster {
     runtime: RwLock<ClusterRuntime>,
     strategy: ShardStrategy,
-    coord_log: Mutex<CoordinatorLog>,
+    coord_log: CoordinatorLog,
+    ledger_cache: RwLock<Vec<(LedgerId, Currency)>>,
     in_flight_txs: Mutex<HashSet<TransferId>>,
     in_flight_cv: Condvar,
     bucket_gate: BucketGate,
@@ -2077,7 +2374,8 @@ impl ShardedCluster {
                 coord_dir,
             }),
             strategy,
-            coord_log: Mutex::new(log),
+            coord_log: log,
+            ledger_cache: RwLock::new(Vec::new()),
             in_flight_txs: Mutex::new(HashSet::new()),
             in_flight_cv: Condvar::new(),
             bucket_gate,
@@ -2123,8 +2421,7 @@ impl ShardedCluster {
     }
 
     #[inline]
-    pub fn shard_of(&self, account_id: AccountId) -> usize {
-        let rt = self.runtime.read().unwrap();
+    fn resolve_shard_with_rt(&self, rt: &ClusterRuntime, account_id: AccountId) -> usize {
         match self.strategy {
             ShardStrategy::VirtualBuckets { num_buckets } => {
                 let b = bucket_of_account(account_id, num_buckets) as usize;
@@ -2132,6 +2429,11 @@ impl ShardedCluster {
             }
             other => other.route(account_id, rt.shards.len()),
         }
+    }
+
+    pub fn shard_of(&self, account_id: AccountId) -> usize {
+        let rt = self.runtime.read().unwrap();
+        self.resolve_shard_with_rt(&rt, account_id)
     }
 
     pub fn try_shard(&self, idx: usize) -> BankResult<Arc<ShardEndpoint>> {
@@ -2463,6 +2765,9 @@ impl ShardedCluster {
 
         let _mig_serial = self.migration_lock.lock().unwrap();
         let _bucket_guard = self.bucket_gate.acquire_exclusive(bucket);
+        // Ensure every lazily-synced `ALOC(Committed)` record is durably `fdatasync`'d
+        // to `coord-2pc.log` BEFORE migrating accounts off `source_shard`.
+        self.coord_log.sync()?;
 
         let (source_shard, migration_epoch) = {
             let rt = self.runtime.read().unwrap();
@@ -3290,7 +3595,37 @@ impl ShardedCluster {
                 Ok(())
             })?;
         }
+        let mut cache = self.ledger_cache.write().unwrap();
+        if let Some((_, c)) = cache.iter_mut().find(|(lid, _)| *lid == ledger_id) {
+            *c = currency;
+        } else {
+            cache.push((ledger_id, currency));
+        }
         Ok(())
+    }
+
+    fn lookup_ledger_currency(&self, ledger_id: LedgerId) -> BankResult<Currency> {
+        if let Some((_, c)) = self
+            .ledger_cache
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(lid, _)| *lid == ledger_id)
+        {
+            return Ok(*c);
+        }
+        let ledgers = self.list_ledgers()?;
+        let found = ledgers
+            .iter()
+            .find(|(lid, _)| *lid == ledger_id)
+            .map(|(_, c)| *c);
+        *self.ledger_cache.write().unwrap() = ledgers;
+        found.ok_or_else(|| {
+            BankError::new(
+                ErrorCode::InvalidCurrency,
+                format!("ledger {ledger_id} not found"),
+            )
+        })
     }
 
     pub fn create_customer(&self, input: &CreateCustomerInput) -> BankResult<Customer> {
@@ -3494,26 +3829,18 @@ impl ShardedCluster {
 
             let buckets = self.buckets_for_accounts(&[id]);
             let _bg = self.bucket_gate.acquire_shared(&buckets)?;
-            // Capture `shard_count` and `ledgers` AFTER acquiring `BucketGate` so an online
-            // `add_shard` + bucket migration or `register_ledger` during PG I/O is never missed.
+            // Capture `shard_count` AFTER acquiring `BucketGate` so an online `add_shard` +
+            // bucket migration during PG I/O is never missed.
             let shard_count = self.shard_count();
             let owner_shard = self.shard_of(id);
-            let account = self.with_shard_failover(owner_shard, |ep| ep.get_account(id))?;
-            let ledgers = self.list_ledgers()?;
-            let currency = ledgers
-                .iter()
-                .find(|(lid, _)| *lid == account.ledger_id)
-                .map(|(_, c)| *c)
-                .ok_or_else(|| {
-                    BankError::new(
-                        ErrorCode::InvalidCurrency,
-                        format!("ledger {} not found", account.ledger_id),
-                    )
-                })?;
 
+            let account = self.with_shard_failover(owner_shard, |ep| ep.get_account(id))?;
+            let currency = self.lookup_ledger_currency(account.ledger_id)?;
+
+            // Check each shard's metrics & skip `GetHotTransfersAfterLsn` whenever the
+            // PostgreSQL CDC checkpoint is already caught up (`ckpt >= metrics.last_lsn`)!
             let mut hot_transfers = Vec::new();
             let mut retry_pg = false;
-
             for s in 0..shard_count {
                 let ckpt = ckpt_map.get(&(s as u32)).copied().unwrap_or(0);
                 let metrics = self.with_shard_failover(s, |ep| ep.metrics())?;
@@ -3526,12 +3853,16 @@ impl ShardedCluster {
                         ),
                     ));
                 }
+                if ckpt >= metrics.last_lsn {
+                    continue;
+                }
                 match self.with_shard_failover(s, |ep| ep.get_hot_transfers_after_lsn(id, ckpt)) {
                     Ok(txs) => {
-                        hot_transfers.extend(
-                            txs.into_iter()
-                                .filter(|t| t.code != transfer_code::SHARD_MIGRATION),
-                        );
+                        for t in txs {
+                            if t.code != transfer_code::SHARD_MIGRATION {
+                                hot_transfers.push(t);
+                            }
+                        }
                     }
                     Err(e) if e.code == ErrorCode::AccountNotFound => {}
                     Err(e) if e.code == ErrorCode::EvictedDataUnavailable && attempt == 0 => {
@@ -3578,10 +3909,7 @@ impl ShardedCluster {
         id: TransferId,
         pg_pool: Option<&PgPool>,
     ) -> BankResult<Transfer> {
-        let (rec_2pc, rec_local) = {
-            let log = self.coord_log.lock().unwrap();
-            (log.get(id).cloned(), log.get_local(id).copied())
-        };
+        let (rec_2pc, rec_local) = self.coord_log.get_both(id);
 
         if let Some(rec) = rec_2pc {
             match rec.state {
@@ -3741,10 +4069,11 @@ impl ShardedCluster {
         if newly_written.is_empty() {
             return;
         }
-        let mut log = self.coord_log.lock().unwrap();
+        let ids: Vec<TransferId> = newly_written.iter().map(|&(tid, _)| tid).collect();
+        let locals = self.coord_log.get_locals_batch(&ids);
         let mut to_clear = Vec::with_capacity(newly_written.len());
-        for &(tid, fp) in newly_written {
-            if let Some(cur) = log.get_local(tid)
+        for (&(tid, fp), cur_opt) in newly_written.iter().zip(locals) {
+            if let Some(cur) = cur_opt
                 && cur.state == LocalTxState::Intent
                 && cur.origin_shard == shard_id as u32
                 && cur.fingerprint == fp
@@ -3760,7 +4089,7 @@ impl ShardedCluster {
                 });
             }
         }
-        let _ = log.append_local_batch(&to_clear);
+        let _ = self.coord_log.append_local_batch(&to_clear);
     }
 
     /// Probe an unresolved `LocalTxState::Intent` on `origin_shard` read-only after a bucket
@@ -3776,18 +4105,15 @@ impl ShardedCluster {
         match self.with_shard_failover(origin_shard, |ep| ep.get_transfer(tx_id)) {
             Ok(tx) => {
                 let actual_fp = tx.canonical_fingerprint();
-                self.coord_log
-                    .lock()
-                    .unwrap()
-                    .append_local(&LocalRoutedRecord {
-                        tx_id: tx.id,
-                        state: LocalTxState::Committed,
-                        origin_shard: origin_shard as u32,
-                        fingerprint: actual_fp,
-                        lsn: tx.lsn,
-                        amount: tx.amount,
-                        status: tx.status,
-                    })?;
+                self.coord_log.append_local(&LocalRoutedRecord {
+                    tx_id: tx.id,
+                    state: LocalTxState::Committed,
+                    origin_shard: origin_shard as u32,
+                    fingerprint: actual_fp,
+                    lsn: tx.lsn,
+                    amount: tx.amount,
+                    status: tx.status,
+                })?;
                 if actual_fp != expected_fp {
                     return Err(BankError::new(
                         ErrorCode::IdempotencyConflict,
@@ -3813,18 +4139,15 @@ impl ShardedCluster {
                         ),
                     ));
                 }
-                self.coord_log
-                    .lock()
-                    .unwrap()
-                    .append_local(&LocalRoutedRecord {
-                        tx_id,
-                        state: LocalTxState::Rejected,
-                        origin_shard: origin_shard as u32,
-                        fingerprint: expected_fp,
-                        lsn: 0,
-                        amount: 0,
-                        status: TransferStatus::VoidRecord,
-                    })?;
+                self.coord_log.append_local(&LocalRoutedRecord {
+                    tx_id,
+                    state: LocalTxState::Rejected,
+                    origin_shard: origin_shard as u32,
+                    fingerprint: expected_fp,
+                    lsn: 0,
+                    amount: 0,
+                    status: TransferStatus::VoidRecord,
+                })?;
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -3847,38 +4170,32 @@ impl ShardedCluster {
     ) -> BankResult<()> {
         match self.with_shard_failover(origin_shard, |ep| ep.get_transfer(tx_id)) {
             Ok(tx) => {
-                self.coord_log
-                    .lock()
-                    .unwrap()
-                    .append_local(&LocalRoutedRecord {
-                        tx_id: tx.id,
-                        state: LocalTxState::Committed,
-                        origin_shard: origin_shard as u32,
-                        fingerprint: tx.canonical_fingerprint(),
-                        lsn: tx.lsn,
-                        amount: tx.amount,
-                        status: tx.status,
-                    })?;
+                self.coord_log.append_local(&LocalRoutedRecord {
+                    tx_id: tx.id,
+                    state: LocalTxState::Committed,
+                    origin_shard: origin_shard as u32,
+                    fingerprint: tx.canonical_fingerprint(),
+                    lsn: tx.lsn,
+                    amount: tx.amount,
+                    status: tx.status,
+                })?;
             }
             Err(e) if e.code == ErrorCode::TransferNotFound => {
                 if let Ok(m) = self.with_shard_failover(origin_shard, |ep| ep.metrics())
                     && m.evicted_transfer_count == 0
+                    && let Some(cur) = self.coord_log.get_local(tx_id)
+                    && cur.state == LocalTxState::Intent
+                    && cur.origin_shard == origin_shard as u32
                 {
-                    let mut log = self.coord_log.lock().unwrap();
-                    if let Some(cur) = log.get_local(tx_id)
-                        && cur.state == LocalTxState::Intent
-                        && cur.origin_shard == origin_shard as u32
-                    {
-                        log.append_local(&LocalRoutedRecord {
-                            tx_id,
-                            state: LocalTxState::Rejected,
-                            origin_shard: origin_shard as u32,
-                            fingerprint: expected_fp,
-                            lsn: 0,
-                            amount: 0,
-                            status: TransferStatus::VoidRecord,
-                        })?;
-                    }
+                    self.coord_log.append_local(&LocalRoutedRecord {
+                        tx_id,
+                        state: LocalTxState::Rejected,
+                        origin_shard: origin_shard as u32,
+                        fingerprint: expected_fp,
+                        lsn: 0,
+                        amount: 0,
+                        status: TransferStatus::VoidRecord,
+                    })?;
                 }
             }
             Err(_) => {
@@ -3897,10 +4214,25 @@ impl ShardedCluster {
     ) -> BankResult<()> {
         let mut to_reconcile: Vec<(usize, TransferId, [u8; 16])> = Vec::new();
         {
-            let mut log = self.coord_log.lock().unwrap();
             let mut to_append: Vec<LocalRoutedRecord> = Vec::with_capacity(outcomes.len());
             let mut staged_committed: HashSet<TransferId> = HashSet::with_capacity(outcomes.len());
             let mut staged_rejected: HashSet<TransferId> = HashSet::new();
+            let has_rejected = outcomes
+                .iter()
+                .any(|o| matches!(o, TransferOutcome::Rejected { .. }));
+            let existing_locals: Option<HashMap<TransferId, LocalRoutedRecord>> = if has_rejected {
+                let ids: Vec<TransferId> = tx_fps.iter().map(|&(tid, _)| tid).collect();
+                let batch = self.coord_log.get_locals_batch(&ids);
+                let mut map = HashMap::with_capacity(ids.len());
+                for (tid, rec_opt) in ids.into_iter().zip(batch) {
+                    if let Some(rec) = rec_opt {
+                        map.insert(tid, rec);
+                    }
+                }
+                Some(map)
+            } else {
+                None
+            };
             for (idx, outcome) in outcomes.iter().enumerate() {
                 let matched = tx_fps
                     .get(idx)
@@ -3952,7 +4284,7 @@ impl ShardedCluster {
                         if staged_committed.contains(&tid) || staged_rejected.contains(&tid) {
                             continue;
                         }
-                        let cur_opt = log.get_local(tid).copied();
+                        let cur_opt = existing_locals.as_ref().and_then(|m| m.get(&tid).copied());
                         if cur_opt
                             .map(|cur| cur.state == LocalTxState::Committed)
                             .unwrap_or(false)
@@ -3991,7 +4323,7 @@ impl ShardedCluster {
                 }
             }
             to_reconcile.retain(|(_, rtid, _)| !staged_committed.contains(rtid));
-            log.append_local_batch(&to_append)?;
+            self.coord_log.append_local_batch(&to_append)?;
         }
         for (origin, tid, fp) in to_reconcile {
             self.reconcile_rejected_local_intent(origin, tid, fp)?;
@@ -4076,10 +4408,8 @@ impl ShardedCluster {
             let mut any_committed_elsewhere = false;
 
             for &(tid, fp) in &tx_fps {
-                let (has_2pc, prev_loc) = {
-                    let log = self.coord_log.lock().unwrap();
-                    (log.get(tid).is_some(), log.get_local(tid).copied())
-                };
+                let (prev_2pc, prev_loc) = self.coord_log.get_both(tid);
+                let has_2pc = prev_2pc.is_some();
                 if has_2pc {
                     return Err(BankError::new(
                         ErrorCode::IdempotencyConflict,
@@ -4139,12 +4469,11 @@ impl ShardedCluster {
         }
 
         if is_elastic {
-            let mut log = self.coord_log.lock().unwrap();
             let mut new_intents = Vec::with_capacity(tx_fps.len());
             for &(tid, fp) in &tx_fps {
                 // Only write & track genuinely NEW `Intent`s; NEVER mark a pre-existing `Intent`
                 // from an earlier crashed attempt as newly written (prevents clearing committed tx!).
-                if log.get_local(tid).is_none() {
+                if self.coord_log.get_local(tid).is_none() {
                     new_intents.push(LocalRoutedRecord {
                         tx_id: tid,
                         state: LocalTxState::Intent,
@@ -4156,7 +4485,7 @@ impl ShardedCluster {
                     });
                 }
             }
-            log.append_local_batch(&new_intents)?;
+            self.coord_log.append_local_batch(&new_intents)?;
             for rec in &new_intents {
                 newly_written.push((rec.tx_id, rec.fingerprint));
             }
@@ -4242,77 +4571,65 @@ impl ShardedCluster {
             }
         }
 
-        // Fast idempotency check for already-Committed batches (survives Hybrid CDC eviction of `pending_id`!)
-        {
-            let log = self.coord_log.lock().unwrap();
-            let mut all_committed = true;
-            let mut cached = Vec::with_capacity(inputs.len());
-            for leg in &inputs {
-                if let Some(loc) = log.get_local(leg.id)
-                    && loc.state == LocalTxState::Committed
-                {
-                    if loc.fingerprint != leg.canonical_fingerprint() {
-                        return Err(BankError::new(
-                            ErrorCode::IdempotencyConflict,
-                            format!(
-                                "transfer {} already exists locally with different parameters",
-                                leg.id
-                            ),
-                        ));
-                    }
-                    cached.push(TransferOutcome::IdempotentExists {
-                        id: loc.tx_id,
-                        lsn: loc.lsn,
-                        amount: loc.amount,
-                        status: loc.status,
-                    });
-                } else {
-                    all_committed = false;
-                    break;
-                }
-            }
-            if all_committed {
-                return Ok(cached);
-            }
+        // Fast idempotency check for already-Committed batches under ONE `coord_log` lock
+        // (survives Hybrid CDC eviction of `pending_id`!).
+        if let Some(cached) = self.coord_log.check_all_committed_local(&inputs)? {
+            return Ok(cached);
         }
 
         // Resolve any omitted account IDs ONLY for POST_PENDING / VOID_PENDING / REVERSAL with pending_id
         // (matching `submit_transfer` strictly; forbids single-sided zero accounts and TRANSIT_GL!).
+        // Acquire `runtime.read()` ONCE for the common case (all legs have explicit account IDs),
+        // dropping it before any network `get_transfer` RPC.
         let mut all_accounts: Vec<AccountId> = Vec::with_capacity(inputs.len() * 2);
         let mut resolved_shards: Vec<Option<usize>> = Vec::with_capacity(inputs.len());
-        for leg in &inputs {
-            if leg.debit_account_id != 0 && leg.credit_account_id != 0 {
+        let has_omitted = inputs
+            .iter()
+            .any(|leg| leg.debit_account_id == 0 || leg.credit_account_id == 0);
+        if !has_omitted {
+            let rt = self.runtime.read().unwrap();
+            for leg in &inputs {
                 all_accounts.push(leg.debit_account_id);
                 all_accounts.push(leg.credit_account_id);
-                let ds = self.shard_of(leg.debit_account_id);
-                let cs = self.shard_of(leg.credit_account_id);
+                let ds = self.resolve_shard_with_rt(&rt, leg.debit_account_id);
+                let cs = self.resolve_shard_with_rt(&rt, leg.credit_account_id);
                 resolved_shards.push(if ds == cs { Some(ds) } else { None });
-            } else if leg.debit_account_id == 0
-                && leg.credit_account_id == 0
-                && leg.pending_id != 0
-                && (leg.flags.contains(TransferFlags::POST_PENDING)
-                    || leg.flags.contains(TransferFlags::VOID_PENDING)
-                    || leg.flags.contains(TransferFlags::REVERSAL))
-            {
-                let orig = self.get_transfer(leg.pending_id)?;
-                if is_transit_gl_account(orig.debit_account_id)
-                    || is_transit_gl_account(orig.credit_account_id)
+            }
+        } else {
+            for leg in &inputs {
+                if leg.debit_account_id != 0 && leg.credit_account_id != 0 {
+                    all_accounts.push(leg.debit_account_id);
+                    all_accounts.push(leg.credit_account_id);
+                    let ds = self.shard_of(leg.debit_account_id);
+                    let cs = self.shard_of(leg.credit_account_id);
+                    resolved_shards.push(if ds == cs { Some(ds) } else { None });
+                } else if leg.debit_account_id == 0
+                    && leg.credit_account_id == 0
+                    && leg.pending_id != 0
+                    && (leg.flags.contains(TransferFlags::POST_PENDING)
+                        || leg.flags.contains(TransferFlags::VOID_PENDING)
+                        || leg.flags.contains(TransferFlags::REVERSAL))
                 {
+                    let orig = self.get_transfer(leg.pending_id)?;
+                    if is_transit_gl_account(orig.debit_account_id)
+                        || is_transit_gl_account(orig.credit_account_id)
+                    {
+                        return Err(BankError::new(
+                            ErrorCode::ReservedSystemAccount,
+                            "direct client operations referencing Inter-Shard TRANSIT_GL transfers are forbidden",
+                        ));
+                    }
+                    all_accounts.push(orig.debit_account_id);
+                    all_accounts.push(orig.credit_account_id);
+                    let ds = self.shard_of(orig.debit_account_id);
+                    let cs = self.shard_of(orig.credit_account_id);
+                    resolved_shards.push(if ds == cs { Some(ds) } else { None });
+                } else {
                     return Err(BankError::new(
-                        ErrorCode::ReservedSystemAccount,
-                        "direct client operations referencing Inter-Shard TRANSIT_GL transfers are forbidden",
+                        ErrorCode::InvalidInput,
+                        "routed transfer requires non-zero debit_account_id and credit_account_id (or both 0 with pending_id for POST_PENDING/VOID_PENDING/REVERSAL)",
                     ));
                 }
-                all_accounts.push(orig.debit_account_id);
-                all_accounts.push(orig.credit_account_id);
-                let ds = self.shard_of(orig.debit_account_id);
-                let cs = self.shard_of(orig.credit_account_id);
-                resolved_shards.push(if ds == cs { Some(ds) } else { None });
-            } else {
-                return Err(BankError::new(
-                    ErrorCode::InvalidInput,
-                    "routed transfer requires non-zero debit_account_id and credit_account_id (or both 0 with pending_id for POST_PENDING/VOID_PENDING/REVERSAL)",
-                ));
             }
         }
 
@@ -4323,9 +4640,20 @@ impl ShardedCluster {
         if all_same_shard {
             let buckets = self.buckets_for_accounts(&all_accounts);
             let _bg = self.bucket_gate.acquire_shared(&buckets)?;
-            // Re-verify all accounts still resolve to the same single shard under BucketGate!
-            let s = self.shard_of(all_accounts[0]);
-            if all_accounts.iter().all(|&a| self.shard_of(a) == s) {
+            // Re-verify all accounts still resolve to the same single shard under ONE `runtime.read()`!
+            let verified_single_shard = {
+                let rt = self.runtime.read().unwrap();
+                let s = self.resolve_shard_with_rt(&rt, all_accounts[0]);
+                if all_accounts
+                    .iter()
+                    .all(|&a| self.resolve_shard_with_rt(&rt, a) == s)
+                {
+                    Some(s)
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = verified_single_shard {
                 let mut lock_ids: Vec<TransferId> = inputs.iter().map(|l| l.id).collect();
                 lock_ids.sort_unstable();
                 let _tx_guards: Vec<_> = lock_ids.iter().map(|&tid| self.lock_tx(tid)).collect();
@@ -4342,11 +4670,14 @@ impl ShardedCluster {
                     let mut cached_outcomes = Vec::with_capacity(inputs.len());
                     let mut any_committed_elsewhere = false;
 
-                    for (leg, &(_, fp)) in inputs.iter().zip(tx_fps.iter()) {
-                        let (prev_2pc, prev_loc) = {
-                            let log = self.coord_log.lock().unwrap();
-                            (log.get(leg.id).cloned(), log.get_local(leg.id).copied())
-                        };
+                    // Single batch snapshot of `coord_log` (1 lock instead of 2*N locks!).
+                    let orig_ids: Vec<TransferId> = inputs.iter().map(|l| l.id).collect();
+                    let snapshots = self.coord_log.get_both_batch(&orig_ids);
+                    let mut needs_intent: Vec<bool> = Vec::with_capacity(inputs.len());
+
+                    for ((leg, &(_, fp)), (prev_2pc, prev_loc)) in
+                        inputs.iter().zip(tx_fps.iter()).zip(snapshots)
+                    {
                         if let Some(prev) = prev_2pc {
                             return Err(BankError::new(
                                 ErrorCode::IdempotencyConflict,
@@ -4366,16 +4697,20 @@ impl ShardedCluster {
                                     ),
                                 ));
                             }
-                            if loc.state == LocalTxState::Intent
-                                && loc.origin_shard as usize != s
-                                && let Some(resolved) = self.resolve_migrated_local_intent(
+                            if loc.state == LocalTxState::Intent && loc.origin_shard as usize != s {
+                                if let Some(resolved) = self.resolve_migrated_local_intent(
                                     leg.id,
                                     fp,
                                     loc.origin_shard as usize,
-                                )?
-                            {
-                                cached_outcomes.push(resolved);
-                                any_committed_elsewhere = true;
+                                )? {
+                                    cached_outcomes.push(resolved);
+                                    any_committed_elsewhere = true;
+                                    needs_intent.push(false);
+                                    continue;
+                                }
+                                // Stale migrated intent confirmed not committed and cleared to Rejected.
+                                all_committed = false;
+                                needs_intent.push(true);
                                 continue;
                             }
                             if loc.state == LocalTxState::Committed {
@@ -4388,10 +4723,16 @@ impl ShardedCluster {
                                     amount: loc.amount,
                                     status: loc.status,
                                 });
+                                needs_intent.push(false);
                                 continue;
                             }
+                            // Pre-existing same-shard `Intent`: preserve it (never mark newly written).
+                            all_committed = false;
+                            needs_intent.push(false);
+                            continue;
                         }
                         all_committed = false;
+                        needs_intent.push(true);
                     }
                     if all_committed {
                         return Ok(cached_outcomes);
@@ -4403,11 +4744,10 @@ impl ShardedCluster {
                         ));
                     }
 
-                    let mut log = self.coord_log.lock().unwrap();
                     let mut new_intents = Vec::with_capacity(tx_fps.len());
-                    for &(tid, fp) in &tx_fps {
+                    for (&(tid, fp), need) in tx_fps.iter().zip(needs_intent) {
                         // Only write & track genuinely NEW `Intent`s; never clear pre-existing `Intent`s.
-                        if log.get_local(tid).is_none() {
+                        if need {
                             new_intents.push(LocalRoutedRecord {
                                 tx_id: tid,
                                 state: LocalTxState::Intent,
@@ -4419,7 +4759,7 @@ impl ShardedCluster {
                             });
                         }
                     }
-                    log.append_local_batch(&new_intents)?;
+                    self.coord_log.append_local_batch(&new_intents)?;
                     for rec in &new_intents {
                         newly_written.push((rec.tx_id, rec.fingerprint));
                     }
@@ -4460,10 +4800,8 @@ impl ShardedCluster {
                 let mut cached = Vec::with_capacity(inputs.len());
                 for leg in &inputs {
                     let fp = leg.canonical_fingerprint();
-                    let (has_2pc, prev_loc) = {
-                        let log = self.coord_log.lock().unwrap();
-                        (log.get(leg.id).is_some(), log.get_local(leg.id).copied())
-                    };
+                    let (prev_2pc, prev_loc) = self.coord_log.get_both(leg.id);
+                    let has_2pc = prev_2pc.is_some();
                     if has_2pc {
                         return Err(BankError::new(
                             ErrorCode::IdempotencyConflict,
@@ -4599,13 +4937,8 @@ impl ShardedCluster {
         let is_elastic = matches!(self.strategy, ShardStrategy::VirtualBuckets { .. });
         let mut wrote_intent = false;
         if is_elastic {
-            let (has_2pc, prev_loc) = {
-                let log = self.coord_log.lock().unwrap();
-                (
-                    log.get(transfer_id).is_some(),
-                    log.get_local(transfer_id).copied(),
-                )
-            };
+            let (prev_2pc, prev_loc) = self.coord_log.get_both(transfer_id);
+            let has_2pc = prev_2pc.is_some();
             if has_2pc {
                 return Err(BankError::new(
                     ErrorCode::IdempotencyConflict,
@@ -4650,11 +4983,10 @@ impl ShardedCluster {
             ));
         }
         if is_elastic {
-            let mut log = self.coord_log.lock().unwrap();
             // Only write & track a genuinely NEW `Intent`; never mark a pre-existing `Intent`
             // from an earlier crashed attempt as newly written (prevents clearing committed tx!).
-            if log.get_local(transfer_id).is_none() {
-                log.append_local(&LocalRoutedRecord {
+            if self.coord_log.get_local(transfer_id).is_none() {
+                self.coord_log.append_local(&LocalRoutedRecord {
                     tx_id: transfer_id,
                     state: LocalTxState::Intent,
                     origin_shard: s_loan as u32,
@@ -4834,10 +5166,8 @@ impl ShardedCluster {
             let mut cached = Vec::with_capacity(tx_fps.len());
             let mut any_committed_elsewhere = false;
             for &(tid, fp) in &tx_fps {
-                let (has_2pc, prev_loc) = {
-                    let log = self.coord_log.lock().unwrap();
-                    (log.get(tid).is_some(), log.get_local(tid).copied())
-                };
+                let (prev_2pc, prev_loc) = self.coord_log.get_both(tid);
+                let has_2pc = prev_2pc.is_some();
                 if has_2pc {
                     return Err(BankError::new(
                         ErrorCode::IdempotencyConflict,
@@ -4896,11 +5226,10 @@ impl ShardedCluster {
             ));
         }
         if is_elastic {
-            let mut log = self.coord_log.lock().unwrap();
             let mut new_intents = Vec::with_capacity(tx_fps.len());
             for &(tid, fp) in &tx_fps {
                 // Only write & track genuinely NEW `Intent`s; never clear pre-existing `Intent`s.
-                if log.get_local(tid).is_none() {
+                if self.coord_log.get_local(tid).is_none() {
                     new_intents.push(LocalRoutedRecord {
                         tx_id: tid,
                         state: LocalTxState::Intent,
@@ -4912,7 +5241,7 @@ impl ShardedCluster {
                     });
                 }
             }
-            log.append_local_batch(&new_intents)?;
+            self.coord_log.append_local_batch(&new_intents)?;
             for rec in &new_intents {
                 newly_written.push((rec.tx_id, rec.fingerprint));
             }
@@ -4982,7 +5311,7 @@ impl ShardedCluster {
         // Fast idempotency check BEFORE resolving `pending_id` so retries of already-committed
         // POST_PENDING / VOID_PENDING / REVERSAL survive Hybrid CDC eviction of `pending_id`.
         if input.debit_account_id == 0 && input.credit_account_id == 0 && input.pending_id != 0 {
-            let prev_loc = self.coord_log.lock().unwrap().get_local(input.id).copied();
+            let prev_loc = self.coord_log.get_local(input.id);
             if let Some(loc) = prev_loc
                 && loc.state == LocalTxState::Committed
             {
@@ -5041,7 +5370,7 @@ impl ShardedCluster {
         // branching `d_shard == c_shard` (closes 2PC->Local, Local->2PC, Local->Local double-spend, R2-P0-08)!
         let _guard = self.lock_tx(input.id);
 
-        let prev_2pc = self.coord_log.lock().unwrap().get(input.id).cloned();
+        let prev_2pc = self.coord_log.get(input.id);
         if let Some(mut prev) = prev_2pc {
             if !prev.matches_input(&input) {
                 return Err(BankError::new(
@@ -5069,7 +5398,7 @@ impl ShardedCluster {
                 CoordTxState::Committing => {
                     self.execute_commit_legs(&prev)?;
                     prev.state = CoordTxState::Committed;
-                    self.coord_log.lock().unwrap().append(&prev)?;
+                    self.coord_log.append(&prev)?;
                     Ok(ShardedTransferResult::CrossShardCommitted {
                         tx_id: prev.tx_id,
                         debit_shard: prev.debit_shard as usize,
@@ -5079,10 +5408,10 @@ impl ShardedCluster {
                 }
                 CoordTxState::Preparing | CoordTxState::Aborting => {
                     prev.state = CoordTxState::Aborting;
-                    self.coord_log.lock().unwrap().append(&prev)?;
+                    self.coord_log.append(&prev)?;
                     self.execute_abort_legs(&prev)?;
                     prev.state = CoordTxState::Aborted;
-                    self.coord_log.lock().unwrap().append(&prev)?;
+                    self.coord_log.append(&prev)?;
                     Ok(ShardedTransferResult::CrossShardAborted {
                         tx_id: prev.tx_id,
                         debit_shard: prev.debit_shard as usize,
@@ -5097,7 +5426,7 @@ impl ShardedCluster {
         let c_shard = self.shard_of(route_credit_acct);
 
         let fp = input.canonical_fingerprint();
-        let prev_loc_opt = self.coord_log.lock().unwrap().get_local(input.id).copied();
+        let prev_loc_opt = self.coord_log.get_local(input.id);
         if let Some(prev_loc) = prev_loc_opt {
             if fp != prev_loc.fingerprint {
                 return Err(BankError::new(
@@ -5143,17 +5472,15 @@ impl ShardedCluster {
                                 amount,
                                 status,
                             } => {
-                                self.coord_log.lock().unwrap().append_local(
-                                    &LocalRoutedRecord {
-                                        tx_id: *id,
-                                        state: LocalTxState::Committed,
-                                        origin_shard: prev_loc.origin_shard,
-                                        fingerprint: fp,
-                                        lsn: *lsn,
-                                        amount: *amount,
-                                        status: *status,
-                                    },
-                                )?;
+                                self.coord_log.append_local(&LocalRoutedRecord {
+                                    tx_id: *id,
+                                    state: LocalTxState::Committed,
+                                    origin_shard: prev_loc.origin_shard,
+                                    fingerprint: fp,
+                                    lsn: *lsn,
+                                    amount: *amount,
+                                    status: *status,
+                                })?;
                                 return Ok(ShardedTransferResult::Local(outcome));
                             }
                             TransferOutcome::Rejected { code, .. } => {
@@ -5165,8 +5492,7 @@ impl ShardedCluster {
                                 if *code != ErrorCode::AccountMigrated {
                                     return Ok(ShardedTransferResult::Local(outcome));
                                 }
-                                let after_opt =
-                                    self.coord_log.lock().unwrap().get_local(input.id).copied();
+                                let after_opt = self.coord_log.get_local(input.id);
                                 if let Some(after) = after_opt {
                                     if after.state == LocalTxState::Committed {
                                         if after.fingerprint != fp {
@@ -5200,17 +5526,15 @@ impl ShardedCluster {
                     } else {
                         match self.with_shard_failover(origin, |ep| ep.get_transfer(input.id)) {
                             Ok(tx) => {
-                                self.coord_log.lock().unwrap().append_local(
-                                    &LocalRoutedRecord {
-                                        tx_id: tx.id,
-                                        state: LocalTxState::Committed,
-                                        origin_shard: prev_loc.origin_shard,
-                                        fingerprint: tx.canonical_fingerprint(),
-                                        lsn: tx.lsn,
-                                        amount: tx.amount,
-                                        status: tx.status,
-                                    },
-                                )?;
+                                self.coord_log.append_local(&LocalRoutedRecord {
+                                    tx_id: tx.id,
+                                    state: LocalTxState::Committed,
+                                    origin_shard: prev_loc.origin_shard,
+                                    fingerprint: tx.canonical_fingerprint(),
+                                    lsn: tx.lsn,
+                                    amount: tx.amount,
+                                    status: tx.status,
+                                })?;
                                 if !tx.matches_input(&input) {
                                     return Err(BankError::new(
                                         ErrorCode::IdempotencyConflict,
@@ -5242,17 +5566,15 @@ impl ShardedCluster {
                                 }
                                 // Confirmed NEVER committed on `origin` (hot+cold searched, 0 evicted):
                                 // clear stale Intent and fall through to route freshly to `(d_shard, c_shard)`.
-                                self.coord_log.lock().unwrap().append_local(
-                                    &LocalRoutedRecord {
-                                        tx_id: input.id,
-                                        state: LocalTxState::Rejected,
-                                        origin_shard: prev_loc.origin_shard,
-                                        fingerprint: fp,
-                                        lsn: 0,
-                                        amount: 0,
-                                        status: TransferStatus::VoidRecord,
-                                    },
-                                )?;
+                                self.coord_log.append_local(&LocalRoutedRecord {
+                                    tx_id: input.id,
+                                    state: LocalTxState::Rejected,
+                                    origin_shard: prev_loc.origin_shard,
+                                    fingerprint: fp,
+                                    lsn: 0,
+                                    amount: 0,
+                                    status: TransferStatus::VoidRecord,
+                                })?;
                             }
                             Err(e) => return Err(e),
                         }
@@ -5267,18 +5589,15 @@ impl ShardedCluster {
             // CRITICAL (D-P0-02): In VirtualBuckets clusters, persist write-ahead `ALOC(Intent)`
             // durably (`force_sync = true`, propagating `?`) BEFORE dispatching to `d_shard`!
             if is_elastic {
-                self.coord_log
-                    .lock()
-                    .unwrap()
-                    .append_local(&LocalRoutedRecord {
-                        tx_id: input.id,
-                        state: LocalTxState::Intent,
-                        origin_shard: d_shard as u32,
-                        fingerprint: fp,
-                        lsn: 0,
-                        amount: 0,
-                        status: TransferStatus::Pending,
-                    })?;
+                self.coord_log.append_local(&LocalRoutedRecord {
+                    tx_id: input.id,
+                    state: LocalTxState::Intent,
+                    origin_shard: d_shard as u32,
+                    fingerprint: fp,
+                    lsn: 0,
+                    amount: 0,
+                    status: TransferStatus::Pending,
+                })?;
             }
             let out = self.with_shard_failover(d_shard, |ep| {
                 ep.submit_transfers(std::slice::from_ref(&input))
@@ -5298,18 +5617,15 @@ impl ShardedCluster {
                         amount,
                         status,
                     } => {
-                        self.coord_log
-                            .lock()
-                            .unwrap()
-                            .append_local(&LocalRoutedRecord {
-                                tx_id: *id,
-                                state: LocalTxState::Committed,
-                                origin_shard: d_shard as u32,
-                                fingerprint: fp,
-                                lsn: *lsn,
-                                amount: *amount,
-                                status: *status,
-                            })?;
+                        self.coord_log.append_local(&LocalRoutedRecord {
+                            tx_id: *id,
+                            state: LocalTxState::Committed,
+                            origin_shard: d_shard as u32,
+                            fingerprint: fp,
+                            lsn: *lsn,
+                            amount: *amount,
+                            status: *status,
+                        })?;
                     }
                     TransferOutcome::Rejected { code, .. } => {
                         if matches!(
@@ -5320,18 +5636,15 @@ impl ShardedCluster {
                         ) {
                             self.reconcile_rejected_local_intent(d_shard, input.id, fp)?;
                         } else {
-                            self.coord_log
-                                .lock()
-                                .unwrap()
-                                .append_local(&LocalRoutedRecord {
-                                    tx_id: input.id,
-                                    state: LocalTxState::Rejected,
-                                    origin_shard: d_shard as u32,
-                                    fingerprint: fp,
-                                    lsn: 0,
-                                    amount: 0,
-                                    status: TransferStatus::VoidRecord,
-                                })?;
+                            self.coord_log.append_local(&LocalRoutedRecord {
+                                tx_id: input.id,
+                                state: LocalTxState::Rejected,
+                                origin_shard: d_shard as u32,
+                                fingerprint: fp,
+                                lsn: 0,
+                                amount: 0,
+                                status: TransferStatus::VoidRecord,
+                            })?;
                         }
                     }
                 }
@@ -5362,7 +5675,7 @@ impl ShardedCluster {
 
         // Fresh cross-shard ACID 2PC protocol
         let mut rec = CoordTxRecord::from_input(&input, d_shard, c_shard);
-        self.coord_log.lock().unwrap().append(&rec)?;
+        self.coord_log.append(&rec)?;
 
         let transit_id = transit_gl_account_id(input.ledger_id);
         let debit_prepare = TransferInput {
@@ -5392,31 +5705,24 @@ impl ShardedCluster {
 
         // Phase 1: Parallel PREPARE via `submit_cross_shard_transfers` (`ClientCrossShard`)
         // so customer active status, KYC daily debit limits & max_single_debit ARE enforced (R2-P0-13)!
+        // Run `debit_shard` directly on the calling thread and spawn only 1 thread for `credit_shard`
+        // (halves per-2PC OS thread spawn/join overhead while keeping full shard parallelism).
         let (debit_res, credit_res) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| {
-                self.with_shard_failover(d_shard, |ep| {
-                    ep.submit_cross_shard_transfers(std::slice::from_ref(&debit_prepare))
-                })
-            });
             let h2 = s.spawn(|| {
                 self.with_shard_failover(c_shard, |ep| {
                     ep.submit_cross_shard_transfers(std::slice::from_ref(&credit_prepare))
                 })
             });
-            (
-                h1.join().unwrap_or_else(|_| {
-                    Err(BankError::new(
-                        ErrorCode::ProtocolError,
-                        "2PC prepare thread panicked",
-                    ))
-                }),
-                h2.join().unwrap_or_else(|_| {
-                    Err(BankError::new(
-                        ErrorCode::ProtocolError,
-                        "2PC prepare thread panicked",
-                    ))
-                }),
-            )
+            let d_res = self.with_shard_failover(d_shard, |ep| {
+                ep.submit_cross_shard_transfers(std::slice::from_ref(&debit_prepare))
+            });
+            let c_res = h2.join().unwrap_or_else(|_| {
+                Err(BankError::new(
+                    ErrorCode::ProtocolError,
+                    "2PC prepare thread panicked",
+                ))
+            });
+            (d_res, c_res)
         });
 
         let debit_ok = matches!(&debit_res, Ok(v) if matches!(
@@ -5432,12 +5738,12 @@ impl ShardedCluster {
 
         if debit_ok && credit_ok {
             rec.state = CoordTxState::Committing;
-            self.coord_log.lock().unwrap().append(&rec)?;
+            self.coord_log.append(&rec)?;
 
             self.execute_commit_legs(&rec)?;
 
             rec.state = CoordTxState::Committed;
-            self.coord_log.lock().unwrap().append(&rec)?;
+            self.coord_log.append(&rec)?;
 
             Ok(ShardedTransferResult::CrossShardCommitted {
                 tx_id: input.id,
@@ -5450,12 +5756,12 @@ impl ShardedCluster {
                 "phase-1 prepare failed (debit_ok={debit_ok}, credit_ok={credit_ok}): debit={debit_res:?}, credit={credit_res:?}"
             );
             rec.state = CoordTxState::Aborting;
-            self.coord_log.lock().unwrap().append(&rec)?;
+            self.coord_log.append(&rec)?;
 
             self.execute_abort_legs(&rec)?;
 
             rec.state = CoordTxState::Aborted;
-            self.coord_log.lock().unwrap().append(&rec)?;
+            self.coord_log.append(&rec)?;
 
             Ok(ShardedTransferResult::CrossShardAborted {
                 tx_id: input.id,
@@ -5467,7 +5773,7 @@ impl ShardedCluster {
     }
 
     pub fn recover_in_flight(&self) -> BankResult<(usize, usize)> {
-        let unresolved = self.coord_log.lock().unwrap().unresolved_records();
+        let unresolved = self.coord_log.unresolved_records();
         let mut committed = 0usize;
         let mut aborted = 0usize;
 
@@ -5478,7 +5784,7 @@ impl ShardedCluster {
                 continue;
             };
             let _guard = self.lock_tx(rec.tx_id);
-            let latest_opt = self.coord_log.lock().unwrap().get(rec.tx_id).cloned();
+            let latest_opt = self.coord_log.get(rec.tx_id);
             if let Some(latest) = latest_opt {
                 rec = latest;
             }
@@ -5486,14 +5792,14 @@ impl ShardedCluster {
                 CoordTxState::Committing => {
                     if self.execute_commit_legs(&rec).is_ok() {
                         rec.state = CoordTxState::Committed;
-                        self.coord_log.lock().unwrap().append(&rec)?;
+                        self.coord_log.append(&rec)?;
                         committed += 1;
                     }
                 }
                 CoordTxState::Preparing | CoordTxState::Aborting => {
                     if self.execute_abort_legs(&rec).is_ok() {
                         rec.state = CoordTxState::Aborted;
-                        self.coord_log.lock().unwrap().append(&rec)?;
+                        self.coord_log.append(&rec)?;
                         aborted += 1;
                     }
                 }
@@ -5504,10 +5810,10 @@ impl ShardedCluster {
         // CRITICAL (DS-P1-03): Also resolve any pending local `ALOC(Intent)` entries
         // whose transaction already committed on `origin_shard` before coordinator crash,
         // promoting them to `ALOC(Committed)` before any Hybrid CDC eviction or migration!
-        let unresolved_locals = self.coord_log.lock().unwrap().unresolved_local_intents();
+        let unresolved_locals = self.coord_log.unresolved_local_intents();
         for loc in unresolved_locals {
             let _guard = self.lock_tx(loc.tx_id);
-            let latest_opt = self.coord_log.lock().unwrap().get_local(loc.tx_id).copied();
+            let latest_opt = self.coord_log.get_local(loc.tx_id);
             let Some(latest) = latest_opt else {
                 continue;
             };
@@ -5518,18 +5824,15 @@ impl ShardedCluster {
             if let Ok(tx) = self.with_shard_failover(origin, |ep| ep.get_transfer(latest.tx_id)) {
                 let actual_fp = tx.canonical_fingerprint();
                 if actual_fp == latest.fingerprint {
-                    self.coord_log
-                        .lock()
-                        .unwrap()
-                        .append_local(&LocalRoutedRecord {
-                            tx_id: tx.id,
-                            state: LocalTxState::Committed,
-                            origin_shard: latest.origin_shard,
-                            fingerprint: actual_fp,
-                            lsn: tx.lsn,
-                            amount: tx.amount,
-                            status: tx.status,
-                        })?;
+                    self.coord_log.append_local(&LocalRoutedRecord {
+                        tx_id: tx.id,
+                        state: LocalTxState::Committed,
+                        origin_shard: latest.origin_shard,
+                        fingerprint: actual_fp,
+                        lsn: tx.lsn,
+                        amount: tx.amount,
+                        status: tx.status,
+                    })?;
                     committed += 1;
                 } else {
                     // Existing transfer on origin shard has a DIFFERENT fingerprint than this
@@ -5537,22 +5840,23 @@ impl ShardedCluster {
                     // (`aborted += 1`, keeping `committed` unchanged), AND preserve the shard's
                     // REAL committed transfer fingerprint in `CoordinatorLog` so subsequent bucket
                     // migrations NEVER lose idempotency/conflict enforcement for `tx.id`!
-                    self.coord_log
-                        .lock()
-                        .unwrap()
-                        .append_local(&LocalRoutedRecord {
-                            tx_id: tx.id,
-                            state: LocalTxState::Committed,
-                            origin_shard: latest.origin_shard,
-                            fingerprint: actual_fp,
-                            lsn: tx.lsn,
-                            amount: tx.amount,
-                            status: tx.status,
-                        })?;
+                    self.coord_log.append_local(&LocalRoutedRecord {
+                        tx_id: tx.id,
+                        state: LocalTxState::Committed,
+                        origin_shard: latest.origin_shard,
+                        fingerprint: actual_fp,
+                        lsn: tx.lsn,
+                        amount: tx.amount,
+                        status: tx.status,
+                    })?;
                     aborted += 1;
                 }
             }
         }
+
+        // Flush any trailing lazily-synced `ALOC(Committed)` / 2PC terminal markers
+        // (zero-I/O no-op when already clean, bounds page-cache exposure to <= recovery_interval).
+        self.coord_log.sync()?;
 
         Ok((committed, aborted))
     }
@@ -5596,30 +5900,21 @@ impl ShardedCluster {
         let d_idx = rec.debit_shard as usize;
         let c_idx = rec.credit_shard as usize;
         let (r1, r2) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| {
-                self.with_shard_failover(d_idx, |ep| {
-                    ep.submit_system_transfers(std::slice::from_ref(&debit_post))
-                })
-            });
             let h2 = s.spawn(|| {
                 self.with_shard_failover(c_idx, |ep| {
                     ep.submit_system_transfers(std::slice::from_ref(&credit_post))
                 })
             });
-            (
-                h1.join().unwrap_or_else(|_| {
-                    Err(BankError::new(
-                        ErrorCode::ProtocolError,
-                        "2PC commit thread panicked",
-                    ))
-                }),
-                h2.join().unwrap_or_else(|_| {
-                    Err(BankError::new(
-                        ErrorCode::ProtocolError,
-                        "2PC commit thread panicked",
-                    ))
-                }),
-            )
+            let d_res = self.with_shard_failover(d_idx, |ep| {
+                ep.submit_system_transfers(std::slice::from_ref(&debit_post))
+            });
+            let c_res = h2.join().unwrap_or_else(|_| {
+                Err(BankError::new(
+                    ErrorCode::ProtocolError,
+                    "2PC commit thread panicked",
+                ))
+            });
+            (d_res, c_res)
         });
 
         for (label, res) in [("debit_shard", r1), ("credit_shard", r2)] {
@@ -5672,30 +5967,21 @@ impl ShardedCluster {
             memo: FixedStr::from_str_trunc("2PC ABORT"),
         };
         let (r1, r2) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| {
-                self.with_shard_failover(d_idx, |ep| {
-                    ep.submit_system_transfers(std::slice::from_ref(&debit_void))
-                })
-            });
             let h2 = s.spawn(|| {
                 self.with_shard_failover(c_idx, |ep| {
                     ep.submit_system_transfers(std::slice::from_ref(&credit_void))
                 })
             });
-            (
-                h1.join().unwrap_or_else(|_| {
-                    Err(BankError::new(
-                        ErrorCode::ProtocolError,
-                        "2PC abort thread panicked",
-                    ))
-                }),
-                h2.join().unwrap_or_else(|_| {
-                    Err(BankError::new(
-                        ErrorCode::ProtocolError,
-                        "2PC abort thread panicked",
-                    ))
-                }),
-            )
+            let d_res = self.with_shard_failover(d_idx, |ep| {
+                ep.submit_system_transfers(std::slice::from_ref(&debit_void))
+            });
+            let c_res = h2.join().unwrap_or_else(|_| {
+                Err(BankError::new(
+                    ErrorCode::ProtocolError,
+                    "2PC abort thread panicked",
+                ))
+            });
+            (d_res, c_res)
         });
 
         for (label, shard_idx, prep_id, res) in [

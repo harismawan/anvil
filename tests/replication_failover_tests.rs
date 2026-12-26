@@ -332,7 +332,7 @@ fn test_migration_forward_recovery_aloc_intent_and_dynamic_follow_leader() {
     assert!(committed_777[0].is_ok());
     drop(cluster);
     {
-        let mut clog = CoordinatorLog::open(Some(&cdir), true).unwrap();
+        let clog = CoordinatorLog::open(Some(&cdir), true).unwrap();
         clog.append_local(&LocalRoutedRecord {
             tx_id: 777,
             state: LocalTxState::Intent,

@@ -147,6 +147,8 @@ class MockPgWireV3Server:
     _SHARD_WHERE_RE = re.compile(r"shard_id\s*=\s*(\d+)")
     _ACCT_WHERE_RE = re.compile(r"debit_account_id\s*=\s*(\d+)")
     _TXID_WHERE_RE = re.compile(r"transfer_id\s*=\s*(\d+)")
+    _EXEC_RYOW_RE = re.compile(r"EXECUTE\s+anvil_ryow_v1\(\s*(\d+)\s*,\s*(\d+)\s*\)")
+    _EXEC_TX_RE = re.compile(r"EXECUTE\s+anvil_tx_by_id_v1\(\s*(\d+)\s*\)")
 
     def __init__(self) -> None:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -180,11 +182,14 @@ class MockPgWireV3Server:
         conn.sendall(tag + struct.pack("!i", len(body) + 4) + body)
 
     @classmethod
-    def _send_row(cls, conn: socket.socket, cols: list[str]) -> None:
+    def _send_row(cls, conn: socket.socket, cols: list[str | None]) -> None:
         parts = [struct.pack("!h", len(cols))]
         for c in cols:
-            b = c.encode("utf-8")
-            parts.append(struct.pack("!i", len(b)) + b)
+            if c is None:
+                parts.append(struct.pack("!i", -1))
+            else:
+                b = c.encode("utf-8")
+                parts.append(struct.pack("!i", len(b)) + b)
         cls._send_msg(conn, b"D", b"".join(parts))
 
     def _accept_loop(self) -> None:
@@ -252,6 +257,36 @@ class MockPgWireV3Server:
                     in_tx = False
                     self._send_msg(conn, b"C", b"ROLLBACK\x00")
                     self._send_msg(conn, b"Z", b"I")
+                elif sql.startswith("SET "):
+                    self._send_msg(conn, b"C", b"SET\x00")
+                    self._send_msg(conn, b"Z", b"T" if in_tx else b"I")
+                elif sql.startswith("PREPARE "):
+                    self._send_msg(conn, b"C", b"PREPARE\x00")
+                    self._send_msg(conn, b"Z", b"T" if in_tx else b"I")
+                elif sql.startswith("EXECUTE anvil_ryow_v1(") or sql.startswith("SELECT 0, shard_id::NUMERIC"):
+                    m = self._EXEC_RYOW_RE.search(sql) or self._ACCT_WHERE_RE.search(sql)
+                    acct = m.group(1) if m else ""
+                    with self.lock:
+                        items = sorted(self.checkpoints.items())
+                        rows = [r for r in self.transfers.values() if r[1] == acct or r[2] == acct]
+                    for sid, (lsn, _) in items:
+                        self._send_row(
+                            conn,
+                            ["0", str(sid), str(lsn)] + [None] * 12,
+                        )
+                    for r in rows[:64]:
+                        self._send_row(conn, ["1", *r])
+                    self._send_msg(conn, b"C", b"SELECT\x00")
+                    self._send_msg(conn, b"Z", b"T" if in_tx else b"I")
+                elif sql.startswith("EXECUTE anvil_tx_by_id_v1("):
+                    m = self._EXEC_TX_RE.search(sql)
+                    tid = int(m.group(1)) if m else -1
+                    with self.lock:
+                        row = self.transfers.get(tid)
+                    if row is not None:
+                        self._send_row(conn, row)
+                    self._send_msg(conn, b"C", b"SELECT\x00")
+                    self._send_msg(conn, b"Z", b"T" if in_tx else b"I")
                 elif sql.startswith("SELECT ") and "FROM anvil_cdc_checkpoints" in sql and "head_hash" in sql:
                     m = self._SHARD_WHERE_RE.search(sql)
                     sid = int(m.group(1)) if m else 0

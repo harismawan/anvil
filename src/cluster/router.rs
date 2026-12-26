@@ -23,11 +23,13 @@ use crate::domain::customer::{
 use crate::domain::interest::{LoanAmortizationSchedule, generate_loan_schedule};
 use crate::domain::product::{CreateProductInput, DayCountConvention, Product, ProductCategory};
 use crate::domain::statement::AccountStatement;
-use crate::domain::transfer::{Transfer, TransferFlags, TransferInput, transfer_code};
+use crate::domain::transfer::Transfer;
 use crate::engine::{ExecutionOrigin, MAX_TRANSFER_BATCH_SIZE, TransferOutcome};
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::hex_encode;
-use crate::protocol::json::{JsonValue, JsonWriter, parse_json};
+use crate::protocol::json::{
+    JsonValue, JsonWriter, ParsedTransferRequest, parse_json, parse_transfer_request_json,
+};
 use crate::protocol::{
     AuthConfig, AuthScope, ConnectionGuard, NetEndpoint, NetStream, canonical_ip,
     complete_server_tls_handshake, is_valid_http_header_name, read_exact_incremental,
@@ -70,6 +72,11 @@ pub struct RouterServerConfig {
     /// Optional PostgreSQL CDC archive config enabling automatic cluster-wide RYOW Hybrid
     /// Statements (`GET /v1/accounts/{id}/statement`) and evicted transfer lookups (`GET /v1/transfers/{id}`).
     pub pg_config: Option<PgConfig>,
+    /// Maximum concurrent PostgreSQL connections held by `PgPool` (clamped `1..=256`, default `16`).
+    pub pg_pool_size: usize,
+    /// Number of PostgreSQL connections pre-warmed asynchronously at router startup (default `4`,
+    /// capped at `pg_pool_size`; set to `0` on low-traffic isolated admin listeners).
+    pub pg_pool_warm: usize,
 }
 
 impl Default for RouterServerConfig {
@@ -89,6 +96,8 @@ impl Default for RouterServerConfig {
             shard_auth_token: None,
             allowed_shard_ips: None,
             pg_config: None,
+            pg_pool_size: 16,
+            pg_pool_warm: 4,
         }
     }
 }
@@ -100,6 +109,7 @@ pub struct RouterServer {
     accept_handle: Option<JoinHandle<()>>,
     recovery_handle: Option<JoinHandle<()>>,
     health_handle: Option<JoinHandle<()>>,
+    pg_warm_handle: Option<JoinHandle<()>>,
 }
 
 impl RouterServer {
@@ -123,11 +133,30 @@ impl RouterServer {
         let active_conns = Arc::new(AtomicUsize::new(0));
         let active_accept = Arc::clone(&active_conns);
         let stop = Arc::clone(&shutdown);
+        let pg_pool_size = cfg.pg_pool_size.clamp(1, 256);
+        let pg_pool_warm = cfg.pg_pool_warm.min(pg_pool_size);
         let pg_pool = cfg
             .pg_config
             .clone()
-            .map(|pc| Arc::new(PgPool::new(pc, 16)));
+            .map(|pc| Arc::new(PgPool::new(pc, pg_pool_size)));
         let cfg = Arc::new(cfg);
+
+        // One-shot non-blocking PostgreSQL pool warm-up so early RYOW requests avoid
+        // cold TCP/TLS/SCRAM-SHA-256 handshake spikes.
+        let pg_warm_handle = if pg_pool_warm > 0 {
+            pg_pool.as_ref().map(|pool| {
+                let p = Arc::clone(pool);
+                let s = Arc::clone(&stop);
+                thread::Builder::new()
+                    .name("anvil-router-pg-warm".to_string())
+                    .spawn(move || {
+                        let _ = p.warm_up(pg_pool_warm, &s);
+                    })
+                    .expect("spawn router pg warm-up thread")
+            })
+        } else {
+            None
+        };
 
         // Background 2PC & migration recovery sweeper
         let recovery_handle = cfg.recovery_interval.map(|interval| {
@@ -223,6 +252,7 @@ impl RouterServer {
             accept_handle: Some(accept_handle),
             recovery_handle,
             health_handle,
+            pg_warm_handle,
         })
     }
 
@@ -243,6 +273,9 @@ impl RouterServer {
             let _ = h.join();
         }
         if let Some(h) = self.health_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.pg_warm_handle.take() {
             let _ = h.join();
         }
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -348,6 +381,7 @@ fn handle_router_connection(
 
     let mut reader = BufReader::with_capacity(16 * 1024, net);
     let mut line_buf = Vec::with_capacity(256);
+    let mut resp_buf = Vec::with_capacity(4096);
 
     while !stop.load(Ordering::Relaxed) {
         let req_deadline = Instant::now() + cfg.request_deadline;
@@ -364,6 +398,7 @@ fn handle_router_connection(
             Err(LineReadErr::Timeout) => {
                 let _ = write_http_response(
                     reader.get_mut(),
+                    &mut resp_buf,
                     408,
                     r#"{"error":{"code":1800,"message":"request line deadline exceeded"}}"#,
                     false,
@@ -374,6 +409,7 @@ fn handle_router_connection(
             Err(LineReadErr::TooLarge) => {
                 let _ = write_http_response(
                     reader.get_mut(),
+                    &mut resp_buf,
                     431,
                     r#"{"error":{"code":1800,"message":"request line exceeds maximum size"}}"#,
                     false,
@@ -385,6 +421,7 @@ fn handle_router_connection(
         let Ok(req_line_raw) = std::str::from_utf8(&line_buf) else {
             let _ = write_http_response(
                 reader.get_mut(),
+                &mut resp_buf,
                 400,
                 r#"{"error":{"code":1800,"message":"non-UTF8 request line"}}"#,
                 false,
@@ -405,6 +442,7 @@ fn handle_router_connection(
         {
             let _ = write_http_response(
                 reader.get_mut(),
+                &mut resp_buf,
                 400,
                 r#"{"error":{"code":1800,"message":"malformed HTTP request line"}}"#,
                 false,
@@ -423,6 +461,7 @@ fn handle_router_connection(
         {
             let _ = write_http_response(
                 reader.get_mut(),
+                &mut resp_buf,
                 400,
                 r#"{"error":{"code":1800,"message":"malformed HTTP request line"}}"#,
                 false,
@@ -533,6 +572,7 @@ fn handle_router_connection(
             j.push_raw("}}");
             let _ = write_http_response(
                 reader.get_mut(),
+                &mut resp_buf,
                 status,
                 &j.into_string(),
                 false,
@@ -547,7 +587,14 @@ fn handle_router_connection(
                 ErrorCode::InvalidInput,
                 "malformed path containing '//' or '..'",
             ));
-            let _ = write_http_response(reader.get_mut(), st, &j, false, cfg.write_timeout);
+            let _ = write_http_response(
+                reader.get_mut(),
+                &mut resp_buf,
+                st,
+                &j,
+                false,
+                cfg.write_timeout,
+            );
             break;
         }
         // CRITICAL (NW-P1-03): Enforce admin-listener isolation, RBAC auth, and GET-without-body
@@ -558,13 +605,27 @@ fn handle_router_connection(
                 ErrorCode::Forbidden,
                 "cluster admin routes are disabled on this listener",
             ));
-            let _ = write_http_response(reader.get_mut(), st, &j, false, cfg.write_timeout);
+            let _ = write_http_response(
+                reader.get_mut(),
+                &mut resp_buf,
+                st,
+                &j,
+                false,
+                cfg.write_timeout,
+            );
             break;
         }
         let token = extract_bearer_token(auth_header.as_deref());
         if let Err(e) = cfg.auth.authorize(scope, token) {
             let (st, j) = error_response(e);
-            let _ = write_http_response(reader.get_mut(), st, &j, false, cfg.write_timeout);
+            let _ = write_http_response(
+                reader.get_mut(),
+                &mut resp_buf,
+                st,
+                &j,
+                false,
+                cfg.write_timeout,
+            );
             break;
         }
 
@@ -574,12 +635,20 @@ fn handle_router_connection(
                 ErrorCode::InvalidInput,
                 "GET requests must not include a non-empty request body",
             ));
-            let _ = write_http_response(reader.get_mut(), st, &j, false, cfg.write_timeout);
+            let _ = write_http_response(
+                reader.get_mut(),
+                &mut resp_buf,
+                st,
+                &j,
+                false,
+                cfg.write_timeout,
+            );
             break;
         }
         if body_len > MAX_BODY_BYTES {
             let _ = write_http_response(
                 reader.get_mut(),
+                &mut resp_buf,
                 413,
                 r#"{"error":{"code":1005,"message":"request body exceeds 4 MiB limit"}}"#,
                 false,
@@ -602,6 +671,7 @@ fn handle_router_connection(
                     };
                     let _ = write_http_response(
                         reader.get_mut(),
+                        &mut resp_buf,
                         status,
                         r#"{"error":{"code":1800,"message":"incomplete request body or deadline exceeded"}}"#,
                         false,
@@ -628,6 +698,7 @@ fn handle_router_connection(
 
         if write_http_response(
             reader.get_mut(),
+            &mut resp_buf,
             status,
             &json_body,
             keep_alive,
@@ -1147,97 +1218,90 @@ fn route_request(
         }
 
         ("POST", ["v1", "transfers"]) => {
-            let v = parse_body_json(body)?;
-            if let Some(arr) = v.get("transfers") {
-                let items = arr.as_array()?;
-                if items.len() > MAX_TRANSFER_BATCH_SIZE {
-                    return Err(BankError::new(
-                        ErrorCode::BatchTooLarge,
-                        format!(
-                            "batch size {} exceeds MAX_TRANSFER_BATCH_SIZE ({MAX_TRANSFER_BATCH_SIZE})",
-                            items.len()
-                        ),
-                    ));
+            let body_str = std::str::from_utf8(body).map_err(|_| {
+                BankError::new(ErrorCode::InvalidInput, "request body is not valid UTF-8")
+            })?;
+            match parse_transfer_request_json(body_str, MAX_TRANSFER_BATCH_SIZE)? {
+                ParsedTransferRequest::Batch(inputs) => {
+                    let outcomes = cluster.submit_transfers_batch(inputs)?;
+                    Ok((200, encode_outcomes_json(&outcomes, None)))
                 }
-                let mut inputs = Vec::with_capacity(items.len());
-                for item in items {
-                    inputs.push(parse_transfer_json(item)?);
+                ParsedTransferRequest::SingleWithFee {
+                    principal,
+                    fee_transfer_id,
+                } => {
+                    let (outcomes, fee) =
+                        cluster.submit_transfer_with_fee(principal, fee_transfer_id)?;
+                    Ok((200, encode_outcomes_json(&outcomes, Some(fee))))
                 }
-                let outcomes = cluster.submit_transfers_batch(inputs)?;
-                Ok((200, encode_outcomes_json(&outcomes, None)))
-            } else if v.get_bool("apply_product_fee", false)? {
-                let principal = parse_transfer_json(&v)?;
-                let fee_id = v.get_u128("fee_transfer_id")?;
-                let (outcomes, fee) = cluster.submit_transfer_with_fee(principal, fee_id)?;
-                Ok((200, encode_outcomes_json(&outcomes, Some(fee))))
-            } else {
-                let input = parse_transfer_json(&v)?;
-                let res = cluster.submit_transfer(input)?;
-                let mut j = JsonWriter::new();
-                j.push_char('{');
-                match res {
-                    ShardedTransferResult::Local(outcome) => {
-                        j.kv_str("mode", "local", false);
-                        match outcome {
-                            TransferOutcome::Committed {
-                                id,
-                                lsn,
-                                amount,
-                                status,
-                            } => {
-                                j.kv_str("outcome", "committed", true);
-                                j.kv_u128_str("id", id, true);
-                                j.kv_u64("lsn", lsn, true);
-                                j.kv_u128_str("amount", amount, true);
-                                j.kv_str("status", status.as_str(), true);
-                            }
-                            TransferOutcome::IdempotentExists {
-                                id,
-                                lsn,
-                                amount,
-                                status,
-                            } => {
-                                j.kv_str("outcome", "idempotent_exists", true);
-                                j.kv_u128_str("id", id, true);
-                                j.kv_u64("lsn", lsn, true);
-                                j.kv_u128_str("amount", amount, true);
-                                j.kv_str("status", status.as_str(), true);
-                            }
-                            TransferOutcome::Rejected { id, code, message } => {
-                                j.kv_str("outcome", "rejected", true);
-                                j.kv_u128_str("id", id, true);
-                                j.kv_u64("error_code", code.as_u16() as u64, true);
-                                j.kv_str("message", &message, true);
+                ParsedTransferRequest::Single(input) => {
+                    let res = cluster.submit_transfer(input)?;
+                    let mut j = JsonWriter::new();
+                    j.push_char('{');
+                    match res {
+                        ShardedTransferResult::Local(outcome) => {
+                            j.kv_str("mode", "local", false);
+                            match outcome {
+                                TransferOutcome::Committed {
+                                    id,
+                                    lsn,
+                                    amount,
+                                    status,
+                                } => {
+                                    j.kv_str("outcome", "committed", true);
+                                    j.kv_u128_str("id", id, true);
+                                    j.kv_u64("lsn", lsn, true);
+                                    j.kv_u128_str("amount", amount, true);
+                                    j.kv_str("status", status.as_str(), true);
+                                }
+                                TransferOutcome::IdempotentExists {
+                                    id,
+                                    lsn,
+                                    amount,
+                                    status,
+                                } => {
+                                    j.kv_str("outcome", "idempotent_exists", true);
+                                    j.kv_u128_str("id", id, true);
+                                    j.kv_u64("lsn", lsn, true);
+                                    j.kv_u128_str("amount", amount, true);
+                                    j.kv_str("status", status.as_str(), true);
+                                }
+                                TransferOutcome::Rejected { id, code, message } => {
+                                    j.kv_str("outcome", "rejected", true);
+                                    j.kv_u128_str("id", id, true);
+                                    j.kv_u64("error_code", code.as_u16() as u64, true);
+                                    j.kv_str("message", &message, true);
+                                }
                             }
                         }
+                        ShardedTransferResult::CrossShardCommitted {
+                            tx_id,
+                            debit_shard,
+                            credit_shard,
+                            amount,
+                        } => {
+                            j.kv_str("mode", "cross_shard_committed", false);
+                            j.kv_u128_str("id", tx_id, true);
+                            j.kv_u64("debit_shard", debit_shard as u64, true);
+                            j.kv_u64("credit_shard", credit_shard as u64, true);
+                            j.kv_u128_str("amount", amount, true);
+                        }
+                        ShardedTransferResult::CrossShardAborted {
+                            tx_id,
+                            debit_shard,
+                            credit_shard,
+                            reason,
+                        } => {
+                            j.kv_str("mode", "cross_shard_aborted", false);
+                            j.kv_u128_str("id", tx_id, true);
+                            j.kv_u64("debit_shard", debit_shard as u64, true);
+                            j.kv_u64("credit_shard", credit_shard as u64, true);
+                            j.kv_str("reason", &reason, true);
+                        }
                     }
-                    ShardedTransferResult::CrossShardCommitted {
-                        tx_id,
-                        debit_shard,
-                        credit_shard,
-                        amount,
-                    } => {
-                        j.kv_str("mode", "cross_shard_committed", false);
-                        j.kv_u128_str("id", tx_id, true);
-                        j.kv_u64("debit_shard", debit_shard as u64, true);
-                        j.kv_u64("credit_shard", credit_shard as u64, true);
-                        j.kv_u128_str("amount", amount, true);
-                    }
-                    ShardedTransferResult::CrossShardAborted {
-                        tx_id,
-                        debit_shard,
-                        credit_shard,
-                        reason,
-                    } => {
-                        j.kv_str("mode", "cross_shard_aborted", false);
-                        j.kv_u128_str("id", tx_id, true);
-                        j.kv_u64("debit_shard", debit_shard as u64, true);
-                        j.kv_u64("credit_shard", credit_shard as u64, true);
-                        j.kv_str("reason", &reason, true);
-                    }
+                    j.push_char('}');
+                    Ok((200, j.into_string()))
                 }
-                j.push_char('}');
-                Ok((200, j.into_string()))
             }
         }
 
@@ -1509,44 +1573,6 @@ fn parse_query_u64(query: &str, key: &str) -> BankResult<Option<u64>> {
     Ok(None)
 }
 
-fn parse_transfer_json(v: &JsonValue) -> BankResult<TransferInput> {
-    let mut flags = TransferFlags::from_bits(v.get_u32_or("flags", 0)?);
-    if v.get_bool("linked", false)? {
-        flags = flags.union(TransferFlags::LINKED);
-    }
-    if v.get_bool("pending", false)? {
-        flags = flags.union(TransferFlags::PENDING);
-    }
-    if v.get_bool("post_pending", false)? {
-        flags = flags.union(TransferFlags::POST_PENDING);
-    }
-    if v.get_bool("void_pending", false)? {
-        flags = flags.union(TransferFlags::VOID_PENDING);
-    }
-    if v.get_bool("reversal", false)? {
-        flags = flags.union(TransferFlags::REVERSAL);
-    }
-    if v.get_bool("balancing_debit", false)? {
-        flags = flags.union(TransferFlags::BALANCING_DEBIT);
-    }
-    if v.get_bool("bypass_min_balance", false)? {
-        flags = flags.union(TransferFlags::BYPASS_MIN_BALANCE);
-    }
-
-    Ok(TransferInput {
-        id: v.get_u128("id")?,
-        debit_account_id: v.get_opt_u128("debit_account_id")?.unwrap_or(0),
-        credit_account_id: v.get_opt_u128("credit_account_id")?.unwrap_or(0),
-        ledger_id: v.get_u32_or("ledger_id", 0)?,
-        amount: v.get_opt_u128("amount")?.unwrap_or(0),
-        pending_id: v.get_opt_u128("pending_id")?.unwrap_or(0),
-        timeout_secs: v.get_u32_or("timeout_secs", 0)?,
-        code: v.get_u16_or("code", transfer_code::STANDARD)?,
-        flags,
-        memo: FixedStr::from_str_checked(v.get_opt_str("memo")?.unwrap_or(""))?,
-    })
-}
-
 fn encode_customer_json(c: &Customer) -> String {
     let mut w = JsonWriter::new();
     w.push_char('{');
@@ -1609,7 +1635,7 @@ fn encode_transfer_json(t: &Transfer) -> String {
 }
 
 fn encode_outcomes_json(outcomes: &[TransferOutcome], fee: Option<u128>) -> String {
-    let mut w = JsonWriter::new();
+    let mut w = JsonWriter::with_capacity(outcomes.len().saturating_mul(96).saturating_add(64));
     w.push_char('{');
     if let Some(f) = fee {
         w.kv_u128_str("computed_fee", f, false);
@@ -1663,7 +1689,7 @@ fn encode_outcomes_json(outcomes: &[TransferOutcome], fee: Option<u128>) -> Stri
 }
 
 fn encode_statement_json(s: &AccountStatement) -> String {
-    let mut w = JsonWriter::new();
+    let mut w = JsonWriter::with_capacity(s.entries.len().saturating_mul(192).saturating_add(256));
     w.push_char('{');
     w.kv_u128_str("account_id", s.account_id, false);
     w.kv_u32("ledger_id", s.ledger_id, true);
@@ -1765,6 +1791,7 @@ fn error_response(e: BankError) -> (u16, String) {
 
 fn write_http_response(
     w: &mut NetStream,
+    resp_buf: &mut Vec<u8>,
     status: u16,
     body: &str,
     keep_alive: bool,
@@ -1789,7 +1816,9 @@ fn write_http_response(
         _ => "Internal Server Error",
     };
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    let header = format!(
+    resp_buf.clear();
+    let _ = write!(
+        resp_buf,
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
@@ -1797,11 +1826,16 @@ fn write_http_response(
         body.len()
     );
     w.set_write_deadline(Some(Instant::now() + write_timeout));
-    let res = (|| -> io::Result<()> {
-        w.write_all(header.as_bytes())?;
-        w.write_all(body.as_bytes())?;
-        w.flush()
-    })();
+    let res = if body.len() <= 16 * 1024 {
+        // Coalesce small/medium responses (<= 16 KiB, matching TLS 1.3 max record size)
+        // into ONE single write_all syscall / TCP packet / TLS record without copying large bodies!
+        resp_buf.extend_from_slice(body.as_bytes());
+        w.write_all(resp_buf).and_then(|()| w.flush())
+    } else {
+        w.write_all(resp_buf)
+            .and_then(|()| w.write_all(body.as_bytes()))
+            .and_then(|()| w.flush())
+    };
     w.set_write_deadline(None);
     res
 }

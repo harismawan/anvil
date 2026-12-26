@@ -11,14 +11,16 @@ use crate::domain::eod::{EodOptions, EodReport, TrialBalanceReport};
 use crate::domain::interest::LoanAmortizationSchedule;
 use crate::domain::product::{CreateProductInput, DayCountConvention, Product, ProductCategory};
 use crate::domain::statement::AccountStatement;
-use crate::domain::transfer::{Transfer, TransferFlags, TransferInput, transfer_code};
+use crate::domain::transfer::Transfer;
 use crate::engine::{
     BankClient, EngineMetrics, ExecutionOrigin, IntegrityReport, MAX_TRANSFER_BATCH_SIZE,
     TransferOutcome,
 };
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::hex_encode;
-use crate::protocol::json::{JsonValue, JsonWriter, parse_json};
+use crate::protocol::json::{
+    JsonValue, JsonWriter, ParsedTransferRequest, parse_json, parse_transfer_request_json,
+};
 use crate::protocol::{
     AuthConfig, AuthScope, ConnectionGuard, NetStream, complete_server_tls_handshake,
     is_valid_http_header_name, read_exact_incremental,
@@ -201,6 +203,7 @@ fn handle_http_connection(
         None => NetStream::plain(stream),
     };
     let mut reader = BufReader::with_capacity(16 * 1024, net);
+    let mut resp_buf = Vec::with_capacity(4096);
 
     while !stop.load(Ordering::Relaxed) {
         let req = match read_http_request(&mut reader, &cfg) {
@@ -208,8 +211,14 @@ fn handle_http_connection(
             Ok(None) => break,
             Err(HttpParseError::Status(status, err)) => {
                 let body = error_json(&err);
-                let _ =
-                    write_http_response(reader.get_mut(), status, &body, false, cfg.write_timeout);
+                let _ = write_http_response(
+                    reader.get_mut(),
+                    &mut resp_buf,
+                    status,
+                    &body,
+                    false,
+                    cfg.write_timeout,
+                );
                 break;
             }
         };
@@ -222,6 +231,7 @@ fn handle_http_connection(
 
         if write_http_response(
             reader.get_mut(),
+            &mut resp_buf,
             status,
             &body,
             keep_alive,
@@ -599,6 +609,7 @@ fn read_http_request_inner(
 
 fn write_http_response(
     stream: &mut NetStream,
+    resp_buf: &mut Vec<u8>,
     status: u16,
     json_body: &str,
     keep_alive: bool,
@@ -625,16 +636,24 @@ fn write_http_response(
         _ => "Internal Server Error",
     };
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    let header = format!(
+    resp_buf.clear();
+    let _ = write!(
+        resp_buf,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         json_body.len()
     );
     stream.set_write_deadline(Some(Instant::now() + write_timeout));
-    let res = (|| -> io::Result<()> {
-        stream.write_all(header.as_bytes())?;
-        stream.write_all(json_body.as_bytes())?;
-        stream.flush()
-    })();
+    let res = if json_body.len() <= 16 * 1024 {
+        // Coalesce small/medium responses (<= 16 KiB, matching TLS 1.3 max record size)
+        // into ONE single write_all syscall / TCP packet / TLS record without copying large bodies!
+        resp_buf.extend_from_slice(json_body.as_bytes());
+        stream.write_all(resp_buf).and_then(|()| stream.flush())
+    } else {
+        stream
+            .write_all(resp_buf)
+            .and_then(|()| stream.write_all(json_body.as_bytes()))
+            .and_then(|()| stream.flush())
+    };
     stream.set_write_deadline(None);
     res
 }
@@ -922,33 +941,26 @@ fn route_request(
             Ok((200, statement_to_json(&stmt)))
         }
         ("POST", ["v1", "transfers"]) => {
-            let v = parse_body_json(req)?;
-            if let Some(arr) = v.get("transfers") {
-                let items = arr.as_array()?;
-                if items.len() > MAX_TRANSFER_BATCH_SIZE {
-                    return Err(BankError::new(
-                        ErrorCode::BatchTooLarge,
-                        format!(
-                            "batch size {} exceeds MAX_TRANSFER_BATCH_SIZE ({MAX_TRANSFER_BATCH_SIZE})",
-                            items.len()
-                        ),
-                    ));
+            let body_str = std::str::from_utf8(&req.body).map_err(|_| {
+                BankError::new(ErrorCode::InvalidInput, "request body must be valid UTF-8")
+            })?;
+            match parse_transfer_request_json(body_str, MAX_TRANSFER_BATCH_SIZE)? {
+                ParsedTransferRequest::Batch(inputs) => {
+                    let outcomes = bank.submit_transfers(inputs)?;
+                    Ok((200, outcomes_to_json(&outcomes, None)))
                 }
-                let mut inputs = Vec::with_capacity(items.len());
-                for item in items {
-                    inputs.push(parse_transfer_json(item)?);
+                ParsedTransferRequest::SingleWithFee {
+                    principal,
+                    fee_transfer_id,
+                } => {
+                    let (outcomes, fee) =
+                        bank.submit_transfer_with_fee(principal, fee_transfer_id)?;
+                    Ok((200, outcomes_to_json(&outcomes, Some(fee))))
                 }
-                let outcomes = bank.submit_transfers(inputs)?;
-                Ok((200, outcomes_to_json(&outcomes, None)))
-            } else if v.get_bool("apply_product_fee", false)? {
-                let principal = parse_transfer_json(&v)?;
-                let fee_id = v.get_u128("fee_transfer_id")?;
-                let (outcomes, fee) = bank.submit_transfer_with_fee(principal, fee_id)?;
-                Ok((200, outcomes_to_json(&outcomes, Some(fee))))
-            } else {
-                let input = parse_transfer_json(&v)?;
-                let outcomes = bank.submit_transfers(vec![input])?;
-                Ok((200, outcomes_to_json(&outcomes, None)))
+                ParsedTransferRequest::Single(input) => {
+                    let outcomes = bank.submit_transfers(vec![input])?;
+                    Ok((200, outcomes_to_json(&outcomes, None)))
+                }
             }
         }
         ("GET", ["v1", "transfers", id_str]) => {
@@ -1148,44 +1160,6 @@ fn parse_query_u64(query: &str, key: &str) -> BankResult<Option<u64>> {
     Ok(None)
 }
 
-fn parse_transfer_json(v: &JsonValue) -> BankResult<TransferInput> {
-    let mut flags = TransferFlags::from_bits(v.get_u32_or("flags", 0)?);
-    if v.get_bool("linked", false)? {
-        flags = flags.union(TransferFlags::LINKED);
-    }
-    if v.get_bool("pending", false)? {
-        flags = flags.union(TransferFlags::PENDING);
-    }
-    if v.get_bool("post_pending", false)? {
-        flags = flags.union(TransferFlags::POST_PENDING);
-    }
-    if v.get_bool("void_pending", false)? {
-        flags = flags.union(TransferFlags::VOID_PENDING);
-    }
-    if v.get_bool("reversal", false)? {
-        flags = flags.union(TransferFlags::REVERSAL);
-    }
-    if v.get_bool("balancing_debit", false)? {
-        flags = flags.union(TransferFlags::BALANCING_DEBIT);
-    }
-    if v.get_bool("bypass_min_balance", false)? {
-        flags = flags.union(TransferFlags::BYPASS_MIN_BALANCE);
-    }
-
-    Ok(TransferInput {
-        id: v.get_u128("id")?,
-        debit_account_id: v.get_opt_u128("debit_account_id")?.unwrap_or(0),
-        credit_account_id: v.get_opt_u128("credit_account_id")?.unwrap_or(0),
-        ledger_id: v.get_u32_or("ledger_id", 0)?,
-        amount: v.get_opt_u128("amount")?.unwrap_or(0),
-        pending_id: v.get_opt_u128("pending_id")?.unwrap_or(0),
-        timeout_secs: v.get_u32_or("timeout_secs", 0)?,
-        code: v.get_u16_or("code", transfer_code::STANDARD)?,
-        flags,
-        memo: FixedStr::from_str_checked(v.get_opt_str("memo")?.unwrap_or(""))?,
-    })
-}
-
 // ============================================================================
 // JSON Response Formatters
 // ============================================================================
@@ -1290,7 +1264,7 @@ fn transfer_to_json(t: &Transfer) -> String {
 }
 
 fn outcomes_to_json(outcomes: &[TransferOutcome], fee: Option<u128>) -> String {
-    let mut w = JsonWriter::new();
+    let mut w = JsonWriter::with_capacity(outcomes.len().saturating_mul(96).saturating_add(64));
     w.push_char('{');
     if let Some(f) = fee {
         w.kv_u128_str("computed_fee", f, false);
@@ -1344,7 +1318,7 @@ fn outcomes_to_json(outcomes: &[TransferOutcome], fee: Option<u128>) -> String {
 }
 
 fn statement_to_json(s: &AccountStatement) -> String {
-    let mut w = JsonWriter::new();
+    let mut w = JsonWriter::with_capacity(s.entries.len().saturating_mul(192).saturating_add(256));
     w.push_char('{');
     w.kv_u128_str("account_id", s.account_id, false);
     w.kv_u32("ledger_id", s.ledger_id, true);

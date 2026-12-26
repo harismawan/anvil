@@ -50,12 +50,14 @@ fn print_help() {
            --allowed-shard-ips IP,...    Comma-separated IP allowlist for POST /v1/admin/shards (anti-SSRF)\n\
            --pg-dsn URI                  Optional PostgreSQL DSN for RYOW hybrid statements & archived transfer lookup\n\
            --pg-dsn-file PATH            Read optional PostgreSQL DSN from file (keeps credentials out of argv)\n\
+           --pg-pool-size N              PostgreSQL connection pool size when PG DSN is set (1..=256, default 16)\n\
          \n\
          Environment Variables:\n\
            ANVIL_API_TOKEN               Client Bearer token accepted on --http-addr\n\
            ANVIL_ADMIN_TOKEN             Cluster Admin Bearer token for /v1/admin/*\n\
            ANVIL_SHARD_ADMIN_TOKEN       Internal privileged token used by router -> backend shards\n\
-           ANVIL_PG_DSN                  Optional PostgreSQL DSN for RYOW hybrid statements"
+           ANVIL_PG_DSN                  Optional PostgreSQL DSN for RYOW hybrid statements\n\
+           ANVIL_PG_POOL_SIZE            Optional PostgreSQL pool size override (1..=256, default 16)"
     );
 }
 
@@ -85,6 +87,7 @@ fn main() {
     let mut shard_tls_sni: Option<String> = None;
     let mut allowed_shard_ips: Option<Vec<std::net::IpAddr>> = None;
     let mut pg_dsn: Option<String> = None;
+    let mut pg_pool_size_arg: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -184,6 +187,16 @@ fn main() {
                 let content = std::fs::read_to_string(&path).unwrap_or_else(die);
                 pg_dsn = Some(content.trim().to_string());
             }
+            "--pg-pool-size" => {
+                i += 1;
+                let n: usize = next_arg(&args, i, "--pg-pool-size")
+                    .parse()
+                    .unwrap_or_else(|_| die("invalid --pg-pool-size (must be 1..=256)"));
+                if !(1..=256).contains(&n) {
+                    die::<_, ()>("--pg-pool-size must be in range 1..=256");
+                }
+                pg_pool_size_arg = Some(n);
+            }
             other => die(format!("unknown argument '{other}'")),
         }
         i += 1;
@@ -276,6 +289,26 @@ fn main() {
         .or_else(|| env::var("ANVIL_PG_DSN").ok().filter(|s| !s.is_empty()))
         .map(|dsn| PgConfig::parse_dsn(&dsn).unwrap_or_else(die));
 
+    let pg_pool_size = match pg_pool_size_arg {
+        Some(n) => n,
+        None => match env::var("ANVIL_PG_POOL_SIZE")
+            .ok()
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let n: usize = raw
+                    .trim()
+                    .parse()
+                    .unwrap_or_else(|_| die("invalid ANVIL_PG_POOL_SIZE (must be 1..=256)"));
+                if !(1..=256).contains(&n) {
+                    die::<_, ()>("ANVIL_PG_POOL_SIZE must be in range 1..=256");
+                }
+                n
+            }
+            None => 16,
+        },
+    };
+
     signal::install_shutdown_handlers();
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -298,6 +331,7 @@ fn main() {
         shard_auth_token: shard_auth_token.clone(),
         allowed_shard_ips: allowed_shard_ips.clone(),
         pg_config: pg_config.clone(),
+        pg_pool_size,
         ..RouterServerConfig::default()
     };
 
@@ -313,6 +347,8 @@ fn main() {
             shard_auth_token,
             allowed_shard_ips,
             pg_config,
+            pg_pool_size,
+            pg_pool_warm: 0,
             ..RouterServerConfig::default()
         };
         let srv = RouterServer::start(a_addr, Arc::clone(&cluster), Arc::clone(&stop), admin_cfg)

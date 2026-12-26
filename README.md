@@ -16,15 +16,15 @@ Measured on Linux 6.12 x86_64 (Intel Core i5-13400, 8 cores, `rustc 1.100.1`, re
 
 | Workload | Throughput | Latency / Notes |
 |---|---:|---|
-| In-Memory Batch (`batch=1000`, 100k txs) | **4,929,195 TPS** | 20.29 ms elapsed, full trial-balance reconciliation |
-| In-Memory Single Transfer (50k txs) | **3,143,049 TPS** | p50 = **250 ns**, p95 = 379 ns, p99 = 663 ns |
-| Durable WAL Batch (`fdatasync`, CRC32C + SHA-256) | **217,290 TPS** | 50k txs in 230.11 ms; cold recovery + audit **38.20 ms** |
-| Binary TCP Group-Commit (8 workers, `fdatasync`) | **35,692 TPS** | Batch p50 = **4.40 ms**, p99 = 7.63 ms |
-| Beyond-RAM Cold SSTable (`max_hot=5000`, `fdatasync`) | **112,098 TPS** (write) / **384,236 RPS** (cold lookup) | **49.9x RAM reduction**, cold lookup p50 = **2 µs**, p99 = 6 µs |
-| 3-Node HA SyncQuorum (**RPO=0**, `fdatasync`) | **32,290 TPS** | Quorum p50 = **6.28 ms**, p99 = 7.60 ms (SHA-256 parity) |
-| 4-Shard Scale-Out (Binary TCP, `fdatasync`) | **365,698 TPS** (intra) / **129 TPS** (2PC) | 80k intra-shard txs in 218.76 ms; `∑TransitGL == 0` |
-| HTTP/1.1 Router Gateway (`anvil-router`, 2 shards, Cold SSTable) | **8,100 TPS** (batch) / **4,075 RPS** (stmt) / **51,939 RPS** (lookup) | HTTP 2PC = **116 TPS**; cold stmt p50 = **1.72 ms**, lookup p50 = **76 µs** |
-| Live PostgreSQL 16 Hybrid CDC + Router RYOW (`--pg-dsn`, `PgPool`) | **32,847 TPS** (CDC) / **2,371 RPS** (RYOW stmt) / **11,392 RPS** (PG lookup) | 3,940 txs evicted (`0` SSTables); RYOW stmt p50 = **2.84 ms**, lookup p50 = **585 µs**, 0 drift |
+| In-Memory Batch (`batch=1000`, 100k txs) | **4,434,950 TPS** | 22.55 ms elapsed, full trial-balance reconciliation |
+| In-Memory Single Transfer (50k txs) | **3,341,918 TPS** | p50 = **238 ns**, p95 = 335 ns, p99 = 611 ns |
+| Durable WAL Batch (`fdatasync`, CRC32C + SHA-256) | **308,268 TPS** | 50k txs in 162.20 ms; cold recovery + audit **37.40 ms** |
+| Binary TCP Group-Commit (8 workers, `fdatasync`) | **35,546 TPS** | Batch p50 = **4.43 ms**, p99 = 6.15 ms |
+| Beyond-RAM Cold SSTable (`max_hot=5000`, `fdatasync`) | **108,246 TPS** (write) / **401,943 RPS** (cold lookup) | **49.9x RAM reduction**, cold lookup p50 = **2 µs**, p99 = 6 µs |
+| 3-Node HA SyncQuorum (**RPO=0**, `fdatasync`) | **32,620 TPS** | Quorum p50 = **6.23 ms**, p99 = 7.04 ms (SHA-256 parity) |
+| 4-Shard Scale-Out (Binary TCP, `fdatasync`) | **368,513 TPS** (intra) / **198 TPS** (2PC) | 80k intra-shard txs in 217.09 ms; Group-Commit 2PC p50 = **33.37 ms**; `∑TransitGL == 0` |
+| HTTP/1.1 Router Gateway (`anvil-router`, 2 shards, Cold SSTable) | **21,041 TPS** (elastic batch) / **35,461 TPS** (static hash) / **65,252 RPS** (lookup) | Elastic p50 = **15.79 ms**, static p50 = **8.03 ms** (1-fsync); HTTP 2PC = **248 TPS** (p50 = **31.19 ms**); stmt **3,273 RPS** |
+| Live PostgreSQL 16 Hybrid CDC + Router RYOW (`--pg-dsn`, `PgPool`) | **36,635 TPS** (CDC) / **4,310 RPS** (RYOW stmt) / **14,756 RPS** (PG lookup) | 3,940 txs evicted (`0` SSTables); 1-RTT zero-alloc RYOW p50 = **1.42 ms**, lookup p50 = **433 µs**, 0 drift |
 
 ## Quick Start
 

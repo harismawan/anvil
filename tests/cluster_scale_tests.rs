@@ -477,7 +477,7 @@ fn test_horizontal_sharding_2pc_commit_abort_and_coordinator_crash_recovery() {
     drop(cluster);
 
     // Append crashed in-flight entries directly into CoordinatorLog
-    let mut clog = CoordinatorLog::open(Some(&coord_dir), true).unwrap();
+    let clog = CoordinatorLog::open(Some(&coord_dir), true).unwrap();
     clog.append(&CoordTxRecord {
         tx_id: 500,
         state: CoordTxState::Preparing,
@@ -560,5 +560,85 @@ fn test_horizontal_sharding_2pc_commit_abort_and_coordinator_crash_recovery() {
     for d in dirs {
         let _ = fs::remove_dir_all(&d);
     }
+    let _ = fs::remove_dir_all(&coord_dir);
+}
+
+#[test]
+fn test_coordinator_log_concurrent_group_commit_durability() {
+    use anvil::{LocalRoutedRecord, LocalTxState, TransferStatus};
+    use std::sync::Barrier;
+
+    let coord_dir = tmp_dir("coord_group_commit");
+    let clog = Arc::new(CoordinatorLog::open(Some(&coord_dir), true).unwrap());
+    let threads = 8usize;
+    let per_thread = 25usize;
+    let barrier = Arc::new(Barrier::new(threads));
+
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let log = Arc::clone(&clog);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for i in 0..per_thread {
+                let tx_id = (t as u128) * 10_000 + (i as u128) + 1;
+                if i % 2 == 0 {
+                    log.append(&CoordTxRecord {
+                        tx_id,
+                        state: CoordTxState::Committed,
+                        debit_shard: 0,
+                        credit_shard: 1,
+                        debit_account_id: 100,
+                        credit_account_id: 200,
+                        ledger_id: 1,
+                        amount: 500,
+                        code: transfer_code::INTERNAL_TRANSFER,
+                        memo: FixedStr::from_str_trunc("gc-2pc"),
+                        debit_prepare_id: tx_id * 10 + 1,
+                        credit_prepare_id: tx_id * 10 + 2,
+                        debit_post_id: tx_id * 10 + 3,
+                        credit_post_id: tx_id * 10 + 4,
+                        debit_void_id: tx_id * 10 + 5,
+                        credit_void_id: tx_id * 10 + 6,
+                        timestamp_ns: i as u64,
+                    })
+                    .unwrap();
+                } else {
+                    log.append_local_batch(&[LocalRoutedRecord {
+                        tx_id,
+                        state: LocalTxState::Committed,
+                        origin_shard: (t % 2) as u32,
+                        fingerprint: [t as u8; 16],
+                        lsn: (i + 1) as u64,
+                        amount: 750,
+                        status: TransferStatus::Posted,
+                    }])
+                    .unwrap();
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Verify every record is durably persisted & passes CRC32C after reopen!
+    drop(clog);
+    let reopened = CoordinatorLog::open(Some(&coord_dir), true).unwrap();
+    for t in 0..threads {
+        for i in 0..per_thread {
+            let tx_id = (t as u128) * 10_000 + (i as u128) + 1;
+            if i % 2 == 0 {
+                let rec = reopened.get(tx_id).expect("missing 2PC record");
+                assert_eq!(rec.state, CoordTxState::Committed);
+                assert_eq!(rec.amount, 500);
+            } else {
+                let rec = reopened.get_local(tx_id).expect("missing ALOC record");
+                assert_eq!(rec.state, LocalTxState::Committed);
+                assert_eq!(rec.amount, 750);
+            }
+        }
+    }
+    drop(reopened);
     let _ = fs::remove_dir_all(&coord_dir);
 }

@@ -101,6 +101,15 @@ anvil-cluster --shards 127.0.0.1:7101,127.0.0.1:7201 --strategy virtual-buckets 
 anvil-cluster --shards 127.0.0.1:7101,127.0.0.1:7201 --strategy virtual-buckets trial-balance
 ```
 
+#### Sharding Strategy Trade-Off (`virtual-buckets` vs `hash` / `modulo`)
+
+| Strategy | Online `add-shard` & `rebalance` | Intra-Shard `fdatasync` Path | Best For |
+|---|---|---|---|
+| `virtual-buckets` *(default)* | Yes (zero-downtime bucket migration) | **2× `fdatasync`** (`ALOC(Intent)` in `coord-2pc.log` + shard WAL) to guarantee cross-migration idempotency | Growing clusters requiring live elastic resharding; place `--coord-dir` on dedicated NVMe separate from shard WAL disks for optimal latency |
+| `hash` / `modulo` *(static)* | No (fixed shard count) | **1× `fdatasync`** (shard WAL only; `ALOC` bypassed automatically, `coord-2pc.log` used only for cross-shard 2PC) | Fixed-size clusters maximizing intra-shard HTTP batch TPS (~1.7× higher TPS & ~50% lower p50 vs `virtual-buckets`, matching direct Binary TCP throughput) |
+
+> Tip: Amortizing transfers into larger HTTP batches (e.g., 100–200 legs per `POST /v1/transfers`) scales durable throughput nearly linearly with batch size across both strategies.
+
 ## Environment Variables
 
 Credentials are read from environment variables (or `--pg-dsn-file`) so secrets stay out of `/proc/cmdline`:
@@ -113,6 +122,7 @@ Credentials are read from environment variables (or `--pg-dsn-file`) so secrets 
 | `ANVIL_SHARD_ADMIN_TOKEN` | `anvil-router`, `anvil-cluster` | Internal privileged token used by router/CLI → backend shards |
 | `ANVIL_AUTH_TOKEN` | `anvil-cli`, `anvil-cdc` | Generic Binary TCP auth token override |
 | `ANVIL_PG_DSN` | `anvil-cdc`, `anvil-router`, `anvil-bench` (`--pg-bench`/`--pg-only`) | PostgreSQL DSN (CDC streaming in `anvil-cdc`, optional RYOW hybrid statements & archived transfer lookup in `anvil-router`, optional live PG benchmark in `anvil-bench`; preferred over `--pg-dsn`) |
+| `ANVIL_PG_POOL_SIZE` | `anvil-router` | Maximum `PgPool` connection count when `ANVIL_PG_DSN` is enabled (`1..=256`, default `16`; overridden by `--pg-pool-size`) |
 
 ## HTTP/1.1 REST & Binary API Reference
 

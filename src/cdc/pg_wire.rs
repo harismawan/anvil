@@ -5,17 +5,14 @@
 
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::{Sha256, ct_eq, fill_os_random, hex_encode};
-use crate::protocol::{
-    NetStream, complete_client_tls_handshake, connect_tcp_timeout, read_exact_incremental,
-};
+use crate::protocol::{NetStream, complete_client_tls_handshake, connect_tcp_timeout};
 use crate::tls::{build_client_tls_config, parse_server_name};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
-
-type RawPgQueryResult = BankResult<(BankResult<Vec<Vec<Option<String>>>>, u8)>;
 
 const PG_PROTOCOL_V3: i32 = 196_608; // (3 << 16) | 0
 const PG_SSL_REQUEST_CODE: i32 = 80_877_103; // (1234 << 16) | 5679
@@ -198,13 +195,19 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Live PostgreSQL Wire Protocol v3.0 TCP / TLS session.
+/// Live PostgreSQL Wire Protocol v3.0 TCP / TLS session with 64 KiB read buffering
+/// and reusable I/O buffers for zero-allocation row streaming.
 pub struct PgConnection {
-    stream: NetStream,
+    reader: BufReader<NetStream>,
     timeout: Duration,
     closed: bool,
     in_tx: bool,
     broken: bool,
+    prepared_stmts: Vec<&'static str>,
+    prepared_disabled: bool,
+    generic_plan_set: bool,
+    write_buf: Vec<u8>,
+    msg_buf: Vec<u8>,
 }
 
 impl PgConnection {
@@ -275,11 +278,16 @@ impl PgConnection {
         };
 
         let mut conn = Self {
-            stream,
+            reader: BufReader::with_capacity(64 * 1024, stream),
             timeout: cfg.timeout,
             closed: true,
             in_tx: false,
             broken: false,
+            prepared_stmts: Vec::new(),
+            prepared_disabled: false,
+            generic_plan_set: false,
+            write_buf: Vec::with_capacity(1024),
+            msg_buf: Vec::with_capacity(4096),
         };
         conn.startup_handshake(cfg)?;
         conn.closed = false;
@@ -288,11 +296,11 @@ impl PgConnection {
 
     fn startup_handshake(&mut self, cfg: &PgConfig) -> BankResult<()> {
         let deadline = Instant::now() + self.timeout;
-        self.stream.set_read_deadline(Some(deadline));
-        self.stream.set_write_deadline(Some(deadline));
+        self.reader.get_mut().set_read_deadline(Some(deadline));
+        self.reader.get_mut().set_write_deadline(Some(deadline));
         let res = self.startup_handshake_inner(cfg, deadline);
-        self.stream.set_read_deadline(None);
-        self.stream.set_write_deadline(None);
+        self.reader.get_mut().set_read_deadline(None);
+        self.reader.get_mut().set_write_deadline(None);
         res
     }
 
@@ -319,8 +327,8 @@ impl PgConnection {
         let mut frame = Vec::with_capacity(4 + body.len());
         frame.extend_from_slice(&total_len.to_be_bytes());
         frame.extend_from_slice(&body);
-        self.stream.write_all(&frame)?;
-        self.stream.flush()?;
+        self.reader.get_mut().write_all(&frame)?;
+        self.reader.get_mut().flush()?;
 
         let mut scram_state: Option<ScramClientState> = None;
         let mut scram_verified = false;
@@ -502,12 +510,119 @@ impl PgConnection {
     /// automatically issues `ROLLBACK;` if the backend enters failed transaction
     /// state (`ReadyForQuery('E')`), preventing permanent `SQLSTATE 25P02` wedges (D-08)!
     pub fn query_rows(&mut self, sql: &str) -> BankResult<Vec<Vec<Option<String>>>> {
-        let (res, tx_status) = self.query_rows_raw(sql)?;
+        let mut rows = Vec::new();
+        self.query_rows_with(sql, |cols| {
+            let mut out = Vec::with_capacity(cols.len());
+            for col in cols {
+                out.push(col.map(|b| String::from_utf8_lossy(b).into_owned()));
+            }
+            rows.push(out);
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// Execute `sql` and stream each PostgreSQL `DataRow` into `on_row` as borrowed
+    /// `&[Option<&[u8]>]` slices directly from the connection's buffered receive buffer
+    /// (zero per-row `String`/`Vec` heap allocations!).
+    pub fn query_rows_with<F>(&mut self, sql: &str, on_row: F) -> BankResult<()>
+    where
+        F: FnMut(&[Option<&[u8]>]) -> BankResult<()>,
+    {
+        let (res, tx_status) = self.query_rows_with_raw(sql, on_row)?;
         if tx_status == b'E' {
             // Best-effort automatic rollback so the session returns to 'I' (Idle)
-            let _ = self.query_rows_raw("ROLLBACK;");
+            let _ = self.query_rows_with_raw("ROLLBACK;", |_| Ok(()));
         }
         res
+    }
+
+    /// Execute a session-cached SQL prepared statement (`PREPARE` once per pooled
+    /// connection, then `EXECUTE ...` on all subsequent queries) to eliminate ~90% of
+    /// PostgreSQL query planning CPU on hot read paths.
+    ///
+    /// Automatically and transparently falls back to `fallback_sql` (and disables
+    /// prepared statements on this session) if a backend or proxy (e.g. PgBouncer in
+    /// transaction-pooling mode) rejects `PREPARE` or returns `SQLSTATE 26000`.
+    pub fn query_prepared(
+        &mut self,
+        name: &'static str,
+        prepare_sql: &str,
+        exec_sql: &str,
+        fallback_sql: &str,
+    ) -> BankResult<Vec<Vec<Option<String>>>> {
+        let mut rows = Vec::new();
+        self.query_prepared_with(name, prepare_sql, exec_sql, fallback_sql, |cols| {
+            let mut out = Vec::with_capacity(cols.len());
+            for col in cols {
+                out.push(col.map(|b| String::from_utf8_lossy(b).into_owned()));
+            }
+            rows.push(out);
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// Zero-allocation streaming variant of [`Self::query_prepared`]: invokes `on_row`
+    /// with borrowed column byte slices directly from the session's `BufReader` buffer.
+    pub fn query_prepared_with<F>(
+        &mut self,
+        name: &'static str,
+        prepare_sql: &str,
+        exec_sql: &str,
+        fallback_sql: &str,
+        mut on_row: F,
+    ) -> BankResult<()>
+    where
+        F: FnMut(&[Option<&[u8]>]) -> BankResult<()>,
+    {
+        if self.prepared_disabled || self.in_tx {
+            return self.query_rows_with(fallback_sql, on_row);
+        }
+        if !self.prepared_stmts.contains(&name) {
+            if !self.generic_plan_set {
+                // Best-effort PG 12+ generic plan cache so even calls 1..5 skip custom
+                // re-planning; ignore non-transport SQL errors (e.g. PG < 12 or proxy).
+                if let Err(e) = self.execute("SET plan_cache_mode = force_generic_plan;")
+                    && self.broken
+                {
+                    return Err(e);
+                }
+                self.generic_plan_set = true;
+            }
+            match self.execute(prepare_sql) {
+                Ok(()) => {
+                    self.prepared_stmts.push(name);
+                }
+                Err(e) if self.broken => return Err(e),
+                Err(e) if e.message.contains("(42P05)") => {
+                    // SQLSTATE 42P05 (duplicate_prepared_statement): already prepared.
+                    self.prepared_stmts.push(name);
+                }
+                Err(_) => {
+                    self.prepared_disabled = true;
+                    return self.query_rows_with(fallback_sql, on_row);
+                }
+            }
+        }
+        let mut row_seen = false;
+        match self.query_rows_with(exec_sql, |cols| {
+            row_seen = true;
+            on_row(cols)
+        }) {
+            Ok(()) => Ok(()),
+            Err(e) if self.broken => Err(e),
+            Err(e)
+                if !row_seen && e.code == ErrorCode::StorageIo && e.message.contains("(26000)") =>
+            {
+                // SQLSTATE 26000 (invalid_sql_statement_name, e.g. PgBouncer transaction pool):
+                // PostgreSQL fails EXECUTE before emitting any DataRow, so fallback produces no dupes.
+                self.prepared_stmts.clear();
+                self.prepared_disabled = true;
+                self.query_rows_with(fallback_sql, on_row)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Returns `true` iff this session is open, has suffered no transport/protocol errors,
@@ -517,7 +632,10 @@ impl PgConnection {
         !self.closed && !self.broken && !self.in_tx
     }
 
-    fn query_rows_raw(&mut self, sql: &str) -> RawPgQueryResult {
+    fn query_rows_with_raw<F>(&mut self, sql: &str, on_row: F) -> BankResult<(BankResult<()>, u8)>
+    where
+        F: FnMut(&[Option<&[u8]>]) -> BankResult<()>,
+    {
         if self.closed || self.broken {
             return Err(BankError::new(
                 ErrorCode::StorageIo,
@@ -531,11 +649,11 @@ impl PgConnection {
             ));
         }
         let deadline = Instant::now() + self.timeout;
-        self.stream.set_read_deadline(Some(deadline));
-        self.stream.set_write_deadline(Some(deadline));
-        let res = self.query_rows_raw_inner(sql, deadline);
-        self.stream.set_read_deadline(None);
-        self.stream.set_write_deadline(None);
+        self.reader.get_mut().set_read_deadline(Some(deadline));
+        self.reader.get_mut().set_write_deadline(Some(deadline));
+        let res = self.query_rows_with_raw_inner(sql, deadline, on_row);
+        self.reader.get_mut().set_read_deadline(None);
+        self.reader.get_mut().set_write_deadline(None);
         match &res {
             Ok((_, tx_status)) => {
                 self.in_tx = *tx_status != b'I';
@@ -547,13 +665,17 @@ impl PgConnection {
         res
     }
 
-    fn query_rows_raw_inner(&mut self, sql: &str, deadline: Instant) -> RawPgQueryResult {
-        let mut msg = Vec::with_capacity(sql.len() + 1);
-        msg.extend_from_slice(sql.as_bytes());
-        msg.push(0);
-        self.write_frontend_msg(b'Q', &msg)?;
+    fn query_rows_with_raw_inner<F>(
+        &mut self,
+        sql: &str,
+        deadline: Instant,
+        mut on_row: F,
+    ) -> BankResult<(BankResult<()>, u8)>
+    where
+        F: FnMut(&[Option<&[u8]>]) -> BankResult<()>,
+    {
+        self.write_query_msg(sql)?;
 
-        let mut rows = Vec::new();
         let mut first_error: Option<BankError> = None;
 
         loop {
@@ -563,29 +685,36 @@ impl PgConnection {
                     "PostgreSQL query wall-clock deadline exceeded",
                 ));
             }
-            let (tag, payload) = self.read_message(deadline)?;
+            let tag = self.read_message_into_buf(deadline)?;
             match tag {
                 b'T' | b'C' | b'I' | b'N' | b'S' => {}
                 b'D' => {
-                    rows.push(parse_data_row(&payload)?);
+                    if first_error.is_none()
+                        && let Err(e) = parse_data_row_slices(&self.msg_buf, &mut on_row)
+                    {
+                        first_error = Some(e);
+                    }
                 }
                 b'E' => {
                     if first_error.is_none() {
-                        first_error = Some(parse_pg_error(&payload));
+                        first_error = Some(parse_pg_error(&self.msg_buf));
                     }
                 }
                 b'Z' => {
-                    if payload.len() != 1 || !matches!(payload[0], b'I' | b'T' | b'E') {
+                    if self.msg_buf.len() != 1 || !matches!(self.msg_buf[0], b'I' | b'T' | b'E') {
                         return Err(BankError::new(
                             ErrorCode::ProtocolError,
-                            format!("invalid PostgreSQL ReadyForQuery payload: {payload:?}"),
+                            format!(
+                                "invalid PostgreSQL ReadyForQuery payload: {:?}",
+                                self.msg_buf
+                            ),
                         ));
                     }
-                    let tx_status = payload[0];
+                    let tx_status = self.msg_buf[0];
                     if let Some(err) = first_error {
                         return Ok((Err(err), tx_status));
                     }
-                    return Ok((Ok(rows), tx_status));
+                    return Ok((Ok(()), tx_status));
                 }
                 _ => {}
             }
@@ -598,16 +727,38 @@ impl PgConnection {
             return;
         }
         self.closed = true;
-        self.stream.set_write_deadline(Some(
+        self.reader.get_mut().set_write_deadline(Some(
             Instant::now() + self.timeout.min(Duration::from_secs(2)),
         ));
         let _ = self.write_frontend_msg(b'X', &[]);
-        self.stream.set_write_deadline(None);
+        self.reader.get_mut().set_write_deadline(None);
     }
 
     /// Gracefully send PostgreSQL Terminate (`'X'`) and close the socket.
     pub fn close(mut self) {
         self.send_terminate();
+    }
+
+    fn write_query_msg(&mut self, sql: &str) -> BankResult<()> {
+        let total = i32::try_from(sql.len() + 5).map_err(|_| {
+            BankError::new(
+                ErrorCode::BatchTooLarge,
+                "PostgreSQL query message exceeds i32",
+            )
+        })?;
+        self.write_buf.clear();
+        self.write_buf.reserve(6 + sql.len());
+        self.write_buf.push(b'Q');
+        self.write_buf.extend_from_slice(&total.to_be_bytes());
+        self.write_buf.extend_from_slice(sql.as_bytes());
+        self.write_buf.push(0);
+        self.reader.get_mut().write_all(&self.write_buf)?;
+        self.reader.get_mut().flush()?;
+        if self.write_buf.capacity() > 256 * 1024 {
+            self.write_buf.clear();
+            self.write_buf.shrink_to(64 * 1024);
+        }
+        Ok(())
     }
 
     fn write_frontend_msg(&mut self, tag: u8, body: &[u8]) -> BankResult<()> {
@@ -617,18 +768,24 @@ impl PgConnection {
                 "PostgreSQL frontend message exceeds i32",
             )
         })?;
-        let mut frame = Vec::with_capacity(5 + body.len());
-        frame.push(tag);
-        frame.extend_from_slice(&total.to_be_bytes());
-        frame.extend_from_slice(body);
-        self.stream.write_all(&frame)?;
-        self.stream.flush()?;
+        self.write_buf.clear();
+        self.write_buf.reserve(5 + body.len());
+        self.write_buf.push(tag);
+        self.write_buf.extend_from_slice(&total.to_be_bytes());
+        self.write_buf.extend_from_slice(body);
+        self.reader.get_mut().write_all(&self.write_buf)?;
+        self.reader.get_mut().flush()?;
         Ok(())
     }
 
     fn read_message(&mut self, deadline: Instant) -> BankResult<(u8, Vec<u8>)> {
+        let tag = self.read_message_into_buf(deadline)?;
+        Ok((tag, self.msg_buf.clone()))
+    }
+
+    fn read_message_into_buf(&mut self, deadline: Instant) -> BankResult<u8> {
         let mut hdr = [0u8; 5];
-        self.stream.read_exact(&mut hdr)?;
+        self.reader.read_exact(&mut hdr)?;
         let tag = hdr[0];
         let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
         if len < 4 {
@@ -644,12 +801,26 @@ impl PgConnection {
                 format!("PostgreSQL backend message {body_len} exceeds 64 MiB safety limit"),
             ));
         }
-        let body = if body_len > 0 {
-            read_exact_incremental(&mut self.stream, body_len, deadline)?
-        } else {
-            Vec::new()
-        };
-        Ok((tag, body))
+        self.msg_buf.clear();
+        if self.msg_buf.capacity() > 256 * 1024 {
+            self.msg_buf.shrink_to(64 * 1024);
+        }
+        // Read incrementally in 64 KiB chunks (defeats 60 MiB single-header OOM / Slowloris, N-05)
+        let mut read_so_far = 0usize;
+        while read_so_far < body_len {
+            if Instant::now() >= deadline {
+                return Err(BankError::new(
+                    ErrorCode::StorageIo,
+                    "PostgreSQL message read wall-clock deadline exceeded",
+                ));
+            }
+            let chunk = (body_len - read_so_far).min(64 * 1024);
+            self.msg_buf.resize(read_so_far + chunk, 0);
+            self.reader
+                .read_exact(&mut self.msg_buf[read_so_far..read_so_far + chunk])?;
+            read_so_far += chunk;
+        }
+        Ok(tag)
     }
 }
 
@@ -748,6 +919,56 @@ impl PgPool {
 
     pub fn active_count(&self) -> usize {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+
+    /// Pre-warm up to `count` idle connections (capped at `max_size`) without exceeding
+    /// total live sessions `target`. Stops immediately if `stop` is raised or PostgreSQL
+    /// is temporarily unreachable so startup is never blocked.
+    pub fn warm_up(&self, count: usize, stop: &AtomicBool) -> usize {
+        let target = count.min(self.max_size);
+        let mut warmed = 0;
+        while warmed < target && !stop.load(Ordering::Relaxed) {
+            let should_dial = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active + st.idle.len() >= target || st.active + st.idle.len() >= self.max_size
+                {
+                    false
+                } else {
+                    st.active += 1;
+                    true
+                }
+            };
+            if !should_dial {
+                break;
+            }
+            let reservation = SlotReservation::new(self);
+            match PgConnection::connect(&self.cfg) {
+                Ok(conn) => {
+                    reservation.commit();
+                    let mut to_drop: Option<PgConnection> = None;
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active = st.active.saturating_sub(1);
+                        if conn.is_healthy_idle() && st.active + st.idle.len() < self.max_size {
+                            st.idle.push(PooledEntry {
+                                conn,
+                                last_used: Instant::now(),
+                            });
+                            warmed += 1;
+                        } else {
+                            to_drop = Some(conn);
+                        }
+                        self.cv.notify_one();
+                    }
+                    drop(to_drop);
+                }
+                Err(_) => {
+                    drop(reservation);
+                    break;
+                }
+            }
+        }
+        warmed
     }
 
     /// Check out an existing healthy idle connection or dial a new one (bounded by `max_size`).
@@ -903,7 +1124,10 @@ fn split_cstr(data: &[u8]) -> Option<(&str, &[u8])> {
     Some((s, &data[nul + 1..]))
 }
 
-pub(crate) fn parse_data_row(payload: &[u8]) -> BankResult<Vec<Option<String>>> {
+fn parse_data_row_slices<F>(payload: &[u8], on_row: &mut F) -> BankResult<()>
+where
+    F: FnMut(&[Option<&[u8]>]) -> BankResult<()>,
+{
     if payload.len() < 2 {
         return Err(BankError::new(
             ErrorCode::ProtocolError,
@@ -911,7 +1135,7 @@ pub(crate) fn parse_data_row(payload: &[u8]) -> BankResult<Vec<Option<String>>> 
         ));
     }
     // CRITICAL (N-05): Reject negative `i16` col_count (preventing sign-extension to usize::MAX!)
-    // and bound allocation against remaining payload bytes.
+    // and bound column count against remaining payload bytes.
     let raw_cols = i16::from_be_bytes([payload[0], payload[1]]);
     if raw_cols < 0 {
         return Err(BankError::new(
@@ -927,33 +1151,74 @@ pub(crate) fn parse_data_row(payload: &[u8]) -> BankResult<Vec<Option<String>>> 
             format!("PG DataRow column count {col_count} exceeds payload capacity {max_possible}"),
         ));
     }
-    let mut cols = Vec::with_capacity(col_count);
+
     let mut pos = 2usize;
-    for _ in 0..col_count {
-        if pos + 4 > payload.len() {
-            return Err(BankError::new(
-                ErrorCode::ProtocolError,
-                "truncated PG DataRow column length",
-            ));
-        }
-        let clen = i32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        if clen < 0 {
-            cols.push(None);
-        } else {
-            let n = clen as usize;
-            if pos + n > payload.len() {
+    if col_count <= 32 {
+        let mut stack_cols: [Option<&[u8]>; 32] = [None; 32];
+        for slot in &mut stack_cols[..col_count] {
+            if pos + 4 > payload.len() {
                 return Err(BankError::new(
                     ErrorCode::ProtocolError,
-                    "truncated PG DataRow column value",
+                    "truncated PG DataRow column length",
                 ));
             }
-            let s = String::from_utf8_lossy(&payload[pos..pos + n]).into_owned();
-            pos += n;
-            cols.push(Some(s));
+            let clen = i32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if clen < 0 {
+                *slot = None;
+            } else {
+                let n = clen as usize;
+                if pos + n > payload.len() {
+                    return Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "truncated PG DataRow column value",
+                    ));
+                }
+                *slot = Some(&payload[pos..pos + n]);
+                pos += n;
+            }
         }
+        on_row(&stack_cols[..col_count])
+    } else {
+        let mut heap_cols = Vec::with_capacity(col_count);
+        for _ in 0..col_count {
+            if pos + 4 > payload.len() {
+                return Err(BankError::new(
+                    ErrorCode::ProtocolError,
+                    "truncated PG DataRow column length",
+                ));
+            }
+            let clen = i32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if clen < 0 {
+                heap_cols.push(None);
+            } else {
+                let n = clen as usize;
+                if pos + n > payload.len() {
+                    return Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "truncated PG DataRow column value",
+                    ));
+                }
+                heap_cols.push(Some(&payload[pos..pos + n]));
+                pos += n;
+            }
+        }
+        on_row(&heap_cols)
     }
-    Ok(cols)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_data_row(payload: &[u8]) -> BankResult<Vec<Option<String>>> {
+    let mut out = Vec::new();
+    parse_data_row_slices(payload, &mut |cols| {
+        out.reserve(cols.len());
+        for col in cols {
+            out.push(col.map(|b| String::from_utf8_lossy(b).into_owned()));
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 fn parse_pg_error(payload: &[u8]) -> BankError {
@@ -1549,6 +1814,363 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         drop(pool);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn test_pg_pool_warm_up_bounds_and_reuse() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::clone(&stop);
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let srv_accepts = Arc::clone(&accepts);
+
+        let send_msg = |s: &mut std::net::TcpStream, tag: u8, body: &[u8]| {
+            let mut out = Vec::with_capacity(5 + body.len());
+            out.push(tag);
+            out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            out.extend_from_slice(body);
+            let _ = s.write_all(&out);
+        };
+
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !srv_stop.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                srv_accepts.fetch_add(1, Ordering::SeqCst);
+                let w_stop = Arc::clone(&srv_stop);
+                workers.push(std::thread::spawn(move || {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut len_buf = [0u8; 4];
+                    if s.read_exact(&mut len_buf).is_err() {
+                        return;
+                    }
+                    let slen = i32::from_be_bytes(len_buf) as usize;
+                    let mut startup = vec![0u8; slen.saturating_sub(4)];
+                    if s.read_exact(&mut startup).is_err() {
+                        return;
+                    }
+                    send_msg(&mut s, b'R', &0i32.to_be_bytes());
+                    send_msg(&mut s, b'S', b"standard_conforming_strings\0on\0");
+                    send_msg(&mut s, b'Z', b"I");
+                    while !w_stop.load(Ordering::Relaxed) {
+                        let mut tag = [0u8; 1];
+                        if s.read_exact(&mut tag).is_err() {
+                            break;
+                        }
+                        if s.read_exact(&mut len_buf).is_err() {
+                            break;
+                        }
+                        let mlen = i32::from_be_bytes(len_buf) as usize;
+                        let mut body = vec![0u8; mlen.saturating_sub(4)];
+                        if !body.is_empty() && s.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                        if tag[0] == b'X' {
+                            break;
+                        }
+                        if tag[0] == b'Q' {
+                            send_msg(&mut s, b'C', b"SELECT 1\0");
+                            send_msg(&mut s, b'Z', b"I");
+                        }
+                    }
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let cfg = PgConfig::parse_dsn(&format!(
+            "postgres://u:p@127.0.0.1:{port}/db?sslmode=disable"
+        ))
+        .unwrap();
+        let pool = PgPool::new(cfg, 3);
+        let warmed = pool.warm_up(8, &stop);
+        assert_eq!(warmed, 3, "warm_up must cap at max_size=3");
+        assert_eq!(pool.idle_count(), 3);
+        assert_eq!(pool.active_count(), 0);
+        assert_eq!(accepts.load(Ordering::SeqCst), 3);
+
+        // Second warm_up call with same target dials 0 additional sessions
+        assert_eq!(pool.warm_up(3, &stop), 0);
+        assert_eq!(accepts.load(Ordering::SeqCst), 3);
+
+        // Concurrent queries reuse the 3 pre-warmed sessions with 0 extra accepts
+        for _ in 0..6 {
+            pool.with_conn(|c| c.execute("SELECT 1")).unwrap();
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 3);
+
+        stop.store(true, Ordering::SeqCst);
+        drop(pool);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn test_pg_query_prepared_caching_and_26000_fallback() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::clone(&stop);
+        let prep_calls = Arc::new(AtomicUsize::new(0));
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let sp = Arc::clone(&prep_calls);
+        let se = Arc::clone(&exec_calls);
+        let sf = Arc::clone(&fallback_calls);
+
+        let send_msg = |s: &mut std::net::TcpStream, tag: u8, body: &[u8]| {
+            let mut out = Vec::with_capacity(5 + body.len());
+            out.push(tag);
+            out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            out.extend_from_slice(body);
+            let _ = s.write_all(&out);
+        };
+
+        let srv = std::thread::spawn(move || {
+            while !srv_stop.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut len_buf = [0u8; 4];
+                if s.read_exact(&mut len_buf).is_err() {
+                    continue;
+                }
+                let slen = i32::from_be_bytes(len_buf) as usize;
+                let mut startup = vec![0u8; slen.saturating_sub(4)];
+                if s.read_exact(&mut startup).is_err() {
+                    continue;
+                }
+                send_msg(&mut s, b'R', &0i32.to_be_bytes());
+                send_msg(&mut s, b'S', b"standard_conforming_strings\0on\0");
+                send_msg(&mut s, b'Z', b"I");
+                while !srv_stop.load(Ordering::Relaxed) {
+                    let mut tag = [0u8; 1];
+                    if s.read_exact(&mut tag).is_err() {
+                        break;
+                    }
+                    if s.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    let mlen = i32::from_be_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; mlen.saturating_sub(4)];
+                    if !body.is_empty() && s.read_exact(&mut body).is_err() {
+                        break;
+                    }
+                    if tag[0] == b'X' {
+                        break;
+                    }
+                    if tag[0] == b'Q' {
+                        let sql = std::str::from_utf8(&body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        if sql.starts_with("SET ") {
+                            send_msg(&mut s, b'C', b"SET\0");
+                            send_msg(&mut s, b'Z', b"I");
+                        } else if sql.starts_with("PREPARE ") {
+                            sp.fetch_add(1, Ordering::SeqCst);
+                            send_msg(&mut s, b'C', b"PREPARE\0");
+                            send_msg(&mut s, b'Z', b"I");
+                        } else if sql.starts_with("EXECUTE ") {
+                            let n = se.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 3 {
+                                // Simulate PgBouncer transaction pool backend swap (SQLSTATE 26000)
+                                let err = b"SERROR\0C26000\0Mprepared statement does not exist\0\0";
+                                send_msg(&mut s, b'E', err);
+                                send_msg(&mut s, b'Z', b"I");
+                            } else {
+                                let val = format!("exec:{n}");
+                                let mut row = Vec::new();
+                                row.extend_from_slice(&1i16.to_be_bytes());
+                                row.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                                row.extend_from_slice(val.as_bytes());
+                                send_msg(&mut s, b'D', &row);
+                                send_msg(&mut s, b'C', b"SELECT 1\0");
+                                send_msg(&mut s, b'Z', b"I");
+                            }
+                        } else {
+                            let n = sf.fetch_add(1, Ordering::SeqCst) + 1;
+                            let val = format!("fb:{n}");
+                            let mut row = Vec::new();
+                            row.extend_from_slice(&1i16.to_be_bytes());
+                            row.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                            row.extend_from_slice(val.as_bytes());
+                            send_msg(&mut s, b'D', &row);
+                            send_msg(&mut s, b'C', b"SELECT 1\0");
+                            send_msg(&mut s, b'Z', b"I");
+                        }
+                    }
+                }
+            }
+        });
+
+        let cfg = PgConfig::parse_dsn(&format!(
+            "postgres://u:p@127.0.0.1:{port}/db?sslmode=disable"
+        ))
+        .unwrap();
+        let mut conn = PgConnection::connect(&cfg).unwrap();
+
+        // Call 1 prepares + executes; call 2 reuses cached PREPARE without re-preparing!
+        let r1 = conn
+            .query_prepared("q1", "PREPARE q1 AS SELECT 1;", "EXECUTE q1;", "SELECT 1;")
+            .unwrap();
+        let r2 = conn
+            .query_prepared("q1", "PREPARE q1 AS SELECT 1;", "EXECUTE q1;", "SELECT 1;")
+            .unwrap();
+        assert_eq!(r1[0][0].as_deref(), Some("exec:1"));
+        assert_eq!(r2[0][0].as_deref(), Some("exec:2"));
+        assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+
+        // Call 3 hits simulated SQLSTATE 26000 -> falls back seamlessly and disables PREPARE!
+        let r3 = conn
+            .query_prepared("q1", "PREPARE q1 AS SELECT 1;", "EXECUTE q1;", "SELECT 1;")
+            .unwrap();
+        let r4 = conn
+            .query_prepared("q1", "PREPARE q1 AS SELECT 1;", "EXECUTE q1;", "SELECT 1;")
+            .unwrap();
+        assert_eq!(r3[0][0].as_deref(), Some("fb:1"));
+        assert_eq!(r4[0][0].as_deref(), Some("fb:2"));
+        assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+        assert!(conn.is_healthy_idle());
+
+        stop.store(true, Ordering::SeqCst);
+        drop(conn);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn test_pg_query_rows_with_callback_error_stays_synchronized() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::clone(&stop);
+
+        fn send_msg(s: &mut std::net::TcpStream, tag: u8, body: &[u8]) {
+            let mut out = Vec::with_capacity(5 + body.len());
+            out.push(tag);
+            out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            out.extend_from_slice(body);
+            let _ = s.write_all(&out);
+        }
+        fn send_row(s: &mut std::net::TcpStream, val: &str) {
+            let mut row = Vec::new();
+            row.extend_from_slice(&1i16.to_be_bytes());
+            row.extend_from_slice(&(val.len() as i32).to_be_bytes());
+            row.extend_from_slice(val.as_bytes());
+            send_msg(s, b'D', &row);
+        }
+
+        let srv = std::thread::spawn(move || {
+            while !srv_stop.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut len_buf = [0u8; 4];
+                if s.read_exact(&mut len_buf).is_err() {
+                    continue;
+                }
+                let slen = i32::from_be_bytes(len_buf) as usize;
+                let mut startup = vec![0u8; slen.saturating_sub(4)];
+                if s.read_exact(&mut startup).is_err() {
+                    continue;
+                }
+                send_msg(&mut s, b'R', &0i32.to_be_bytes());
+                send_msg(&mut s, b'S', b"standard_conforming_strings\0on\0");
+                send_msg(&mut s, b'Z', b"I");
+                while !srv_stop.load(Ordering::Relaxed) {
+                    let mut tag = [0u8; 1];
+                    if s.read_exact(&mut tag).is_err() || s.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    let mlen = i32::from_be_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; mlen.saturating_sub(4)];
+                    if !body.is_empty() && s.read_exact(&mut body).is_err() {
+                        break;
+                    }
+                    if tag[0] == b'X' {
+                        break;
+                    }
+                    if tag[0] == b'Q' {
+                        let sql = std::str::from_utf8(&body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        if sql == "MULTI" {
+                            send_row(&mut s, "r1");
+                            send_row(&mut s, "r2");
+                            send_row(&mut s, "r3");
+                            send_msg(&mut s, b'C', b"SELECT 3\0");
+                            send_msg(&mut s, b'Z', b"I");
+                        } else {
+                            send_row(&mut s, "ok_after_err");
+                            send_msg(&mut s, b'C', b"SELECT 1\0");
+                            send_msg(&mut s, b'Z', b"I");
+                        }
+                    }
+                }
+            }
+        });
+
+        let cfg = PgConfig::parse_dsn(&format!(
+            "postgres://u:p@127.0.0.1:{port}/db?sslmode=disable"
+        ))
+        .unwrap();
+        let mut conn = PgConnection::connect(&cfg).unwrap();
+
+        let mut seen = 0usize;
+        let err = conn
+            .query_rows_with("MULTI", |_| {
+                seen += 1;
+                if seen == 1 {
+                    Err(BankError::new(ErrorCode::ProtocolError, "decode fail"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProtocolError);
+        assert_eq!(seen, 1, "callback must not be re-invoked after first error");
+        assert!(
+            conn.is_healthy_idle(),
+            "connection must drain until ReadyForQuery and stay synchronized"
+        );
+
+        let next = conn.query_rows("NEXT").unwrap();
+        assert_eq!(next[0][0].as_deref(), Some("ok_after_err"));
+
+        stop.store(true, Ordering::SeqCst);
+        drop(conn);
         let _ = srv.join();
     }
 }
