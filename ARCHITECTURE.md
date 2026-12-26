@@ -149,18 +149,6 @@ Anvil supports two beyond-RAM storage strategies selectable at startup via `--re
   - **Dedicated Cluster Gateway (`anvil-router`)**: Exposes a unified HTTP/1.1 + TLS 1.3/mTLS + RBAC API (with zero-AST streaming `POST /v1/transfers` JSON parsing and coalesced `<= 16 KiB` single-write framing) in front of $N$ HA shards with strict security-plane isolation, background 2PC/migration/`ALOC(Intent)` recovery, and **automatic Primary → Follower SyncQuorum failover** (fencing all stale Primaries and retargeting surviving replicas via `FollowLeader`).
   - **Intra-Shard Fast Path & Cross-Shard ACID 2PC**: 1-hop local commits intra-shard backed by batch-lock coalesced, Leader-Follower **Group-Commit `CoordinatorLog`** write-ahead `ALOC(Intent)` (`coord-2pc.log` v2, backward-compatible with 57-byte v1 records, coalescing concurrent `fdatasync` calls across HTTP/2PC workers, automatically bypassed under static `--strategy hash|modulo`) with read-only origin-shard probe across migrations; crash-safe Presumed-Abort 2PC cross-shard via protected `SYSTEM_TRANSIT` GLs, audited by `consolidated_trial_balance()` ($\sum_s \text{TRANSIT\_GL}_s \equiv 0$).
 
-## Measured Benchmarks
+## Benchmarks
 
-Measured on Linux 6.12 x86_64 (Intel Core i5-13400, 8 cores, `rustc 1.100.1`, release fat-LTO, `unsafe_code = "forbid"`) via `cargo run --release --bin anvil-bench`:
-
-| Benchmark | Throughput | Latency / Efficiency |
-|---|---:|---|
-| In-Memory Batch Engine (`batch=1000`, 100k txs) | **4,434,950 TPS** | 100k transfers in **22.55 ms** (full reconciliation OK) |
-| In-Memory Single Transfer (50k txs) | **3,341,918 TPS** | p50 = **238 ns**, p95 = 335 ns, p99 = 611 ns, p99.9 = 4.21 µs |
-| Durable WAL Batch (`fdatasync`, CRC32C + SHA-256) | **308,268 TPS** | 50k txs in 162.20 ms; cold recovery + SHA-256 audit in **37.40 ms** |
-| Binary TCP Group-Commit (8 workers, `fdatasync`) | **35,546 TPS** | p50 batch = **4.43 ms**, p95 = 4.80 ms, p99 = 6.15 ms (1,500 batches merged) |
-| Beyond-RAM Tiered Cold SSTable (`max_hot=5000`, `fdatasync`) | **108,246 TPS** (write) / **401,943 RPS** (cold lookup) | **49.9x RAM reduction** (136 KB vs ~6,796 KB), cold lookup p50 = **2 µs**, p99 = 6 µs, recovery **52.08 ms** |
-| 3-Node HA SyncQuorum Replication (**RPO=0**, `fdatasync`) | **32,620 TPS** | Quorum p50 = **6.23 ms**, p95 = 6.95 ms, p99 = 7.04 ms (Primary/Follower `fdatasync` + SHA-256 parity) |
-| 4-Shard Horizontal Scale-Out (Binary TCP, `fdatasync`) | **368,513 TPS** (intra) / **198 TPS** (8-worker ACID 2PC) | 80k intra-shard txs in 217.09 ms; Group-Commit 2PC p50 = **33.37 ms**; `∑TransitGL == 0` |
-| End-to-End HTTP/1.1 Router Gateway (`anvil-router`, 2 shards, Cold SSTable, 8 workers) | **21,041 TPS** (elastic batch=50) / **35,461 TPS** (static hash) / **248 TPS** (2PC) / **3,273 RPS** (cold stmt) / **65,252 RPS** (cold lookup) | Elastic p50 = **15.79 ms**, Static p50 = **8.03 ms** (1-fsync); HTTP 2PC p50 = **31.19 ms** (p99 = 43.12 ms); Cold Stmt p50 = **2.49 ms**; Cold Lookup p50 = **88 µs** |
-| Live PostgreSQL 16 Hybrid CDC + Router RYOW (`--pg-dsn`, `scram-sha-256`, `PgPool`, 2 shards, 8 workers) | **36,635 TPS** (Set-Based Pipelined CDC) / **4,310 RPS** (1-RTT Zero-Alloc RYOW stmt) / **14,756 RPS** (Prepared PG lookup) | 3,940 txs evicted (`0` Cold SSTables); RYOW Stmt p50 = **1.42 ms** (p99 = 3.93 ms); PG Lookup p50 = **433 µs** (p99 = 4.04 ms); EOD reconcile **0 drift** |
+See **[BENCHMARKS.md](BENCHMARKS.md)** for the complete 9-scenario benchmark suite (in-memory, durable WAL, Cold SSTable, 3-node HA SyncQuorum RPO=0, 4-shard 2PC, HTTP/1.1 `anvil-router` static vs elastic sharding, and live PostgreSQL 16 Hybrid CDC + RYOW) and reproduction instructions.
