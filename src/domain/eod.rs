@@ -1,6 +1,38 @@
 //! End-of-Day (EOD) batch processing & Full Double-Entry Trial Balance verification.
 
+use crate::error::BankResult;
 use crate::types::{Amount, BusinessDay, Currency, I256, LedgerId, Lsn, SignedAmount, TimestampNs};
+
+/// Verify `assets + expenses == liabilities + equity + revenue` in exact `I256` arithmetic.
+pub(crate) fn gaap_equation_holds(
+    assets: I256,
+    expenses: I256,
+    liabilities: I256,
+    equity: I256,
+    revenue: I256,
+) -> BankResult<bool> {
+    let lhs = assets.checked_add(expenses)?;
+    let rhs = liabilities.checked_add(equity)?.checked_add(revenue)?;
+    Ok(lhs == rhs)
+}
+
+/// Verify `assets + expenses == liabilities + equity + revenue` for `i128` net balances.
+pub(crate) fn gaap_equation_holds_i128(
+    assets: SignedAmount,
+    expenses: SignedAmount,
+    liabilities: SignedAmount,
+    equity: SignedAmount,
+    revenue: SignedAmount,
+) -> bool {
+    gaap_equation_holds(
+        I256::from_i128(assets),
+        I256::from_i128(expenses),
+        I256::from_i128(liabilities),
+        I256::from_i128(equity),
+        I256::from_i128(revenue),
+    )
+    .unwrap_or(false)
+}
 
 /// Per-ledger (per-currency) Trial Balance proving double-entry zero-sum integrity
 /// and the GAAP fundamental accounting equation:
@@ -28,13 +60,15 @@ impl LedgerTrialBalance {
     /// 3. `assets_net + expenses_net == liabilities_net + equity_net + revenue_net`
     ///    verified in exact signed 256-bit integer arithmetic (`I256`).
     pub fn is_balanced(&self) -> bool {
-        let lhs = I256::from_i128(self.assets_net).checked_add_i128(self.expenses_net);
-        let rhs = I256::from_i128(self.liabilities_net)
-            .checked_add_i128(self.equity_net)
-            .and_then(|v| v.checked_add_i128(self.revenue_net));
         self.total_debits_posted == self.total_credits_posted
             && self.total_debits_pending == self.total_credits_pending
-            && matches!((lhs, rhs), (Ok(l), Ok(r)) if l == r)
+            && gaap_equation_holds_i128(
+                self.assets_net,
+                self.expenses_net,
+                self.liabilities_net,
+                self.equity_net,
+                self.revenue_net,
+            )
     }
 }
 

@@ -4,36 +4,33 @@
 //! JSON encoding, and full retail core banking endpoints (`/v1/...`).
 
 use crate::domain::account::{Account, AccountFlags, AccountType, CreateAccountInput};
-use crate::domain::customer::{
-    CreateCustomerInput, Customer, CustomerStatus, CustomerType, KycTier,
-};
 use crate::domain::eod::{EodOptions, EodReport, TrialBalanceReport};
-use crate::domain::interest::LoanAmortizationSchedule;
-use crate::domain::product::{CreateProductInput, DayCountConvention, Product, ProductCategory};
-use crate::domain::statement::AccountStatement;
-use crate::domain::transfer::Transfer;
 use crate::engine::{
     BankClient, EngineMetrics, ExecutionOrigin, IntegrityReport, MAX_TRANSFER_BATCH_SIZE,
-    TransferOutcome,
 };
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::hex_encode;
 use crate::protocol::json::{
-    JsonValue, JsonWriter, ParsedTransferRequest, parse_json, parse_transfer_request_json,
+    JsonValue, JsonWriter, ParsedTransferRequest, encode_customer_json, encode_ledgers_list_json,
+    encode_outcomes_json, encode_product_json, encode_products_list_json, encode_schedule_json,
+    encode_statement_json, encode_transfer_json, parse_account_flags_opt,
+    parse_create_customer_json, parse_create_product_json, parse_disburse_loan_json, parse_json,
+    parse_ledger_input_json, parse_loan_schedule_json, parse_repay_loan_json,
+    parse_transfer_request_json, parse_update_account_json, parse_update_customer_json,
 };
 use crate::protocol::{
-    AuthConfig, AuthScope, ConnectionGuard, NetStream, complete_server_tls_handshake,
-    is_valid_http_header_name, read_exact_incremental,
+    AuthConfig, AuthScope, NetStream, accept_server_stream, drain_active_connections,
+    is_valid_http_header_name, read_exact_incremental, spawn_tcp_accept_loop,
 };
-use crate::types::{Currency, FixedStr, now_ns, timestamp_to_business_day};
+use crate::types::{FixedStr, now_ns, timestamp_to_business_day};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -83,52 +80,26 @@ impl HttpServer {
         shutdown: Arc<AtomicBool>,
         cfg: HttpServerConfig,
     ) -> BankResult<Self> {
-        let listener = TcpListener::bind(bind_addr)?;
-        listener.set_nonblocking(true)?;
-        let local_addr = listener.local_addr()?;
-        let stop = Arc::clone(&shutdown);
         let active_conns = Arc::new(AtomicUsize::new(0));
-        let active_accept = Arc::clone(&active_conns);
+        let stop = Arc::clone(&shutdown);
         let cfg = Arc::new(cfg);
+        let max_conns = cfg.max_connections;
+        let read_timeout = cfg.read_timeout;
+        let write_timeout = cfg.write_timeout;
 
-        let handle = thread::Builder::new()
-            .name("anvil-http-accept".to_string())
-            .spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let Some(guard) =
-                                ConnectionGuard::try_acquire(&active_accept, cfg.max_connections)
-                            else {
-                                drop(stream);
-                                continue;
-                            };
-                            let _ = stream.set_nodelay(true);
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(cfg.read_timeout));
-                            let _ = stream.set_write_timeout(Some(cfg.write_timeout));
-                            let client = bank.clone();
-                            let conn_stop = Arc::clone(&stop);
-                            let conn_cfg = Arc::clone(&cfg);
-                            let _ = thread::Builder::new()
-                                .name("anvil-http-conn".to_string())
-                                .spawn(move || {
-                                    let _guard = guard;
-                                    handle_http_connection(stream, client, conn_stop, conn_cfg);
-                                });
-                        }
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                    }
-                }
-            })?;
+        let (local_addr, handle) = spawn_tcp_accept_loop(
+            bind_addr,
+            "anvil-http-accept",
+            "anvil-http-conn",
+            Arc::clone(&stop),
+            Arc::clone(&active_conns),
+            max_conns,
+            read_timeout,
+            write_timeout,
+            move |stream| {
+                handle_http_connection(stream, bank.clone(), Arc::clone(&stop), Arc::clone(&cfg));
+            },
+        )?;
 
         Ok(Self {
             local_addr,
@@ -151,10 +122,7 @@ impl HttpServer {
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while self.active_conns.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
+        drain_active_connections(&self.active_conns, Duration::from_millis(500));
     }
 }
 
@@ -167,66 +135,84 @@ impl Drop for HttpServer {
     }
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: String,
-    bearer_token: Option<String>,
-    body: Vec<u8>,
-    keep_alive: bool,
+pub(crate) struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub body: Vec<u8>,
+    pub keep_alive: bool,
+    pub is_admin_caller: bool,
+}
+
+pub(crate) struct HttpConnPolicy<'a> {
+    pub max_body_bytes: usize,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+    pub request_deadline: Duration,
+    pub auth: &'a AuthConfig,
+    pub tls: Option<&'a Arc<rustls::ServerConfig>>,
+    pub allow_admin_routes: bool,
+    pub admin_disabled_msg: &'static str,
 }
 
 enum HttpParseError {
     Status(u16, BankError),
 }
 
-fn handle_http_connection(
+pub(crate) fn split_path_segments(path: &str) -> Vec<&str> {
+    path.trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn serve_http_connection<S, E, H>(
     stream: TcpStream,
-    bank: BankClient,
-    stop: Arc<AtomicBool>,
-    cfg: Arc<HttpServerConfig>,
-) {
-    let net = match &cfg.tls {
-        Some(tls_cfg) => {
-            match complete_server_tls_handshake(
-                stream,
-                Arc::clone(tls_cfg),
-                &stop,
-                Duration::from_secs(10),
-                cfg.read_timeout,
-                cfg.write_timeout,
-            ) {
-                Ok(n) => n,
-                Err(_) => return,
-            }
-        }
-        None => NetStream::plain(stream),
+    stop: &AtomicBool,
+    policy: &HttpConnPolicy<'_>,
+    resolve_scope: S,
+    format_error: E,
+    handle: H,
+) where
+    S: Fn(&str, &str) -> (AuthScope, bool),
+    E: Fn(&BankError) -> String,
+    H: Fn(&HttpRequest) -> BankResult<(u16, String)>,
+{
+    let Ok(net) = accept_server_stream(
+        stream,
+        policy.tls,
+        stop,
+        policy.read_timeout,
+        policy.write_timeout,
+    ) else {
+        return;
     };
     let mut reader = BufReader::with_capacity(16 * 1024, net);
+    let mut line_buf = Vec::with_capacity(256);
     let mut resp_buf = Vec::with_capacity(4096);
 
     while !stop.load(Ordering::Relaxed) {
-        let req = match read_http_request(&mut reader, &cfg) {
+        let req = match read_http_request(&mut reader, &mut line_buf, policy, &resolve_scope) {
             Ok(Some(r)) => r,
             Ok(None) => break,
             Err(HttpParseError::Status(status, err)) => {
-                let body = error_json(&err);
+                let body = format_error(&err);
                 let _ = write_http_response(
                     reader.get_mut(),
                     &mut resp_buf,
                     status,
                     &body,
                     false,
-                    cfg.write_timeout,
+                    policy.write_timeout,
                 );
                 break;
             }
         };
 
         let keep_alive = req.keep_alive && !stop.load(Ordering::Relaxed);
-        let (status, body) = match route_request(&bank, &req, &cfg) {
+        let (status, body) = match handle(&req) {
             Ok((st, json)) => (st, json),
-            Err(err) => (err.code.http_status(), error_json(&err)),
+            Err(err) => (err.code.http_status(), format_error(&err)),
         };
 
         if write_http_response(
@@ -235,7 +221,7 @@ fn handle_http_connection(
             status,
             &body,
             keep_alive,
-            cfg.write_timeout,
+            policy.write_timeout,
         )
         .is_err()
             || !keep_alive
@@ -245,16 +231,42 @@ fn handle_http_connection(
     }
 }
 
+fn handle_http_connection(
+    stream: TcpStream,
+    bank: BankClient,
+    stop: Arc<AtomicBool>,
+    cfg: Arc<HttpServerConfig>,
+) {
+    let policy = HttpConnPolicy {
+        max_body_bytes: MAX_BODY_BYTES,
+        read_timeout: cfg.read_timeout,
+        write_timeout: cfg.write_timeout,
+        request_deadline: cfg.request_deadline,
+        auth: &cfg.auth,
+        tls: cfg.tls.as_ref(),
+        allow_admin_routes: cfg.allow_admin_routes,
+        admin_disabled_msg: "admin routes are disabled on this HTTP listener",
+    };
+    serve_http_connection(
+        stream,
+        &stop,
+        &policy,
+        resolve_http_route_scope,
+        error_json,
+        |req| route_request(&bank, req),
+    );
+}
+
 /// Hard byte-bounded line reader using `fill_buf()` / `consume()` (N-02).
-/// NEVER reads or allocates even 1 byte past `max_bytes`, closing the single-socket
-/// unbounded `BufRead::read_line` OOM abort vulnerability completely!
+/// Never reads or allocates past `max_bytes`, reusing `out` across keep-alive requests.
 fn read_line_bounded<R: BufRead>(
     reader: &mut R,
+    out: &mut Vec<u8>,
     max_bytes: usize,
     deadline: Instant,
     is_request_line: bool,
-) -> Result<Option<Vec<u8>>, HttpParseError> {
-    let mut out = Vec::with_capacity(256.min(max_bytes));
+) -> Result<bool, HttpParseError> {
+    out.clear();
     loop {
         if Instant::now() > deadline {
             return Err(HttpParseError::Status(
@@ -265,7 +277,7 @@ fn read_line_bounded<R: BufRead>(
         let avail = match reader.fill_buf() {
             Ok([]) => {
                 return if out.is_empty() {
-                    Ok(None)
+                    Ok(false)
                 } else {
                     Err(HttpParseError::Status(
                         400,
@@ -282,7 +294,7 @@ fn read_line_bounded<R: BufRead>(
                 ) =>
             {
                 if is_request_line && out.is_empty() {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 return Err(HttpParseError::Status(
                     408,
@@ -302,7 +314,7 @@ fn read_line_bounded<R: BufRead>(
             }
             out.extend_from_slice(&avail[..take_len]);
             reader.consume(take_len);
-            return Ok(Some(out));
+            return Ok(true);
         }
 
         let take_len = avail.len();
@@ -317,20 +329,9 @@ fn read_line_bounded<R: BufRead>(
     }
 }
 
-fn resolve_http_route_scope(method: &str, path: &str) -> BankResult<(AuthScope, bool)> {
-    // Reject path normalization bypasses (`//` or `..`, R2-P2-05)
-    if path.contains("//") || path.contains("..") {
-        return Err(BankError::new(
-            ErrorCode::InvalidInput,
-            "malformed path containing '//' or '..'",
-        ));
-    }
-    let segs: Vec<&str> = path
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let res = match (method, segs.as_slice()) {
+fn resolve_http_route_scope(method: &str, path: &str) -> (AuthScope, bool) {
+    let segs = split_path_segments(path);
+    match (method, segs.as_slice()) {
         ("GET", ["health"]) => (AuthScope::Public, false),
         ("POST", ["v1", "admin", ..])
         | ("POST", ["v1", "eod"])
@@ -343,31 +344,40 @@ fn resolve_http_route_scope(method: &str, path: &str) -> BankResult<(AuthScope, 
         | ("GET", ["v1", "integrity"])
         | ("GET", ["v1", "cluster", ..]) => (AuthScope::Admin, true),
         _ => (AuthScope::Client, false),
-    };
-    Ok(res)
+    }
 }
 
-fn read_http_request(
+fn read_http_request<S>(
     reader: &mut BufReader<NetStream>,
-    cfg: &HttpServerConfig,
-) -> Result<Option<HttpRequest>, HttpParseError> {
-    let deadline = Instant::now() + cfg.request_deadline;
+    line_buf: &mut Vec<u8>,
+    policy: &HttpConnPolicy<'_>,
+    resolve_scope: &S,
+) -> Result<Option<HttpRequest>, HttpParseError>
+where
+    S: Fn(&str, &str) -> (AuthScope, bool),
+{
+    let deadline = Instant::now() + policy.request_deadline;
     reader.get_mut().set_read_deadline(Some(deadline));
-    let res = read_http_request_inner(reader, cfg, deadline);
+    let res = read_http_request_inner(reader, line_buf, policy, resolve_scope, deadline);
     reader.get_mut().set_read_deadline(None);
     res
 }
 
-fn read_http_request_inner(
+fn read_http_request_inner<S>(
     reader: &mut BufReader<NetStream>,
-    cfg: &HttpServerConfig,
+    line_buf: &mut Vec<u8>,
+    policy: &HttpConnPolicy<'_>,
+    resolve_scope: &S,
     deadline: Instant,
-) -> Result<Option<HttpRequest>, HttpParseError> {
-    let Some(req_line_raw) = read_line_bounded(reader, MAX_HEADER_BYTES, deadline, true)? else {
+) -> Result<Option<HttpRequest>, HttpParseError>
+where
+    S: Fn(&str, &str) -> (AuthScope, bool),
+{
+    if !read_line_bounded(reader, line_buf, MAX_HEADER_BYTES, deadline, true)? {
         return Ok(None);
-    };
-    let mut header_bytes = req_line_raw.len();
-    let req_line_str = std::str::from_utf8(&req_line_raw).map_err(|_| {
+    }
+    let mut header_bytes = line_buf.len();
+    let req_line_str = std::str::from_utf8(line_buf).map_err(|_| {
         HttpParseError::Status(
             400,
             BankError::new(ErrorCode::ProtocolError, "non-UTF8 HTTP request line"),
@@ -377,7 +387,7 @@ fn read_http_request_inner(
         .strip_suffix("\r\n")
         .or_else(|| req_line_str.strip_suffix('\n'))
         .unwrap_or(req_line_str);
-    // Strict RFC 9112 request-line check: reject trailing double CR, bare `\r`, or CTL bytes (N-P2-08)!
+    // Strict RFC 9112 request-line check: reject empty lines, trailing double CR, bare `\r`, or CTL bytes.
     if req_line.is_empty()
         || req_line
             .bytes()
@@ -388,16 +398,16 @@ fn read_http_request_inner(
             BankError::new(ErrorCode::ProtocolError, "malformed HTTP/1.1 request line"),
         ));
     }
-    let parts: Vec<&str> = req_line.split(' ').collect();
-    if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() {
+    let mut parts = req_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if method.is_empty() || target.is_empty() || version.is_empty() || parts.next().is_some() {
         return Err(HttpParseError::Status(
             400,
             BankError::new(ErrorCode::ProtocolError, "malformed HTTP/1.1 request line"),
         ));
     }
-    let method = parts[0].to_string();
-    let target = parts[1];
-    let version = parts[2];
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(HttpParseError::Status(
             505,
@@ -407,7 +417,7 @@ fn read_http_request_inner(
             ),
         ));
     }
-
+    let method = method.to_string();
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.to_string(), String::new()),
@@ -427,8 +437,8 @@ fn read_http_request_inner(
                 BankError::new(ErrorCode::ProtocolError, "HTTP headers exceed 64 KiB limit"),
             ));
         }
-        // CRITICAL (N-04): Premature EOF before empty `\r\n` terminator MUST abort!
-        let Some(line_raw) = read_line_bounded(reader, remaining, deadline, false)? else {
+        // Premature EOF before empty `\r\n` terminator MUST abort (N-04).
+        if !read_line_bounded(reader, line_buf, remaining, deadline, false)? {
             return Err(HttpParseError::Status(
                 400,
                 BankError::new(
@@ -436,9 +446,9 @@ fn read_http_request_inner(
                     "premature EOF before end of HTTP headers",
                 ),
             ));
-        };
-        header_bytes += line_raw.len();
-        let line_str = std::str::from_utf8(&line_raw).map_err(|_| {
+        }
+        header_bytes += line_buf.len();
+        let line_str = std::str::from_utf8(line_buf).map_err(|_| {
             HttpParseError::Status(
                 400,
                 BankError::new(ErrorCode::ProtocolError, "non-UTF8 HTTP header"),
@@ -451,7 +461,6 @@ fn read_http_request_inner(
         if trimmed.is_empty() {
             break;
         }
-        // CRITICAL (R2-P2-05): Reject bare `\r` or CTL bytes inside header lines!
         if trimmed
             .bytes()
             .any(|b| b == b'\r' || (b < 0x20 && b != b'\t') || b == 0x7F)
@@ -464,7 +473,7 @@ fn read_http_request_inner(
                 ),
             ));
         }
-        // CRITICAL (N-04): Strict RFC 9112 header syntax (no obs-fold / whitespace before ':')
+        // Strict RFC 9112 header syntax (no obs-fold / whitespace before ':').
         let Some((raw_k, raw_v)) = trimmed.split_once(':') else {
             return Err(HttpParseError::Status(
                 400,
@@ -483,9 +492,8 @@ fn read_http_request_inner(
                 ),
             ));
         }
-        let k = raw_k;
-        let v = raw_v.trim();
-        if k.eq_ignore_ascii_case("transfer-encoding") {
+        let v = raw_v.trim_matches([' ', '\t']);
+        if raw_k.eq_ignore_ascii_case("transfer-encoding") {
             return Err(HttpParseError::Status(
                 501,
                 BankError::new(
@@ -493,7 +501,7 @@ fn read_http_request_inner(
                     "Transfer-Encoding is not supported",
                 ),
             ));
-        } else if k.eq_ignore_ascii_case("content-length") {
+        } else if raw_k.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(HttpParseError::Status(
                     400,
@@ -515,14 +523,8 @@ fn read_http_request_inner(
                     BankError::new(ErrorCode::ProtocolError, "invalid Content-Length header"),
                 )
             })?;
-            if cl > MAX_BODY_BYTES {
-                return Err(HttpParseError::Status(
-                    413,
-                    BankError::new(ErrorCode::ProtocolError, "HTTP body exceeds 8 MiB limit"),
-                ));
-            }
             content_length = Some(cl);
-        } else if k.eq_ignore_ascii_case("connection") {
+        } else if raw_k.eq_ignore_ascii_case("connection") {
             if v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
                 force_close = true;
                 keep_alive = false;
@@ -532,8 +534,8 @@ fn read_http_request_inner(
             {
                 keep_alive = true;
             }
-        } else if k.eq_ignore_ascii_case("authorization") {
-            // Reject ANY duplicate Authorization header even if the first was non-Bearer/empty (N-P2-07)!
+        } else if raw_k.eq_ignore_ascii_case("authorization") {
+            // Reject ANY duplicate Authorization header even if the first was non-Bearer/empty (N-P2-07).
             if seen_authorization {
                 return Err(HttpParseError::Status(
                     400,
@@ -555,20 +557,31 @@ fn read_http_request_inner(
         }
     }
 
-    // CRITICAL (NW-P1-03): Enforce path hygiene, admin-listener isolation, RBAC auth, and
-    // GET-without-body BEFORE buffering any request body bytes (defeats unauth 4 GiB body OOM)!
-    let (scope, is_admin_route) = resolve_http_route_scope(&method, &path)
-        .map_err(|e| HttpParseError::Status(e.code.http_status(), e))?;
-    if is_admin_route && !cfg.allow_admin_routes {
+    // Enforce path hygiene, admin-listener isolation, RBAC auth, and body limits BEFORE
+    // buffering request body bytes (defeats unauth body OOM, NW-P1-03).
+    if path.contains("//") || path.contains("..") {
         let e = BankError::new(
-            ErrorCode::Forbidden,
-            "admin routes are disabled on this HTTP listener",
+            ErrorCode::InvalidInput,
+            "malformed path containing '//' or '..'",
         );
         return Err(HttpParseError::Status(e.code.http_status(), e));
     }
-    if let Err(e) = cfg.auth.authorize(scope, bearer_token.as_deref()) {
+    let (scope, is_admin_route) = resolve_scope(&method, &path);
+    if is_admin_route && !policy.allow_admin_routes {
+        let e = BankError::new(ErrorCode::Forbidden, policy.admin_disabled_msg);
         return Err(HttpParseError::Status(e.code.http_status(), e));
     }
+    if let Err(e) = policy.auth.authorize(scope, bearer_token.as_deref()) {
+        return Err(HttpParseError::Status(e.code.http_status(), e));
+    }
+    // Gate admin caller elevation by `policy.allow_admin_routes` so client-only listeners
+    // never elevate callers to `ExecutionOrigin::System` (N-P1-05).
+    let is_admin_caller = policy.allow_admin_routes
+        && (!policy.auth.is_enabled()
+            || policy
+                .auth
+                .authorize(AuthScope::Admin, bearer_token.as_deref())
+                .is_ok());
 
     let cl = content_length.unwrap_or(0);
     if method == "GET" && cl > 0 {
@@ -580,7 +593,18 @@ fn read_http_request_inner(
             ),
         ));
     }
-    // Incremental body read: NEVER pre-allocates 8 MiB before bytes arrive (N-03)!
+    if cl > policy.max_body_bytes {
+        return Err(HttpParseError::Status(
+            413,
+            BankError::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "HTTP body exceeds {} MiB limit",
+                    policy.max_body_bytes / (1024 * 1024)
+                ),
+            ),
+        ));
+    }
     let body = if cl > 0 {
         read_exact_incremental(reader, cl, deadline).map_err(|e| {
             let status = if matches!(
@@ -601,13 +625,13 @@ fn read_http_request_inner(
         method,
         path,
         query,
-        bearer_token,
         body,
         keep_alive,
+        is_admin_caller,
     }))
 }
 
-fn write_http_response(
+pub(crate) fn write_http_response(
     stream: &mut NetStream,
     resp_buf: &mut Vec<u8>,
     status: u16,
@@ -644,8 +668,7 @@ fn write_http_response(
     );
     stream.set_write_deadline(Some(Instant::now() + write_timeout));
     let res = if json_body.len() <= 16 * 1024 {
-        // Coalesce small/medium responses (<= 16 KiB, matching TLS 1.3 max record size)
-        // into ONE single write_all syscall / TCP packet / TLS record without copying large bodies!
+        // Coalesce responses <= 16 KiB (matching TLS 1.3 max record size) into one syscall.
         resp_buf.extend_from_slice(json_body.as_bytes());
         stream.write_all(resp_buf).and_then(|()| stream.flush())
     } else {
@@ -658,40 +681,15 @@ fn write_http_response(
     res
 }
 
-fn parse_body_json(req: &HttpRequest) -> BankResult<JsonValue> {
-    let s = std::str::from_utf8(&req.body)
+pub(crate) fn parse_body_json(body: &[u8]) -> BankResult<JsonValue> {
+    let s = std::str::from_utf8(body)
         .map_err(|_| BankError::new(ErrorCode::InvalidInput, "request body must be valid UTF-8"))?;
     parse_json(s)
 }
 
-fn route_request(
-    bank: &BankClient,
-    req: &HttpRequest,
-    cfg: &HttpServerConfig,
-) -> BankResult<(u16, String)> {
-    let (scope, is_admin_route) = resolve_http_route_scope(&req.method, &req.path)?;
-    let segs: Vec<&str> = req
-        .path
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if is_admin_route && !cfg.allow_admin_routes {
-        return Err(BankError::new(
-            ErrorCode::Forbidden,
-            "admin routes are disabled on this HTTP listener",
-        ));
-    }
-    cfg.auth.authorize(scope, req.bearer_token.as_deref())?;
-    // CRITICAL (N-P1-05): Gate admin caller status by `cfg.allow_admin_routes` so client-only
-    // listeners NEVER elevate callers to `ExecutionOrigin::System` on `POST /v1/accounts`!
-    let is_admin_caller = cfg.allow_admin_routes
-        && (!cfg.auth.is_enabled()
-            || cfg
-                .auth
-                .authorize(AuthScope::Admin, req.bearer_token.as_deref())
-                .is_ok());
+fn route_request(bank: &BankClient, req: &HttpRequest) -> BankResult<(u16, String)> {
+    let segs = split_path_segments(&req.path);
+    let is_admin_caller = req.is_admin_caller;
 
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["health"]) => {
@@ -703,21 +701,8 @@ fn route_request(
             Ok((200, metrics_to_json(&m)))
         }
         ("POST", ["v1", "ledgers"]) => {
-            let v = parse_body_json(req)?;
-            let ledger_id = v.get_u32("ledger_id")?;
-            let code = v.get_str("currency")?;
-            let currency = if let Some(num) = v.get_opt_u128("numeric")? {
-                let num_u16 = u16::try_from(num).map_err(|_| {
-                    BankError::new(
-                        ErrorCode::InvalidInput,
-                        "currency numeric code overflows u16",
-                    )
-                })?;
-                let dec = v.get_u8_or("decimals", 2)?;
-                Currency::new(code, num_u16, dec)?
-            } else {
-                Currency::from_code(code)?
-            };
+            let v = parse_body_json(&req.body)?;
+            let (ledger_id, currency) = parse_ledger_input_json(&v)?;
             bank.register_ledger(ledger_id, currency)?;
             let mut w = JsonWriter::new();
             w.push_char('{');
@@ -729,38 +714,13 @@ fn route_request(
         }
         ("GET", ["v1", "ledgers"]) => {
             let ledgers = bank.list_ledgers()?;
-            let mut w = JsonWriter::new();
-            w.push_raw("{\"ledgers\":[");
-            for (i, (id, c)) in ledgers.iter().enumerate() {
-                if i > 0 {
-                    w.push_char(',');
-                }
-                w.push_char('{');
-                w.kv_u32("ledger_id", *id, false);
-                w.kv_str("currency", c.code_str(), true);
-                w.kv_u32("numeric", c.numeric as u32, true);
-                w.kv_u32("decimals", c.decimals as u32, true);
-                w.push_char('}');
-            }
-            w.push_raw("]}");
-            Ok((200, w.into_string()))
+            Ok((200, encode_ledgers_list_json(&ledgers)))
         }
         ("POST", ["v1", "customers"]) => {
-            let v = parse_body_json(req)?;
-            let input = CreateCustomerInput {
-                id: v.get_u128("id")?,
-                customer_type: CustomerType::from_str(
-                    v.get_opt_str("customer_type")?.unwrap_or("INDIVIDUAL"),
-                )?,
-                kyc_tier: KycTier::from_str(v.get_opt_str("kyc_tier")?.unwrap_or("BASIC"))?,
-                name: FixedStr::from_str_checked(v.get_str("name")?)?,
-                external_ref: FixedStr::from_str_checked(
-                    v.get_opt_str("external_ref")?.unwrap_or(""),
-                )?,
-                daily_debit_limit: v.get_opt_u128("daily_debit_limit")?.unwrap_or(0),
-            };
+            let v = parse_body_json(&req.body)?;
+            let input = parse_create_customer_json(&v, "BASIC")?;
             let c = bank.create_customer(input)?;
-            Ok((201, customer_to_json(&c)))
+            Ok((201, encode_customer_json(&c)))
         }
         ("GET", ["v1", "customers", id_str]) => {
             let id = parse_path_u128(id_str)?;
@@ -770,62 +730,24 @@ fn route_request(
                     format!("customer {id} not found"),
                 )
             })?;
-            Ok((200, customer_to_json(&c)))
+            Ok((200, encode_customer_json(&c)))
         }
         ("PATCH", ["v1", "customers", id_str]) => {
             let id = parse_path_u128(id_str)?;
-            let v = parse_body_json(req)?;
-            let status = match v.get_opt_str("status")? {
-                Some(s) => Some(CustomerStatus::from_str(s)?),
-                None => None,
-            };
-            let kyc_tier = match v.get_opt_str("kyc_tier")? {
-                Some(s) => Some(KycTier::from_str(s)?),
-                None => None,
-            };
-            let daily_debit_limit = v.get_opt_u128("daily_debit_limit")?;
-            let c = bank.update_customer(id, status, kyc_tier, daily_debit_limit)?;
-            Ok((200, customer_to_json(&c)))
+            let v = parse_body_json(&req.body)?;
+            let u = parse_update_customer_json(&v)?;
+            let c = bank.update_customer(id, u.status, u.kyc_tier, u.daily_debit_limit)?;
+            Ok((200, encode_customer_json(&c)))
         }
         ("POST", ["v1", "products"]) => {
-            let v = parse_body_json(req)?;
-            let input = CreateProductInput {
-                id: v.get_u32("id")?,
-                code: FixedStr::from_str_checked(v.get_str("code")?)?,
-                name: FixedStr::from_str_checked(v.get_str("name")?)?,
-                category: ProductCategory::from_str(v.get_str("category")?)?,
-                ledger_id: v.get_u32("ledger_id")?,
-                annual_interest_rate_ppm: v.get_u32_or("annual_interest_rate_ppm", 0)?,
-                day_count: DayCountConvention::from_str(
-                    v.get_opt_str("day_count")?.unwrap_or("ACT_365"),
-                )?,
-                min_balance_for_interest: v.get_opt_u128("min_balance_for_interest")?.unwrap_or(0),
-                monthly_maintenance_fee: v.get_opt_u128("monthly_maintenance_fee")?.unwrap_or(0),
-                transfer_fee_flat: v.get_opt_u128("transfer_fee_flat")?.unwrap_or(0),
-                transfer_fee_bps: v.get_u32_or("transfer_fee_bps", 0)?,
-                transfer_fee_min: v.get_opt_u128("transfer_fee_min")?.unwrap_or(0),
-                transfer_fee_max: v.get_opt_u128("transfer_fee_max")?.unwrap_or(0),
-                default_overdraft_limit: v.get_opt_u128("default_overdraft_limit")?.unwrap_or(0),
-                min_balance: v.get_opt_u128("min_balance")?.unwrap_or(0),
-                max_single_debit: v.get_opt_u128("max_single_debit")?.unwrap_or(0),
-                interest_gl_account_id: v.get_opt_u128("interest_gl_account_id")?.unwrap_or(0),
-                fee_income_gl_account_id: v.get_opt_u128("fee_income_gl_account_id")?.unwrap_or(0),
-            };
+            let v = parse_body_json(&req.body)?;
+            let input = parse_create_product_json(&v)?;
             let p = bank.create_product(input)?;
-            Ok((201, product_to_json(&p)))
+            Ok((201, encode_product_json(&p)))
         }
         ("GET", ["v1", "products"]) => {
             let prods = bank.list_products()?;
-            let mut w = JsonWriter::new();
-            w.push_raw("{\"products\":[");
-            for (i, p) in prods.iter().enumerate() {
-                if i > 0 {
-                    w.push_char(',');
-                }
-                w.push_raw(&product_to_json(p));
-            }
-            w.push_raw("]}");
-            Ok((200, w.into_string()))
+            Ok((200, encode_products_list_json(&prods)))
         }
         ("GET", ["v1", "products", id_str]) => {
             let id: u32 = id_str.parse().map_err(|_| {
@@ -840,10 +762,10 @@ fn route_request(
                     format!("product {id} not found"),
                 )
             })?;
-            Ok((200, product_to_json(&p)))
+            Ok((200, encode_product_json(&p)))
         }
         ("POST", ["v1", "accounts"]) => {
-            let v = parse_body_json(req)?;
+            let v = parse_body_json(&req.body)?;
             let product_id = v.get_u32_or("product_id", 0)?;
             let (default_type, default_flags) = if product_id != 0 {
                 if let Some(p) = bank.get_product(product_id)? {
@@ -871,15 +793,7 @@ fn route_request(
                 Some(s) => AccountType::from_str(s)?,
                 None => default_type,
             };
-            let flags = match v.get_opt_u128("flags")? {
-                Some(bits) => {
-                    let b32 = u32::try_from(bits).map_err(|_| {
-                        BankError::new(ErrorCode::InvalidInput, "account flags overflow u32")
-                    })?;
-                    AccountFlags::from_bits(b32)
-                }
-                None => default_flags,
-            };
+            let flags = parse_account_flags_opt(&v)?.unwrap_or(default_flags);
 
             let input = CreateAccountInput {
                 id: v.get_u128("id")?,
@@ -914,22 +828,14 @@ fn route_request(
         }
         ("PATCH", ["v1", "accounts", id_str]) => {
             let id = parse_path_u128(id_str)?;
-            let v = parse_body_json(req)?;
-            let flags = match v.get_opt_u128("flags")? {
-                Some(bits) => {
-                    let b32 = u32::try_from(bits).map_err(|_| {
-                        BankError::new(ErrorCode::InvalidInput, "account flags overflow u32")
-                    })?;
-                    Some(AccountFlags::from_bits(b32))
-                }
-                None => None,
-            };
+            let v = parse_body_json(&req.body)?;
+            let u = parse_update_account_json(&v)?;
             let a = bank.update_account(
                 id,
-                flags,
-                v.get_opt_u128("overdraft_limit")?,
-                v.get_opt_u128("min_balance")?,
-                v.get_opt_u128("max_single_debit")?,
+                u.flags,
+                u.overdraft_limit,
+                u.min_balance,
+                u.max_single_debit,
             )?;
             Ok((200, account_to_json(&a)?))
         }
@@ -938,7 +844,7 @@ fn route_request(
             let from_ts = parse_query_u64(&req.query, "from")?.unwrap_or(0);
             let to_ts = parse_query_u64(&req.query, "to")?.unwrap_or(u64::MAX);
             let stmt = bank.get_statement(id, from_ts, to_ts)?;
-            Ok((200, statement_to_json(&stmt)))
+            Ok((200, encode_statement_json(&stmt)))
         }
         ("POST", ["v1", "transfers"]) => {
             let body_str = std::str::from_utf8(&req.body).map_err(|_| {
@@ -947,7 +853,7 @@ fn route_request(
             match parse_transfer_request_json(body_str, MAX_TRANSFER_BATCH_SIZE)? {
                 ParsedTransferRequest::Batch(inputs) => {
                     let outcomes = bank.submit_transfers(inputs)?;
-                    Ok((200, outcomes_to_json(&outcomes, None)))
+                    Ok((200, encode_outcomes_json(&outcomes, None)))
                 }
                 ParsedTransferRequest::SingleWithFee {
                     principal,
@@ -955,11 +861,11 @@ fn route_request(
                 } => {
                     let (outcomes, fee) =
                         bank.submit_transfer_with_fee(principal, fee_transfer_id)?;
-                    Ok((200, outcomes_to_json(&outcomes, Some(fee))))
+                    Ok((200, encode_outcomes_json(&outcomes, Some(fee))))
                 }
                 ParsedTransferRequest::Single(input) => {
                     let outcomes = bank.submit_transfers(vec![input])?;
-                    Ok((200, outcomes_to_json(&outcomes, None)))
+                    Ok((200, encode_outcomes_json(&outcomes, None)))
                 }
             }
         }
@@ -971,40 +877,39 @@ fn route_request(
                     format!("transfer {id} not found"),
                 )
             })?;
-            Ok((200, transfer_to_json(&tx)))
+            Ok((200, encode_transfer_json(&tx)))
         }
         ("POST", ["v1", "loans", "disburse"]) => {
-            let v = parse_body_json(req)?;
+            let v = parse_body_json(&req.body)?;
+            let d = parse_disburse_loan_json(&v)?;
             let outcome = bank.disburse_loan(
-                v.get_u128("transfer_id")?,
-                v.get_u128("loan_account_id")?,
-                v.get_u128("target_account_id")?,
-                v.get_u128("amount")?,
-                FixedStr::from_str_checked(v.get_opt_str("memo")?.unwrap_or("LOAN DISBURSEMENT"))?,
+                d.transfer_id,
+                d.loan_account_id,
+                d.target_account_id,
+                d.amount,
+                d.memo,
             )?;
-            Ok((200, outcomes_to_json(&[outcome], None)))
+            Ok((200, encode_outcomes_json(&[outcome], None)))
         }
         ("POST", ["v1", "loans", "repay"]) => {
-            let v = parse_body_json(req)?;
+            let v = parse_body_json(&req.body)?;
+            let r = parse_repay_loan_json(&v)?;
             let outcomes = bank.repay_loan(
-                v.get_opt_u128("principal_transfer_id")?.unwrap_or(0),
-                v.get_opt_u128("interest_transfer_id")?.unwrap_or(0),
-                v.get_u128("source_account_id")?,
-                v.get_u128("loan_account_id")?,
-                v.get_opt_u128("principal_amount")?.unwrap_or(0),
-                v.get_opt_u128("interest_amount")?.unwrap_or(0),
-                FixedStr::from_str_checked(v.get_opt_str("memo")?.unwrap_or("LOAN REPAYMENT"))?,
+                r.principal_transfer_id,
+                r.interest_transfer_id,
+                r.source_account_id,
+                r.loan_account_id,
+                r.principal_amount,
+                r.interest_amount,
+                r.memo,
             )?;
-            Ok((200, outcomes_to_json(&outcomes, None)))
+            Ok((200, encode_outcomes_json(&outcomes, None)))
         }
         ("POST", ["v1", "loans", "schedule"]) => {
-            let v = parse_body_json(req)?;
-            let sched = bank.loan_schedule(
-                v.get_u128("principal")?,
-                v.get_u32("annual_rate_ppm")?,
-                v.get_u32("term_months")?,
-            )?;
-            Ok((200, schedule_to_json(&sched)))
+            let v = parse_body_json(&req.body)?;
+            let (principal, annual_rate_ppm, term_months) = parse_loan_schedule_json(&v)?;
+            let sched = bank.loan_schedule(principal, annual_rate_ppm, term_months)?;
+            Ok((200, encode_schedule_json(&sched)))
         }
         ("GET", ["v1", "trial-balance"]) => {
             let tb = bank.trial_balance()?;
@@ -1014,7 +919,7 @@ fn route_request(
             let v = if req.body.is_empty() {
                 JsonValue::Object(Vec::new())
             } else {
-                parse_body_json(req)?
+                parse_body_json(&req.body)?
             };
             let today = timestamp_to_business_day(now_ns());
             let opts = EodOptions {
@@ -1045,7 +950,7 @@ fn route_request(
             let v = if req.body.is_empty() {
                 JsonValue::Object(Vec::new())
             } else {
-                parse_body_json(req)?
+                parse_body_json(&req.body)?
             };
             let retain = v.get_u64_or("retain_recent", 0)? as usize;
             let spilled = bank.spill_cold_storage(retain)?;
@@ -1075,7 +980,7 @@ fn route_request(
             Ok((200, w.into_string()))
         }
         ("POST", ["v1", "admin", "cdc-ack"]) => {
-            let v = parse_body_json(req)?;
+            let v = parse_body_json(&req.body)?;
             let lsn = v.get_u64_or("lsn", 0)?;
             let evicted = bank.ack_cdc_lsn(lsn)?;
             let mut w = JsonWriter::new();
@@ -1086,7 +991,7 @@ fn route_request(
             Ok((200, w.into_string()))
         }
         ("POST", ["v1", "admin", "promote"]) => {
-            let v = parse_body_json(req)?;
+            let v = parse_body_json(&req.body)?;
             let new_term = v.get_u64_or("term", 0)?;
             bank.promote_to_primary(new_term)?;
             let mut w = JsonWriter::new();
@@ -1134,7 +1039,7 @@ fn route_request(
     }
 }
 
-fn parse_path_u128(s: &str) -> BankResult<u128> {
+pub(crate) fn parse_path_u128(s: &str) -> BankResult<u128> {
     s.parse::<u128>().map_err(|_| {
         BankError::new(
             ErrorCode::InvalidInput,
@@ -1143,7 +1048,7 @@ fn parse_path_u128(s: &str) -> BankResult<u128> {
     })
 }
 
-fn parse_query_u64(query: &str, key: &str) -> BankResult<Option<u64>> {
+pub(crate) fn parse_query_u64(query: &str, key: &str) -> BankResult<Option<u64>> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && k == key
@@ -1160,58 +1065,12 @@ fn parse_query_u64(query: &str, key: &str) -> BankResult<Option<u64>> {
     Ok(None)
 }
 
-// ============================================================================
-// JSON Response Formatters
-// ============================================================================
-
 fn error_json(err: &BankError) -> String {
     let mut w = JsonWriter::new();
     w.push_char('{');
     w.kv_u32("error_code", err.code.as_u16() as u32, false);
     w.kv_str("error", &format!("{:?}", err.code), true);
     w.kv_str("message", &err.message, true);
-    w.push_char('}');
-    w.into_string()
-}
-
-fn customer_to_json(c: &Customer) -> String {
-    let mut w = JsonWriter::new();
-    w.push_char('{');
-    w.kv_u128_str("id", c.id, false);
-    w.kv_str("customer_type", c.customer_type.as_str(), true);
-    w.kv_str("kyc_tier", c.kyc_tier.as_str(), true);
-    w.kv_str("status", c.status.as_str(), true);
-    w.kv_str("name", c.name.as_str(), true);
-    w.kv_str("external_ref", c.external_ref.as_str(), true);
-    w.kv_u128_str("daily_debit_limit", c.daily_debit_limit, true);
-    w.kv_u64("created_at_ns", c.created_at_ns, true);
-    w.kv_u64("updated_at_ns", c.updated_at_ns, true);
-    w.push_char('}');
-    w.into_string()
-}
-
-fn product_to_json(p: &Product) -> String {
-    let mut w = JsonWriter::new();
-    w.push_char('{');
-    w.kv_u32("id", p.id, false);
-    w.kv_str("code", p.code.as_str(), true);
-    w.kv_str("name", p.name.as_str(), true);
-    w.kv_str("category", p.category.as_str(), true);
-    w.kv_u32("ledger_id", p.ledger_id, true);
-    w.kv_str("status", p.status.as_str(), true);
-    w.kv_u32("annual_interest_rate_ppm", p.annual_interest_rate_ppm, true);
-    w.kv_str("day_count", p.day_count.as_str(), true);
-    w.kv_u128_str("min_balance_for_interest", p.min_balance_for_interest, true);
-    w.kv_u128_str("monthly_maintenance_fee", p.monthly_maintenance_fee, true);
-    w.kv_u128_str("transfer_fee_flat", p.transfer_fee_flat, true);
-    w.kv_u32("transfer_fee_bps", p.transfer_fee_bps, true);
-    w.kv_u128_str("transfer_fee_min", p.transfer_fee_min, true);
-    w.kv_u128_str("transfer_fee_max", p.transfer_fee_max, true);
-    w.kv_u128_str("default_overdraft_limit", p.default_overdraft_limit, true);
-    w.kv_u128_str("min_balance", p.min_balance, true);
-    w.kv_u128_str("max_single_debit", p.max_single_debit, true);
-    w.kv_u128_str("interest_gl_account_id", p.interest_gl_account_id, true);
-    w.kv_u128_str("fee_income_gl_account_id", p.fee_income_gl_account_id, true);
     w.push_char('}');
     w.into_string()
 }
@@ -1242,112 +1101,6 @@ fn account_to_json(a: &Account) -> BankResult<String> {
     w.kv_str("name", a.name.as_str(), true);
     w.push_char('}');
     Ok(w.into_string())
-}
-
-fn transfer_to_json(t: &Transfer) -> String {
-    let mut w = JsonWriter::new();
-    w.push_char('{');
-    w.kv_u128_str("id", t.id, false);
-    w.kv_u128_str("debit_account_id", t.debit_account_id, true);
-    w.kv_u128_str("credit_account_id", t.credit_account_id, true);
-    w.kv_u32("ledger_id", t.ledger_id, true);
-    w.kv_u128_str("amount", t.amount, true);
-    w.kv_u128_str("pending_id", t.pending_id, true);
-    w.kv_u32("code", t.code as u32, true);
-    w.kv_u32("flags", t.flags.bits(), true);
-    w.kv_str("status", t.status.as_str(), true);
-    w.kv_u64("lsn", t.lsn, true);
-    w.kv_u64("timestamp_ns", t.timestamp_ns, true);
-    w.kv_str("memo", t.memo.as_str(), true);
-    w.push_char('}');
-    w.into_string()
-}
-
-fn outcomes_to_json(outcomes: &[TransferOutcome], fee: Option<u128>) -> String {
-    let mut w = JsonWriter::with_capacity(outcomes.len().saturating_mul(96).saturating_add(64));
-    w.push_char('{');
-    if let Some(f) = fee {
-        w.kv_u128_str("computed_fee", f, false);
-        w.push_key("results", true);
-    } else {
-        w.push_key("results", false);
-    }
-    w.push_char('[');
-    for (i, o) in outcomes.iter().enumerate() {
-        if i > 0 {
-            w.push_char(',');
-        }
-        w.push_char('{');
-        match o {
-            TransferOutcome::Committed {
-                id,
-                lsn,
-                amount,
-                status,
-            } => {
-                w.kv_str("outcome", "COMMITTED", false);
-                w.kv_u128_str("id", *id, true);
-                w.kv_u64("lsn", *lsn, true);
-                w.kv_u128_str("amount", *amount, true);
-                w.kv_str("status", status.as_str(), true);
-            }
-            TransferOutcome::IdempotentExists {
-                id,
-                lsn,
-                amount,
-                status,
-            } => {
-                w.kv_str("outcome", "IDEMPOTENT_EXISTS", false);
-                w.kv_u128_str("id", *id, true);
-                w.kv_u64("lsn", *lsn, true);
-                w.kv_u128_str("amount", *amount, true);
-                w.kv_str("status", status.as_str(), true);
-            }
-            TransferOutcome::Rejected { id, code, message } => {
-                w.kv_str("outcome", "REJECTED", false);
-                w.kv_u128_str("id", *id, true);
-                w.kv_u32("error_code", code.as_u16() as u32, true);
-                w.kv_str("error", &format!("{code:?}"), true);
-                w.kv_str("message", message, true);
-            }
-        }
-        w.push_char('}');
-    }
-    w.push_raw("]}");
-    w.into_string()
-}
-
-fn statement_to_json(s: &AccountStatement) -> String {
-    let mut w = JsonWriter::with_capacity(s.entries.len().saturating_mul(192).saturating_add(256));
-    w.push_char('{');
-    w.kv_u128_str("account_id", s.account_id, false);
-    w.kv_u32("ledger_id", s.ledger_id, true);
-    w.kv_str("currency", s.currency.code_str(), true);
-    w.kv_i128_str("opening_balance", s.opening_balance, true);
-    w.kv_i128_str("closing_balance", s.closing_balance, true);
-    w.kv_u128_str("total_debits", s.total_debits, true);
-    w.kv_u128_str("total_credits", s.total_credits, true);
-    w.kv_str("sha256_digest", &hex_encode(&s.sha256_digest), true);
-    w.push_key("entries", true);
-    w.push_char('[');
-    for (i, e) in s.entries.iter().enumerate() {
-        if i > 0 {
-            w.push_char(',');
-        }
-        w.push_char('{');
-        w.kv_u128_str("transfer_id", e.transfer_id, false);
-        w.kv_u64("lsn", e.lsn, true);
-        w.kv_u64("timestamp_ns", e.timestamp_ns, true);
-        w.kv_str("direction", e.direction.as_str(), true);
-        w.kv_u128_str("counterparty_account_id", e.counterparty_account_id, true);
-        w.kv_u128_str("amount", e.amount, true);
-        w.kv_i128_str("running_balance", e.running_balance, true);
-        w.kv_u32("code", e.code as u32, true);
-        w.kv_str("memo", e.memo.as_str(), true);
-        w.push_char('}');
-    }
-    w.push_raw("]}");
-    w.into_string()
 }
 
 fn trial_balance_to_json(tb: &TrialBalanceReport) -> String {
@@ -1452,33 +1205,6 @@ fn metrics_to_json(m: &EngineMetrics) -> String {
     w.kv_u64("group_commits_merged", m.group_commits_merged, true);
     w.kv_u64("snapshots_created", m.snapshots_created, true);
     w.push_char('}');
-    w.into_string()
-}
-
-fn schedule_to_json(s: &LoanAmortizationSchedule) -> String {
-    let mut w = JsonWriter::new();
-    w.push_char('{');
-    w.kv_u128_str("principal", s.principal, false);
-    w.kv_u32("annual_rate_ppm", s.annual_rate_ppm, true);
-    w.kv_u32("term_months", s.term_months, true);
-    w.kv_u128_str("total_payment", s.total_payment, true);
-    w.kv_u128_str("total_interest", s.total_interest, true);
-    w.push_key("installments", true);
-    w.push_char('[');
-    for (i, row) in s.installments.iter().enumerate() {
-        if i > 0 {
-            w.push_char(',');
-        }
-        w.push_char('{');
-        w.kv_u32("installment_no", row.installment_no, false);
-        w.kv_u128_str("opening_principal", row.opening_principal, true);
-        w.kv_u128_str("payment_amount", row.payment_amount, true);
-        w.kv_u128_str("principal_component", row.principal_component, true);
-        w.kv_u128_str("interest_component", row.interest_component, true);
-        w.kv_u128_str("closing_principal", row.closing_principal, true);
-        w.push_char('}');
-    }
-    w.push_raw("]}");
     w.into_string()
 }
 

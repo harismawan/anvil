@@ -323,8 +323,23 @@ pub trait FastKey: Copy + Eq {
     fn fast_hash(self, k0: u64, k1: u64) -> usize;
 }
 
+/// Derive a deterministic 128-bit namespaced identifier using SHA-256 with `namespace_byte`
+/// fixed in the high byte (`raw[15]`), preserving 120 bits of cryptographic entropy.
+pub(crate) fn derive_namespaced_id(prefix: &[u8], namespace_byte: u8, parts: &[&[u8]]) -> u128 {
+    let mut h = Sha256::new();
+    h.update(prefix);
+    for p in parts {
+        h.update(p);
+    }
+    let digest = h.finalize();
+    let mut raw = [0u8; 16];
+    raw.copy_from_slice(&digest[..16]);
+    raw[15] = namespace_byte;
+    u128::from_le_bytes(raw)
+}
+
 #[inline]
-fn splitmix64(mut x: u64) -> u64 {
+pub const fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

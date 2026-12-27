@@ -10,9 +10,7 @@
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::{crc32c, crc32c_update};
 use crate::storage::codec::{BinReader, BinWriter};
-use crate::storage::wal::fsync_dir;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 
 const TOPO_MAGIC: [u8; 4] = *b"ATOP";
@@ -377,7 +375,6 @@ impl ClusterTopology {
     /// Atomically persist `cluster-topo.bin` using temp-write + `sync_all` + rename + `fsync_dir`.
     pub fn save(&self, dir: &Path) -> BankResult<()> {
         self.validate()?;
-        fs::create_dir_all(dir)?;
         let payload = self.encode();
         let mut hdr = [0u8; 13];
         hdr[0..4].copy_from_slice(&TOPO_MAGIC);
@@ -386,20 +383,7 @@ impl ClusterTopology {
         let crc = crc32c_update(crc32c(&hdr[0..9]), &payload);
         hdr[9..13].copy_from_slice(&crc.to_le_bytes());
 
-        let tmp_path = dir.join("cluster-topo.bin.tmp");
-        let final_path = dir.join(TOPO_FILENAME);
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            f.write_all(&hdr)?;
-            f.write_all(&payload)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp_path, &final_path)?;
-        fsync_dir(dir)?;
+        crate::storage::atomic_write_file(dir, TOPO_FILENAME, &[&hdr, &payload])?;
         Ok(())
     }
 

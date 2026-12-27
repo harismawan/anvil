@@ -5,8 +5,8 @@ use anvil::storage::wal::{GENESIS_HASH, Wal};
 use anvil::{
     AccountFlags, AccountType, BinaryClient, CreateAccountInput, CreateCustomerInput,
     CreateProductInput, Currency, CustomerType, DayCountConvention, EodOptions, FixedStr, KycTier,
-    NetEndpoint, ProductCategory, TransferFlags, TransferInput, build_client_tls_config,
-    hex_encode, transfer_code,
+    NetEndpoint, ProductCategory, TransferFlags, TransferInput, build_optional_private_client_tls,
+    env_non_empty, hex_encode, transfer_code,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -114,47 +114,31 @@ fn main() {
         return;
     }
 
-    let client_id = match (tls_cert.as_deref(), tls_key.as_deref()) {
-        (Some(c), Some(k)) => Some((c, k)),
-        (None, None) => None,
-        _ => die("--tls-cert and --tls-key must be set together"),
-    };
-    if (client_id.is_some() || tls_sni.is_some()) && tls_ca.is_none() {
-        die::<_, ()>("--tls-ca is required when specifying --tls-cert or --tls-server-name");
-    }
+    let tls_cfg = build_optional_private_client_tls(
+        tls_ca.as_deref(),
+        tls_cert.as_deref(),
+        tls_key.as_deref(),
+        tls_sni.as_deref(),
+        "--tls-",
+    )
+    .unwrap_or_else(die);
 
     let endpoint = NetEndpoint::parse(&addr).unwrap_or_else(die);
-    let mut client = if let Some(ca) = tls_ca.as_deref() {
-        let tls_cfg = build_client_tls_config(Some(ca), client_id).unwrap_or_else(die);
-        BinaryClient::connect_tls_endpoint(
-            &endpoint,
-            tls_sni.as_deref(),
-            tls_cfg,
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-            None,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("error: failed to connect via TLS to {endpoint}: {e}");
-            process::exit(1);
-        })
-    } else {
-        BinaryClient::connect_endpoint(
-            &endpoint,
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-            None,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("error: failed to connect to {endpoint}: {e}");
-            process::exit(1);
-        })
-    };
-    if let Ok(tok) = env::var("ANVIL_AUTH_TOKEN")
-        && !tok.is_empty()
-    {
-        client.authenticate(&tok).unwrap_or_else(die);
-    }
+    let auth_token = env_non_empty("ANVIL_AUTH_TOKEN");
+    let mut client = BinaryClient::connect_endpoint_authenticated(
+        &endpoint,
+        tls_cfg.as_ref(),
+        tls_sni.as_deref(),
+        auth_token.as_deref(),
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap_or_else(|e| {
+        let mode = if tls_cfg.is_some() { " via TLS" } else { "" };
+        eprintln!("error: failed to connect{mode} to {endpoint}: {e}");
+        process::exit(1);
+    });
 
     match cmd {
         "ping" => {

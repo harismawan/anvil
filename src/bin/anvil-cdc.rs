@@ -8,8 +8,10 @@
 
 use anvil::signal::{install_shutdown_handlers, is_shutdown_requested};
 use anvil::{
-    AnvilConfig, BinaryClient, CdcSink, CdcWorker, NetEndpoint, PG_SCHEMA_SQL, PgConfig,
-    PostgresSink, build_client_tls_config, read_secret_file, reconcile_anvil_with_postgres,
+    CdcSink, CdcWorker, NetEndpoint, PG_SCHEMA_SQL, PgConfig, PostgresSink,
+    build_optional_private_client_tls, discover_reconcile_primary, env_non_empty,
+    load_cli_or_env_config, read_secret_file, reconcile_anvil_with_postgres, resolve_pg_config,
+    resolve_secret_chain,
 };
 use std::env;
 use std::path::PathBuf;
@@ -59,59 +61,28 @@ fn main() {
         println!("{PG_SCHEMA_SQL}");
         return;
     }
-    let env_config = env::var("ANVIL_CONFIG").ok().filter(|s| !s.is_empty());
+    let env_config = env_non_empty("ANVIL_CONFIG");
     if (args.is_empty() && env_config.is_none()) || args.iter().any(|a| a == "-h" || a == "--help")
     {
         print_help();
         return;
     }
 
-    // Pre-scan `--config <PATH>` (or fallback `ANVIL_CONFIG`) so CLI flags always override config.
-    // Skips values of other value-taking flags and rejects duplicate `--config`.
-    let mut config_path: Option<PathBuf> = None;
-    {
-        let mut idx = 0;
-        while idx < args.len() {
-            match args[idx].as_str() {
-                "--config" => {
-                    if config_path.is_some() {
-                        die::<_, ()>("--config may only be specified once");
-                    }
-                    idx += 1;
-                    let p = args
-                        .get(idx)
-                        .cloned()
-                        .unwrap_or_else(|| die("--config requires a file path"));
-                    config_path = Some(PathBuf::from(p));
-                    idx += 1;
-                }
-                "--anvil-addr"
-                | "--anvil-tls-ca"
-                | "--anvil-tls-cert"
-                | "--anvil-tls-key"
-                | "--anvil-tls-server-name"
-                | "--pg-dsn"
-                | "--pg-dsn-file"
-                | "--shard-id"
-                | "--consumer-id"
-                | "--batch-frames" => {
-                    idx += 2;
-                }
-                _ => {
-                    idx += 1;
-                }
-            }
-        }
-    }
-    let config_path = config_path.or_else(|| env_config.map(PathBuf::from));
-    let c_cfg = match config_path.as_deref() {
-        Some(path) => {
-            AnvilConfig::load_file(path)
-                .unwrap_or_else(|e| die(format!("failed to load config '{}': {e}", path.display())))
-                .cdc
-        }
-        None => Default::default(),
-    };
+    const VALUE_FLAGS: &[&str] = &[
+        "--anvil-addr",
+        "--anvil-tls-ca",
+        "--anvil-tls-cert",
+        "--anvil-tls-key",
+        "--anvil-tls-server-name",
+        "--pg-dsn",
+        "--pg-dsn-file",
+        "--shard-id",
+        "--consumer-id",
+        "--batch-frames",
+    ];
+    let c_cfg = load_cli_or_env_config(&args, VALUE_FLAGS)
+        .unwrap_or_else(die)
+        .cdc;
 
     let mut anvil_addrs: Vec<String> = c_cfg
         .anvil_addrs
@@ -243,28 +214,15 @@ fn main() {
         }
     }
 
-    if (anvil_tls_cert.is_some() || anvil_tls_key.is_some() || anvil_tls_server_name.is_some())
-        && anvil_tls_ca.is_none()
-    {
-        die::<_, ()>(
-            "--anvil-tls-ca is required when using --anvil-tls-cert, --anvil-tls-key, or --anvil-tls-server-name",
-        );
-    }
-    if let Some(ref sni) = anvil_tls_server_name
-        && let Err(e) = anvil::tls::parse_server_name(sni)
-    {
-        die::<_, ()>(format!("invalid --anvil-tls-server-name '{sni}': {e}"));
-    }
-    let anvil_client_id = match (anvil_tls_cert.as_deref(), anvil_tls_key.as_deref()) {
-        (Some(c), Some(k)) => Some((c, k)),
-        (None, None) => None,
-        _ => die("--anvil-tls-cert and --anvil-tls-key must be provided together"),
-    };
-    let anvil_tls = anvil_tls_ca
-        .as_ref()
-        .map(|ca| build_client_tls_config(Some(ca.as_path()), anvil_client_id).unwrap_or_else(die));
+    let anvil_tls = build_optional_private_client_tls(
+        anvil_tls_ca.as_deref(),
+        anvil_tls_cert.as_deref(),
+        anvil_tls_key.as_deref(),
+        anvil_tls_server_name.as_deref(),
+        "--anvil-tls-",
+    )
+    .unwrap_or_else(die);
 
-    let env_non_empty = |k: &str| env::var(k).ok().filter(|s| !s.is_empty());
     let mut anvil_endpoints: Vec<NetEndpoint> = Vec::new();
     for addr in &anvil_addrs {
         anvil_endpoints.push(NetEndpoint::parse(addr.trim()).unwrap_or_else(die));
@@ -272,52 +230,43 @@ fn main() {
     if anvil_endpoints.is_empty() {
         die::<_, ()>("--anvil-addr must specify at least one valid HOST:PORT endpoint");
     }
-    let dsn = pg_dsn
-        .or_else(|| env_non_empty("ANVIL_PG_DSN"))
-        .or_else(|| {
-            c_cfg
-                .postgres
-                .dsn_file
-                .as_deref()
-                .map(|p| read_secret_file(p).unwrap_or_else(die))
-        })
+    let pg_cfg = resolve_pg_config(pg_dsn, c_cfg.postgres.dsn_file.as_deref())
+        .unwrap_or_else(die)
         .unwrap_or_else(|| {
             die("PostgreSQL DSN required via ANVIL_PG_DSN, --pg-dsn-file, [cdc.postgres].dsn_file, or --pg-dsn")
         });
-    let pg_cfg = PgConfig::parse_dsn(&dsn).unwrap_or_else(die);
-    // Strict `Env > Config` token precedence: evaluate the full environment-variable
-    // chain first, and fall back to `[cdc.auth].*_file` ONLY if no env var is set.
-    // Reconcile calls `Metrics` + `TrialBalance` (Client/Admin scope), while CDC streaming
-    // calls `FetchWalFrames` + `AckCdcLsn` (Replication/Admin scope) (N-P1-06).
+    // Strict `Env > Config` token precedence (N-P1-06 scope ordering):
+    // Reconcile uses Client/Admin scope; CDC streaming uses Replication/Admin scope.
     let auth_token = if reconcile_once {
-        env_non_empty("ANVIL_AUTH_TOKEN")
-            .or_else(|| env_non_empty("ANVIL_ADMIN_TOKEN"))
-            .or_else(|| env_non_empty("ANVIL_API_TOKEN"))
-            .or_else(|| env_non_empty("ANVIL_REPLICATION_TOKEN"))
-            .or_else(|| {
-                c_cfg
-                    .auth
-                    .auth_token_file
-                    .as_deref()
-                    .or(c_cfg.auth.admin_token_file.as_deref())
-                    .or(c_cfg.auth.api_token_file.as_deref())
-                    .or(c_cfg.auth.replication_token_file.as_deref())
-                    .map(|p| read_secret_file(p).unwrap_or_else(die))
-            })
+        resolve_secret_chain(
+            &[
+                "ANVIL_AUTH_TOKEN",
+                "ANVIL_ADMIN_TOKEN",
+                "ANVIL_API_TOKEN",
+                "ANVIL_REPLICATION_TOKEN",
+            ],
+            &[
+                c_cfg.auth.auth_token_file.as_deref(),
+                c_cfg.auth.admin_token_file.as_deref(),
+                c_cfg.auth.api_token_file.as_deref(),
+                c_cfg.auth.replication_token_file.as_deref(),
+            ],
+        )
     } else {
-        env_non_empty("ANVIL_REPLICATION_TOKEN")
-            .or_else(|| env_non_empty("ANVIL_AUTH_TOKEN"))
-            .or_else(|| env_non_empty("ANVIL_ADMIN_TOKEN"))
-            .or_else(|| {
-                c_cfg
-                    .auth
-                    .replication_token_file
-                    .as_deref()
-                    .or(c_cfg.auth.auth_token_file.as_deref())
-                    .or(c_cfg.auth.admin_token_file.as_deref())
-                    .map(|p| read_secret_file(p).unwrap_or_else(die))
-            })
-    };
+        resolve_secret_chain(
+            &[
+                "ANVIL_REPLICATION_TOKEN",
+                "ANVIL_AUTH_TOKEN",
+                "ANVIL_ADMIN_TOKEN",
+            ],
+            &[
+                c_cfg.auth.replication_token_file.as_deref(),
+                c_cfg.auth.auth_token_file.as_deref(),
+                c_cfg.auth.admin_token_file.as_deref(),
+            ],
+        )
+    }
+    .unwrap_or_else(die);
 
     install_shutdown_handlers();
 
@@ -445,79 +394,6 @@ fn connect_pg_with_retry(
             "failed to connect to PostgreSQL",
         )
     }))
-}
-
-fn discover_reconcile_primary(
-    endpoints: &[NetEndpoint],
-    tls: Option<&Arc<rustls::ClientConfig>>,
-    server_name: Option<&str>,
-    auth_token: Option<&str>,
-) -> anvil::BankResult<BinaryClient> {
-    let mut best: Option<(u64, u64, BinaryClient)> = None;
-    let mut last_err = None;
-
-    for ep in endpoints {
-        let conn = match tls {
-            Some(tls_cfg) => BinaryClient::connect_tls_endpoint(
-                ep,
-                server_name,
-                Arc::clone(tls_cfg),
-                Duration::from_secs(5),
-                Duration::from_secs(30),
-                None,
-            ),
-            None => BinaryClient::connect_endpoint(
-                ep,
-                Duration::from_secs(5),
-                Duration::from_secs(30),
-                None,
-            ),
-        };
-        let mut client = match conn {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = Some(e);
-                continue;
-            }
-        };
-        if let Some(tok) = auth_token
-            && let Err(e) = client.authenticate(tok)
-        {
-            last_err = Some(e);
-            continue;
-        }
-        match client.metrics() {
-            Ok(m) if m.role_is_primary && !m.wal_poisoned => {
-                let rank = (m.term, m.last_lsn);
-                let better = best
-                    .as_ref()
-                    .map(|(bt, bl, _)| rank > (*bt, *bl))
-                    .unwrap_or(true);
-                if better {
-                    best = Some((m.term, m.last_lsn, client));
-                }
-            }
-            Ok(m) => {
-                last_err = Some(anvil::BankError::new(
-                    anvil::ErrorCode::NotLeader,
-                    format!(
-                        "endpoint {ep} is not a healthy Primary (role_is_primary={}, wal_poisoned={})",
-                        m.role_is_primary, m.wal_poisoned
-                    ),
-                ));
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    best.map(|(_, _, c)| c).ok_or_else(|| {
-        last_err.unwrap_or_else(|| {
-            anvil::BankError::new(
-                anvil::ErrorCode::ShardUnavailable,
-                "no healthy Primary found among configured --anvil-addr endpoints",
-            )
-        })
-    })
 }
 
 fn die<T: std::fmt::Display, R>(msg: T) -> R {

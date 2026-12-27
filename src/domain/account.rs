@@ -472,6 +472,80 @@ impl CreateAccountInput {
         Ok(())
     }
 
+    /// Enforce R3-P0-01 client-origin guardrails preventing unprivileged money minting
+    /// via unconstrained account types, system flags, transit GL ranges, or ad-hoc overdrafts.
+    pub fn validate_client_origin(&self) -> BankResult<()> {
+        if self.flags.has_system_reserved() {
+            return Err(BankError::new(
+                ErrorCode::Forbidden,
+                "client account creation cannot set IS_SYSTEM_GL, SYSTEM_TRANSIT, or MIGRATED flags",
+            ));
+        }
+        if crate::cluster::shard::is_transit_gl_account(self.id) {
+            return Err(BankError::new(
+                ErrorCode::ReservedSystemAccount,
+                "account id lies in reserved Inter-Shard TRANSIT_GL range",
+            ));
+        }
+        if self.account_type != AccountType::Liability
+            || !self
+                .flags
+                .contains(AccountFlags::DEBITS_MUST_NOT_EXCEED_CREDITS)
+        {
+            return Err(BankError::new(
+                ErrorCode::Forbidden,
+                "client account creation requires AccountType::Liability with DEBITS_MUST_NOT_EXCEED_CREDITS",
+            ));
+        }
+        if self.product_id == 0 && self.overdraft_limit.unwrap_or(0) > 0 {
+            return Err(BankError::new(
+                ErrorCode::Forbidden,
+                "client account creation without a product cannot grant overdraft_limit",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforce R3-P0-01 client-origin product guardrails: deposit products only,
+    /// and clients may only tighten (never weaken) product limits.
+    pub fn validate_client_origin_against_product(
+        &self,
+        prod: &crate::domain::product::Product,
+    ) -> BankResult<()> {
+        if !prod.category.is_deposit_product() {
+            return Err(BankError::new(
+                ErrorCode::Forbidden,
+                "client account creation only permits deposit products",
+            ));
+        }
+        if self
+            .overdraft_limit
+            .is_some_and(|v| v > prod.default_overdraft_limit)
+        {
+            return Err(BankError::new(
+                ErrorCode::Forbidden,
+                "client cannot exceed product default_overdraft_limit",
+            ));
+        }
+        if self.min_balance.is_some_and(|v| v < prod.min_balance) {
+            return Err(BankError::new(
+                ErrorCode::Forbidden,
+                "client cannot lower product min_balance",
+            ));
+        }
+        if prod.max_single_debit > 0
+            && self
+                .max_single_debit
+                .is_some_and(|v| v == 0 || v > prod.max_single_debit)
+        {
+            return Err(BankError::new(
+                ErrorCode::Forbidden,
+                "client cannot weaken product max_single_debit",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn matches_existing(&self, existing: &Account) -> bool {
         self.id == existing.id
             && self.customer_id == existing.customer_id

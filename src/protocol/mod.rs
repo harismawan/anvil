@@ -12,10 +12,11 @@ use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::ct_eq_token;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Role-Based Access Control (RBAC) token policy shared across HTTP and Binary servers.
@@ -191,17 +192,22 @@ impl NetStream {
     }
 }
 
-fn apply_read_timeout_for_step(
+fn apply_step_timeout(
     sock: &TcpStream,
     base: Option<Duration>,
     deadline: Option<Instant>,
+    is_read: bool,
 ) -> io::Result<()> {
     if let Some(dl) = deadline {
         let now = Instant::now();
         if now >= dl {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "stream read wall-clock deadline exceeded",
+                if is_read {
+                    "stream read wall-clock deadline exceeded"
+                } else {
+                    "stream write wall-clock deadline exceeded"
+                },
             ));
         }
         let rem = dl - now;
@@ -210,31 +216,11 @@ fn apply_read_timeout_for_step(
             None => rem,
         }
         .max(Duration::from_millis(1));
-        let _ = sock.set_read_timeout(Some(eff));
-    }
-    Ok(())
-}
-
-fn apply_write_timeout_for_step(
-    sock: &TcpStream,
-    base: Option<Duration>,
-    deadline: Option<Instant>,
-) -> io::Result<()> {
-    if let Some(dl) = deadline {
-        let now = Instant::now();
-        if now >= dl {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "stream write wall-clock deadline exceeded",
-            ));
+        if is_read {
+            let _ = sock.set_read_timeout(Some(eff));
+        } else {
+            let _ = sock.set_write_timeout(Some(eff));
         }
-        let rem = dl - now;
-        let eff = match base {
-            Some(b) => rem.min(b),
-            None => rem,
-        }
-        .max(Duration::from_millis(1));
-        let _ = sock.set_write_timeout(Some(eff));
     }
     Ok(())
 }
@@ -246,7 +232,7 @@ fn write_tls_all<D>(
     write_deadline: Option<Instant>,
 ) -> io::Result<()> {
     while conn.wants_write() {
-        apply_write_timeout_for_step(sock, base_write, write_deadline)?;
+        apply_step_timeout(sock, base_write, write_deadline, false)?;
         match conn.write_tls(sock) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -260,6 +246,32 @@ fn write_tls_all<D>(
         }
     }
     Ok(())
+}
+
+fn write_tls_stream<D>(
+    conn: &mut rustls::ConnectionCommon<D>,
+    sock: &mut TcpStream,
+    base_write: Option<Duration>,
+    write_deadline: Option<Instant>,
+    buf: &[u8],
+) -> io::Result<usize> {
+    if conn.wants_write() {
+        write_tls_all(conn, sock, base_write, write_deadline)?;
+    }
+    let n = conn.writer().write(buf)?;
+    write_tls_all(conn, sock, base_write, write_deadline)?;
+    Ok(n)
+}
+
+fn flush_tls_stream<D>(
+    conn: &mut rustls::ConnectionCommon<D>,
+    sock: &mut TcpStream,
+    base_write: Option<Duration>,
+    write_deadline: Option<Instant>,
+) -> io::Result<()> {
+    conn.writer().flush()?;
+    write_tls_all(conn, sock, base_write, write_deadline)?;
+    sock.flush()
 }
 
 fn read_tls_step_with_deadline<D>(
@@ -284,7 +296,7 @@ fn read_tls_step_with_deadline<D>(
             let _ = sock.set_write_timeout(base_write);
             res?;
         }
-        apply_read_timeout_for_step(sock, base_read, deadline)?;
+        apply_step_timeout(sock, base_read, deadline, true)?;
         match conn.read_tls(sock) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -408,7 +420,7 @@ impl Read for NetStream {
         let deadline = self.read_deadline;
         match &mut self.inner {
             NetStreamInner::Plain(s) => {
-                apply_read_timeout_for_step(s, base_read, deadline)?;
+                apply_step_timeout(s, base_read, deadline, true)?;
                 s.read(buf)
             }
             NetStreamInner::TlsServer { conn, sock } => {
@@ -427,24 +439,14 @@ impl Write for NetStream {
         let write_deadline = self.write_deadline;
         match &mut self.inner {
             NetStreamInner::Plain(s) => {
-                apply_write_timeout_for_step(s, base_write, write_deadline)?;
+                apply_step_timeout(s, base_write, write_deadline, false)?;
                 s.write(buf)
             }
             NetStreamInner::TlsServer { conn, sock } => {
-                if conn.wants_write() {
-                    write_tls_all(conn, sock, base_write, write_deadline)?;
-                }
-                let n = conn.writer().write(buf)?;
-                write_tls_all(conn, sock, base_write, write_deadline)?;
-                Ok(n)
+                write_tls_stream(conn, sock, base_write, write_deadline, buf)
             }
             NetStreamInner::TlsClient { conn, sock } => {
-                if conn.wants_write() {
-                    write_tls_all(conn, sock, base_write, write_deadline)?;
-                }
-                let n = conn.writer().write(buf)?;
-                write_tls_all(conn, sock, base_write, write_deadline)?;
-                Ok(n)
+                write_tls_stream(conn, sock, base_write, write_deadline, buf)
             }
         }
     }
@@ -454,18 +456,14 @@ impl Write for NetStream {
         let write_deadline = self.write_deadline;
         match &mut self.inner {
             NetStreamInner::Plain(s) => {
-                apply_write_timeout_for_step(s, base_write, write_deadline)?;
+                apply_step_timeout(s, base_write, write_deadline, false)?;
                 s.flush()
             }
             NetStreamInner::TlsServer { conn, sock } => {
-                conn.writer().flush()?;
-                write_tls_all(conn, sock, base_write, write_deadline)?;
-                sock.flush()
+                flush_tls_stream(conn, sock, base_write, write_deadline)
             }
             NetStreamInner::TlsClient { conn, sock } => {
-                conn.writer().flush()?;
-                write_tls_all(conn, sock, base_write, write_deadline)?;
-                sock.flush()
+                flush_tls_stream(conn, sock, base_write, write_deadline)
             }
         }
     }
@@ -759,6 +757,22 @@ impl NetEndpoint {
         }
         Ok(addrs)
     }
+    /// Parse a `+`-delimited HA replica group (`HOST:PORT[+FOLLOWER:PORT,...]`),
+    /// rejecting empty segments and validating every endpoint.
+    pub fn parse_ha_group(raw: &str) -> BankResult<Vec<Self>> {
+        let mut out = Vec::new();
+        for tok in raw.split('+') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("empty replica endpoint in HA group '{raw}'"),
+                ));
+            }
+            out.push(Self::parse(trimmed)?);
+        }
+        Ok(out)
+    }
 }
 
 impl fmt::Display for NetEndpoint {
@@ -927,6 +941,132 @@ pub(crate) fn complete_server_tls_handshake(
         read_deadline: None,
         write_deadline: None,
     })
+}
+
+/// Wrap an accepted `TcpStream` in TLS 1.3 (under a 10s handshake deadline) or plain TCP.
+pub(crate) fn accept_server_stream(
+    stream: TcpStream,
+    tls: Option<&Arc<rustls::ServerConfig>>,
+    stop: &AtomicBool,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> io::Result<NetStream> {
+    match tls {
+        Some(tls_cfg) => complete_server_tls_handshake(
+            stream,
+            Arc::clone(tls_cfg),
+            stop,
+            Duration::from_secs(10),
+            read_timeout,
+            write_timeout,
+        ),
+        None => {
+            let _ = stream.set_read_timeout(Some(read_timeout));
+            let _ = stream.set_write_timeout(Some(write_timeout));
+            Ok(NetStream::plain(stream))
+        }
+    }
+}
+
+pub(crate) fn bind_nonblocking_listener(
+    bind_addr: impl ToSocketAddrs,
+) -> BankResult<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind(bind_addr)?;
+    listener.set_nonblocking(true)?;
+    let local_addr = listener.local_addr()?;
+    Ok((listener, local_addr))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_listener_accept_loop<F>(
+    listener: TcpListener,
+    accept_thread_name: &str,
+    conn_thread_name: &'static str,
+    stop: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
+    max_connections: usize,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    on_conn: F,
+) -> BankResult<JoinHandle<()>>
+where
+    F: Fn(TcpStream) + Send + Sync + 'static,
+{
+    let on_conn = Arc::new(on_conn);
+    let handle = thread::Builder::new()
+        .name(accept_thread_name.to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let Some(guard) =
+                            ConnectionGuard::try_acquire(&active_conns, max_connections)
+                        else {
+                            drop(stream);
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(read_timeout));
+                        let _ = stream.set_write_timeout(Some(write_timeout));
+                        let handler = Arc::clone(&on_conn);
+                        let _ = thread::Builder::new()
+                            .name(conn_thread_name.to_string())
+                            .spawn(move || {
+                                let _guard = guard;
+                                handler(stream);
+                            });
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        })?;
+    Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_tcp_accept_loop<F>(
+    bind_addr: impl ToSocketAddrs,
+    accept_thread_name: &str,
+    conn_thread_name: &'static str,
+    stop: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
+    max_connections: usize,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    on_conn: F,
+) -> BankResult<(SocketAddr, JoinHandle<()>)>
+where
+    F: Fn(TcpStream) + Send + Sync + 'static,
+{
+    let (listener, local_addr) = bind_nonblocking_listener(bind_addr)?;
+    let handle = spawn_listener_accept_loop(
+        listener,
+        accept_thread_name,
+        conn_thread_name,
+        stop,
+        active_conns,
+        max_connections,
+        read_timeout,
+        write_timeout,
+        on_conn,
+    )?;
+    Ok((local_addr, handle))
+}
+
+pub(crate) fn drain_active_connections(active_conns: &AtomicUsize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while active_conns.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Drive a client-side `rustls` TLS 1.3 handshake to completion under a strict

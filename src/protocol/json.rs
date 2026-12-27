@@ -1,9 +1,18 @@
 //! Zero-dependency strict RFC 8259 JSON parser & serializer with exact 128-bit
 //! integer preservation (never converts monetary amounts through `f64`).
 
-use crate::domain::transfer::{TransferFlags, TransferInput, transfer_code};
+use crate::domain::account::AccountFlags;
+use crate::domain::customer::{
+    CreateCustomerInput, Customer, CustomerStatus, CustomerType, KycTier,
+};
+use crate::domain::interest::LoanAmortizationSchedule;
+use crate::domain::product::{CreateProductInput, DayCountConvention, Product, ProductCategory};
+use crate::domain::statement::AccountStatement;
+use crate::domain::transfer::{Transfer, TransferFlags, TransferInput, transfer_code};
+use crate::engine::TransferOutcome;
 use crate::error::{BankError, BankResult, ErrorCode};
-use crate::types::FixedStr;
+use crate::hash::hex_encode;
+use crate::types::{Currency, FixedStr};
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -178,25 +187,7 @@ fn parse_u128_value(key: &str, val: &JsonValue) -> BankResult<u128> {
             ));
         }
     };
-    // Strictly ASCII digits only (rejects `+100`, `-1`, decimals, whitespace, N-06)
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(BankError::new(
-            ErrorCode::InvalidInput,
-            format!("field '{key}' must be an exact non-negative integer, got '{raw}'"),
-        ));
-    }
-    if raw.len() > 1 && raw.starts_with('0') {
-        return Err(BankError::new(
-            ErrorCode::InvalidInput,
-            format!("field '{key}' must not have leading zeros, got '{raw}'"),
-        ));
-    }
-    raw.parse::<u128>().map_err(|_| {
-        BankError::new(
-            ErrorCode::InvalidInput,
-            format!("field '{key}' is not a valid u128: '{raw}'"),
-        )
-    })
+    JsonParser::parse_u128_ascii_str(key, raw)
 }
 
 /// Zero-AST parsed `POST /v1/transfers` request shape.
@@ -320,15 +311,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_literal(&mut self, lit: &[u8], out: JsonValue) -> BankResult<JsonValue> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(out)
-        } else {
-            Err(BankError::new(
-                ErrorCode::InvalidInput,
-                format!("invalid JSON literal at offset {}", self.pos),
-            ))
-        }
+        self.consume_literal(lit).map(|()| out)
     }
 
     fn read_hex_u16(&mut self) -> BankResult<u16> {
@@ -463,62 +446,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_number(&mut self) -> BankResult<JsonValue> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        // RFC 8259 strict integer part: either single '0' OR [1-9][0-9]* (no leading zeros, N-06)
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(BankError::new(
-                        ErrorCode::InvalidInput,
-                        "leading zeros are forbidden in JSON numbers",
-                    ));
-                }
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => {
-                return Err(BankError::new(
-                    ErrorCode::InvalidInput,
-                    "invalid JSON number",
-                ));
-            }
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let frac_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == frac_start {
-                return Err(BankError::new(
-                    ErrorCode::InvalidInput,
-                    "invalid decimal fraction in JSON number",
-                ));
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let exp_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == exp_start {
-                return Err(BankError::new(
-                    ErrorCode::InvalidInput,
-                    "invalid exponent in JSON number",
-                ));
-            }
-        }
+        self.skip_number()?;
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .unwrap()
             .to_string();
@@ -1531,6 +1459,367 @@ impl Default for JsonWriter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub(crate) struct UpdateCustomerRequest {
+    pub status: Option<CustomerStatus>,
+    pub kyc_tier: Option<KycTier>,
+    pub daily_debit_limit: Option<u128>,
+}
+
+pub(crate) struct UpdateAccountRequest {
+    pub flags: Option<AccountFlags>,
+    pub overdraft_limit: Option<u128>,
+    pub min_balance: Option<u128>,
+    pub max_single_debit: Option<u128>,
+}
+
+pub(crate) struct DisburseLoanRequest {
+    pub transfer_id: u128,
+    pub loan_account_id: u128,
+    pub target_account_id: u128,
+    pub amount: u128,
+    pub memo: FixedStr<64>,
+}
+
+pub(crate) struct RepayLoanRequest {
+    pub principal_transfer_id: u128,
+    pub interest_transfer_id: u128,
+    pub source_account_id: u128,
+    pub loan_account_id: u128,
+    pub principal_amount: u128,
+    pub interest_amount: u128,
+    pub memo: FixedStr<64>,
+}
+
+pub(crate) fn parse_ledger_input_json(v: &JsonValue) -> BankResult<(u32, Currency)> {
+    let ledger_id = v.get_u32("ledger_id")?;
+    let code = v.get_str("currency")?;
+    let currency = if let Some(num) = v.get_opt_u128("numeric")? {
+        let num_u16 = u16::try_from(num).map_err(|_| {
+            BankError::new(
+                ErrorCode::InvalidInput,
+                "currency numeric code overflows u16",
+            )
+        })?;
+        let dec = v.get_u8_or("decimals", 2)?;
+        Currency::new(code, num_u16, dec)?
+    } else {
+        Currency::from_code(code)?
+    };
+    Ok((ledger_id, currency))
+}
+
+pub(crate) fn parse_create_customer_json(
+    v: &JsonValue,
+    default_kyc: &str,
+) -> BankResult<CreateCustomerInput> {
+    Ok(CreateCustomerInput {
+        id: v.get_u128("id")?,
+        customer_type: CustomerType::from_str(
+            v.get_opt_str("customer_type")?.unwrap_or("INDIVIDUAL"),
+        )?,
+        kyc_tier: KycTier::from_str(v.get_opt_str("kyc_tier")?.unwrap_or(default_kyc))?,
+        name: FixedStr::from_str_checked(v.get_str("name")?)?,
+        external_ref: FixedStr::from_str_checked(v.get_opt_str("external_ref")?.unwrap_or(""))?,
+        daily_debit_limit: v.get_opt_u128("daily_debit_limit")?.unwrap_or(0),
+    })
+}
+
+pub(crate) fn parse_update_customer_json(v: &JsonValue) -> BankResult<UpdateCustomerRequest> {
+    let status = match v.get_opt_str("status")? {
+        Some(s) => Some(CustomerStatus::from_str(s)?),
+        None => None,
+    };
+    let kyc_tier = match v.get_opt_str("kyc_tier")? {
+        Some(s) => Some(KycTier::from_str(s)?),
+        None => None,
+    };
+    Ok(UpdateCustomerRequest {
+        status,
+        kyc_tier,
+        daily_debit_limit: v.get_opt_u128("daily_debit_limit")?,
+    })
+}
+
+pub(crate) fn parse_create_product_json(v: &JsonValue) -> BankResult<CreateProductInput> {
+    Ok(CreateProductInput {
+        id: v.get_u32("id")?,
+        code: FixedStr::from_str_checked(v.get_str("code")?)?,
+        name: FixedStr::from_str_checked(v.get_str("name")?)?,
+        category: ProductCategory::from_str(v.get_str("category")?)?,
+        ledger_id: v.get_u32("ledger_id")?,
+        annual_interest_rate_ppm: v.get_u32_or("annual_interest_rate_ppm", 0)?,
+        day_count: DayCountConvention::from_str(v.get_opt_str("day_count")?.unwrap_or("ACT_365"))?,
+        min_balance_for_interest: v.get_opt_u128("min_balance_for_interest")?.unwrap_or(0),
+        monthly_maintenance_fee: v.get_opt_u128("monthly_maintenance_fee")?.unwrap_or(0),
+        transfer_fee_flat: v.get_opt_u128("transfer_fee_flat")?.unwrap_or(0),
+        transfer_fee_bps: v.get_u32_or("transfer_fee_bps", 0)?,
+        transfer_fee_min: v.get_opt_u128("transfer_fee_min")?.unwrap_or(0),
+        transfer_fee_max: v.get_opt_u128("transfer_fee_max")?.unwrap_or(0),
+        default_overdraft_limit: v.get_opt_u128("default_overdraft_limit")?.unwrap_or(0),
+        min_balance: v.get_opt_u128("min_balance")?.unwrap_or(0),
+        max_single_debit: v.get_opt_u128("max_single_debit")?.unwrap_or(0),
+        interest_gl_account_id: v.get_opt_u128("interest_gl_account_id")?.unwrap_or(0),
+        fee_income_gl_account_id: v.get_opt_u128("fee_income_gl_account_id")?.unwrap_or(0),
+    })
+}
+
+pub(crate) fn parse_account_flags_opt(v: &JsonValue) -> BankResult<Option<AccountFlags>> {
+    match v.get_opt_u128("flags")? {
+        Some(bits) => {
+            let b32 = u32::try_from(bits).map_err(|_| {
+                BankError::new(ErrorCode::InvalidInput, "account flags overflow u32")
+            })?;
+            Ok(Some(AccountFlags::from_bits(b32)))
+        }
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn parse_update_account_json(v: &JsonValue) -> BankResult<UpdateAccountRequest> {
+    Ok(UpdateAccountRequest {
+        flags: parse_account_flags_opt(v)?,
+        overdraft_limit: v.get_opt_u128("overdraft_limit")?,
+        min_balance: v.get_opt_u128("min_balance")?,
+        max_single_debit: v.get_opt_u128("max_single_debit")?,
+    })
+}
+
+pub(crate) fn parse_disburse_loan_json(v: &JsonValue) -> BankResult<DisburseLoanRequest> {
+    Ok(DisburseLoanRequest {
+        transfer_id: v.get_u128("transfer_id")?,
+        loan_account_id: v.get_u128("loan_account_id")?,
+        target_account_id: v.get_u128("target_account_id")?,
+        amount: v.get_u128("amount")?,
+        memo: FixedStr::from_str_checked(v.get_opt_str("memo")?.unwrap_or("LOAN DISBURSEMENT"))?,
+    })
+}
+
+pub(crate) fn parse_repay_loan_json(v: &JsonValue) -> BankResult<RepayLoanRequest> {
+    Ok(RepayLoanRequest {
+        principal_transfer_id: v.get_opt_u128("principal_transfer_id")?.unwrap_or(0),
+        interest_transfer_id: v.get_opt_u128("interest_transfer_id")?.unwrap_or(0),
+        source_account_id: v.get_u128("source_account_id")?,
+        loan_account_id: v.get_u128("loan_account_id")?,
+        principal_amount: v.get_opt_u128("principal_amount")?.unwrap_or(0),
+        interest_amount: v.get_opt_u128("interest_amount")?.unwrap_or(0),
+        memo: FixedStr::from_str_checked(v.get_opt_str("memo")?.unwrap_or("LOAN REPAYMENT"))?,
+    })
+}
+
+pub(crate) fn parse_loan_schedule_json(v: &JsonValue) -> BankResult<(u128, u32, u32)> {
+    Ok((
+        v.get_u128("principal")?,
+        v.get_u32("annual_rate_ppm")?,
+        v.get_u32("term_months")?,
+    ))
+}
+
+pub(crate) fn encode_ledgers_list_json(ledgers: &[(u32, Currency)]) -> String {
+    let mut w = JsonWriter::new();
+    w.push_raw("{\"ledgers\":[");
+    for (i, (id, c)) in ledgers.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('{');
+        w.kv_u32("ledger_id", *id, false);
+        w.kv_str("currency", c.code_str(), true);
+        w.kv_u32("numeric", c.numeric as u32, true);
+        w.kv_u32("decimals", c.decimals as u32, true);
+        w.push_char('}');
+    }
+    w.push_raw("]}");
+    w.into_string()
+}
+
+pub(crate) fn encode_customer_json(c: &Customer) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_u128_str("id", c.id, false);
+    w.kv_str("customer_type", c.customer_type.as_str(), true);
+    w.kv_str("kyc_tier", c.kyc_tier.as_str(), true);
+    w.kv_str("status", c.status.as_str(), true);
+    w.kv_str("name", c.name.as_str(), true);
+    w.kv_str("external_ref", c.external_ref.as_str(), true);
+    w.kv_u128_str("daily_debit_limit", c.daily_debit_limit, true);
+    w.kv_u64("created_at_ns", c.created_at_ns, true);
+    w.kv_u64("updated_at_ns", c.updated_at_ns, true);
+    w.push_char('}');
+    w.into_string()
+}
+
+pub(crate) fn encode_product_json(p: &Product) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_u32("id", p.id, false);
+    w.kv_str("code", p.code.as_str(), true);
+    w.kv_str("name", p.name.as_str(), true);
+    w.kv_str("category", p.category.as_str(), true);
+    w.kv_u32("ledger_id", p.ledger_id, true);
+    w.kv_str("status", p.status.as_str(), true);
+    w.kv_u32("annual_interest_rate_ppm", p.annual_interest_rate_ppm, true);
+    w.kv_str("day_count", p.day_count.as_str(), true);
+    w.kv_u128_str("min_balance_for_interest", p.min_balance_for_interest, true);
+    w.kv_u128_str("monthly_maintenance_fee", p.monthly_maintenance_fee, true);
+    w.kv_u128_str("transfer_fee_flat", p.transfer_fee_flat, true);
+    w.kv_u32("transfer_fee_bps", p.transfer_fee_bps, true);
+    w.kv_u128_str("transfer_fee_min", p.transfer_fee_min, true);
+    w.kv_u128_str("transfer_fee_max", p.transfer_fee_max, true);
+    w.kv_u128_str("default_overdraft_limit", p.default_overdraft_limit, true);
+    w.kv_u128_str("min_balance", p.min_balance, true);
+    w.kv_u128_str("max_single_debit", p.max_single_debit, true);
+    w.kv_u128_str("interest_gl_account_id", p.interest_gl_account_id, true);
+    w.kv_u128_str("fee_income_gl_account_id", p.fee_income_gl_account_id, true);
+    w.push_char('}');
+    w.into_string()
+}
+
+pub(crate) fn encode_products_list_json(prods: &[Product]) -> String {
+    let mut w = JsonWriter::new();
+    w.push_raw("{\"products\":[");
+    for (i, p) in prods.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_raw(&encode_product_json(p));
+    }
+    w.push_raw("]}");
+    w.into_string()
+}
+
+pub(crate) fn encode_transfer_json(t: &Transfer) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_u128_str("id", t.id, false);
+    w.kv_u128_str("debit_account_id", t.debit_account_id, true);
+    w.kv_u128_str("credit_account_id", t.credit_account_id, true);
+    w.kv_u32("ledger_id", t.ledger_id, true);
+    w.kv_u128_str("amount", t.amount, true);
+    w.kv_u128_str("pending_id", t.pending_id, true);
+    w.kv_u32("code", t.code as u32, true);
+    w.kv_u32("flags", t.flags.bits(), true);
+    w.kv_str("status", t.status.as_str(), true);
+    w.kv_u64("lsn", t.lsn, true);
+    w.kv_u64("timestamp_ns", t.timestamp_ns, true);
+    w.kv_str("memo", t.memo.as_str(), true);
+    w.push_char('}');
+    w.into_string()
+}
+
+pub(crate) fn encode_outcomes_json(outcomes: &[TransferOutcome], fee: Option<u128>) -> String {
+    let mut w = JsonWriter::with_capacity(outcomes.len().saturating_mul(96).saturating_add(64));
+    w.push_char('{');
+    if let Some(f) = fee {
+        w.kv_u128_str("computed_fee", f, false);
+        w.push_key("results", true);
+    } else {
+        w.push_key("results", false);
+    }
+    w.push_char('[');
+    for (i, o) in outcomes.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('{');
+        match o {
+            TransferOutcome::Committed {
+                id,
+                lsn,
+                amount,
+                status,
+            } => {
+                w.kv_str("outcome", "COMMITTED", false);
+                w.kv_u128_str("id", *id, true);
+                w.kv_u64("lsn", *lsn, true);
+                w.kv_u128_str("amount", *amount, true);
+                w.kv_str("status", status.as_str(), true);
+            }
+            TransferOutcome::IdempotentExists {
+                id,
+                lsn,
+                amount,
+                status,
+            } => {
+                w.kv_str("outcome", "IDEMPOTENT_EXISTS", false);
+                w.kv_u128_str("id", *id, true);
+                w.kv_u64("lsn", *lsn, true);
+                w.kv_u128_str("amount", *amount, true);
+                w.kv_str("status", status.as_str(), true);
+            }
+            TransferOutcome::Rejected { id, code, message } => {
+                w.kv_str("outcome", "REJECTED", false);
+                w.kv_u128_str("id", *id, true);
+                w.kv_u32("error_code", code.as_u16() as u32, true);
+                w.kv_str("error", &format!("{code:?}"), true);
+                w.kv_str("message", message, true);
+            }
+        }
+        w.push_char('}');
+    }
+    w.push_raw("]}");
+    w.into_string()
+}
+
+pub(crate) fn encode_statement_json(s: &AccountStatement) -> String {
+    let mut w = JsonWriter::with_capacity(s.entries.len().saturating_mul(192).saturating_add(256));
+    w.push_char('{');
+    w.kv_u128_str("account_id", s.account_id, false);
+    w.kv_u32("ledger_id", s.ledger_id, true);
+    w.kv_str("currency", s.currency.code_str(), true);
+    w.kv_i128_str("opening_balance", s.opening_balance, true);
+    w.kv_i128_str("closing_balance", s.closing_balance, true);
+    w.kv_u128_str("total_debits", s.total_debits, true);
+    w.kv_u128_str("total_credits", s.total_credits, true);
+    w.kv_str("sha256_digest", &hex_encode(&s.sha256_digest), true);
+    w.push_key("entries", true);
+    w.push_char('[');
+    for (i, e) in s.entries.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('{');
+        w.kv_u128_str("transfer_id", e.transfer_id, false);
+        w.kv_u64("lsn", e.lsn, true);
+        w.kv_u64("timestamp_ns", e.timestamp_ns, true);
+        w.kv_str("direction", e.direction.as_str(), true);
+        w.kv_u128_str("counterparty_account_id", e.counterparty_account_id, true);
+        w.kv_u128_str("amount", e.amount, true);
+        w.kv_i128_str("running_balance", e.running_balance, true);
+        w.kv_u32("code", e.code as u32, true);
+        w.kv_str("memo", e.memo.as_str(), true);
+        w.push_char('}');
+    }
+    w.push_raw("]}");
+    w.into_string()
+}
+
+pub(crate) fn encode_schedule_json(s: &LoanAmortizationSchedule) -> String {
+    let mut w = JsonWriter::new();
+    w.push_char('{');
+    w.kv_u128_str("principal", s.principal, false);
+    w.kv_u32("annual_rate_ppm", s.annual_rate_ppm, true);
+    w.kv_u32("term_months", s.term_months, true);
+    w.kv_u128_str("total_payment", s.total_payment, true);
+    w.kv_u128_str("total_interest", s.total_interest, true);
+    w.push_key("installments", true);
+    w.push_char('[');
+    for (i, row) in s.installments.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('{');
+        w.kv_u32("installment_no", row.installment_no, false);
+        w.kv_u128_str("opening_principal", row.opening_principal, true);
+        w.kv_u128_str("payment_amount", row.payment_amount, true);
+        w.kv_u128_str("principal_component", row.principal_component, true);
+        w.kv_u128_str("interest_component", row.interest_component, true);
+        w.kv_u128_str("closing_principal", row.closing_principal, true);
+        w.push_char('}');
+    }
+    w.push_raw("]}");
+    w.into_string()
 }
 
 #[cfg(test)]

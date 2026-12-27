@@ -8,9 +8,11 @@
 //! - Persistent 2PC & bucket-migration crash recovery sweeper
 
 use anvil::{
-    AnvilConfig, AuthConfig, DEFAULT_VIRTUAL_BUCKETS, NetEndpoint, PgConfig, RemoteShardConfig,
-    RemoteShardTemplate, RouterServer, RouterServerConfig, ShardEndpoint, ShardStrategy,
-    ShardedCluster, build_client_tls_config, build_server_tls_config, read_secret_file, signal,
+    AuthConfig, DEFAULT_PG_POOL_SIZE, DEFAULT_VIRTUAL_BUCKETS, RemoteShardTemplate, RouterServer,
+    RouterServerConfig, ShardEndpoint, ShardStrategy, ShardedCluster,
+    build_optional_private_client_tls, build_optional_server_tls, env_non_empty,
+    load_cli_or_env_config, parse_ip_allowlist, parse_pg_pool_size, read_secret_file,
+    resolve_pg_config, resolve_secret, signal,
 };
 use std::env;
 use std::path::PathBuf;
@@ -66,64 +68,37 @@ fn print_help() {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let env_config = env::var("ANVIL_CONFIG").ok().filter(|s| !s.is_empty());
+    let env_config = env_non_empty("ANVIL_CONFIG");
     if (args.is_empty() && env_config.is_none()) || args.iter().any(|a| a == "-h" || a == "--help")
     {
         print_help();
         return;
     }
 
-    // Pre-scan `--config <PATH>` (or fallback `ANVIL_CONFIG`) so CLI flags always override config.
-    // Skips values of other value-taking flags and rejects duplicate `--config`.
-    let mut config_path: Option<PathBuf> = None;
-    {
-        let mut idx = 0;
-        while idx < args.len() {
-            match args[idx].as_str() {
-                "--config" => {
-                    if config_path.is_some() {
-                        die::<_, ()>("--config may only be specified once");
-                    }
-                    idx += 1;
-                    config_path = Some(PathBuf::from(next_arg(&args, idx, "--config")));
-                    idx += 1;
-                }
-                "--shards"
-                | "--http-addr"
-                | "--admin-http-addr"
-                | "--coord-dir"
-                | "--strategy"
-                | "--virtual-buckets"
-                | "--health-interval-ms"
-                | "--recovery-interval-ms"
-                | "--tls-cert"
-                | "--tls-key"
-                | "--tls-client-ca"
-                | "--shard-tls-ca"
-                | "--shard-tls-cert"
-                | "--shard-tls-key"
-                | "--shard-tls-server-name"
-                | "--allowed-shard-ips"
-                | "--pg-dsn"
-                | "--pg-dsn-file"
-                | "--pg-pool-size" => {
-                    idx += 2;
-                }
-                _ => {
-                    idx += 1;
-                }
-            }
-        }
-    }
-    let config_path = config_path.or_else(|| env_config.map(PathBuf::from));
-    let r_cfg = match config_path.as_deref() {
-        Some(path) => {
-            AnvilConfig::load_file(path)
-                .unwrap_or_else(|e| die(format!("failed to load config '{}': {e}", path.display())))
-                .router
-        }
-        None => Default::default(),
-    };
+    const VALUE_FLAGS: &[&str] = &[
+        "--shards",
+        "--http-addr",
+        "--admin-http-addr",
+        "--coord-dir",
+        "--strategy",
+        "--virtual-buckets",
+        "--health-interval-ms",
+        "--recovery-interval-ms",
+        "--tls-cert",
+        "--tls-key",
+        "--tls-client-ca",
+        "--shard-tls-ca",
+        "--shard-tls-cert",
+        "--shard-tls-key",
+        "--shard-tls-server-name",
+        "--allowed-shard-ips",
+        "--pg-dsn",
+        "--pg-dsn-file",
+        "--pg-pool-size",
+    ];
+    let r_cfg = load_cli_or_env_config(&args, VALUE_FLAGS)
+        .unwrap_or_else(die)
+        .router;
 
     let mut shard_groups: Option<Vec<String>> = r_cfg.shards;
     let mut http_addr = r_cfg
@@ -228,21 +203,9 @@ fn main() {
             "--allowed-shard-ips" => {
                 i += 1;
                 let raw = next_arg(&args, i, "--allowed-shard-ips");
-                let mut ips = Vec::new();
-                for part in raw.split(',') {
-                    let trimmed = part.trim();
-                    if trimmed.is_empty() {
-                        die::<_, ()>("empty entry in --allowed-shard-ips");
-                    }
-                    let ip: std::net::IpAddr = trimmed.parse().unwrap_or_else(|_| {
-                        die(format!("invalid IP '{trimmed}' in --allowed-shard-ips"))
-                    });
-                    ips.push(ip);
-                }
-                if ips.is_empty() {
-                    die::<_, ()>("--allowed-shard-ips requires at least one IP address");
-                }
-                allowed_shard_ips = Some(ips);
+                allowed_shard_ips = Some(
+                    parse_ip_allowlist(raw.split(','), "--allowed-shard-ips").unwrap_or_else(die),
+                );
             }
             "--pg-dsn" => {
                 i += 1;
@@ -255,13 +218,9 @@ fn main() {
             }
             "--pg-pool-size" => {
                 i += 1;
-                let n: usize = next_arg(&args, i, "--pg-pool-size")
-                    .parse()
-                    .unwrap_or_else(|_| die("invalid --pg-pool-size (must be 1..=256)"));
-                if !(1..=256).contains(&n) {
-                    die::<_, ()>("--pg-pool-size must be in range 1..=256");
-                }
-                pg_pool_size_arg = Some(n);
+                let raw = next_arg(&args, i, "--pg-pool-size");
+                pg_pool_size_arg =
+                    Some(parse_pg_pool_size(&raw, "--pg-pool-size").unwrap_or_else(die));
             }
             other => die(format!("unknown argument '{other}'")),
         }
@@ -270,113 +229,47 @@ fn main() {
 
     let shard_groups = shard_groups
         .unwrap_or_else(|| die("--shards (or [router].shards in anvil.toml) is required"));
-    let strategy = match strategy_str.as_str() {
-        "virtual-buckets" | "virtual_buckets" | "vbucket" => ShardStrategy::VirtualBuckets {
-            num_buckets: virtual_buckets,
-        },
-        "hash" => ShardStrategy::Hash,
-        "modulo" => ShardStrategy::Modulo,
-        other => die(format!("unknown --strategy '{other}'")),
-    };
+    let strategy = ShardStrategy::parse(&strategy_str, virtual_buckets).unwrap_or_else(die);
 
-    // Build optional client-facing TLS 1.3 / mTLS server config (fail-closed if --tls-client-ca set without cert/key, N-P2-11)
-    if tls_client_ca.is_some() && (tls_cert.is_none() || tls_key.is_none()) {
-        die::<_, ()>(
-            "--tls-client-ca requires both --tls-cert and --tls-key (refusing cleartext fail-open)",
-        );
-    }
-    let srv_tls = match (tls_cert.as_deref(), tls_key.as_deref()) {
-        (Some(c), Some(k)) => {
-            Some(build_server_tls_config(c, k, tls_client_ca.as_deref()).unwrap_or_else(die))
-        }
-        (None, None) => None,
-        _ => die("--tls-cert and --tls-key must be specified together"),
-    };
-
-    // Build optional internal backend shard TLS 1.3 / mTLS client config (R2-P1-04: require --shard-tls-ca!)
-    let shard_client_identity = match (shard_tls_cert.as_deref(), shard_tls_key.as_deref()) {
-        (Some(c), Some(k)) => Some((c, k)),
-        (None, None) => None,
-        _ => die("--shard-tls-cert and --shard-tls-key must be specified together"),
-    };
-    if (shard_client_identity.is_some() || shard_tls_sni.is_some()) && shard_tls_ca.is_none() {
-        die::<_, ()>(
-            "--shard-tls-ca is required whenever --shard-tls-cert/--shard-tls-server-name is specified (refusing public WebPKI fallback or silent plaintext)",
-        );
-    }
-    if let Some(ref sni) = shard_tls_sni
-        && let Err(e) = anvil::tls::parse_server_name(sni)
-    {
-        die::<_, ()>(format!("invalid --shard-tls-server-name '{sni}': {e}"));
-    }
-    let shard_tls = shard_tls_ca.as_deref().map(|ca_path| {
-        build_client_tls_config(Some(ca_path), shard_client_identity).unwrap_or_else(die)
-    });
+    let srv_tls = build_optional_server_tls(
+        tls_cert.as_deref(),
+        tls_key.as_deref(),
+        tls_client_ca.as_deref(),
+        "--tls-",
+    )
+    .unwrap_or_else(die);
+    let shard_tls = build_optional_private_client_tls(
+        shard_tls_ca.as_deref(),
+        shard_tls_cert.as_deref(),
+        shard_tls_key.as_deref(),
+        shard_tls_sni.as_deref(),
+        "--shard-tls-",
+    )
+    .unwrap_or_else(die);
 
     // Resolve all auth tokens and optional PostgreSQL config BEFORE opening `coord_dir` storage!
-    let resolve_secret = |env_name: &str, file_path: Option<&PathBuf>| -> Option<String> {
-        env::var(env_name)
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| file_path.map(|p| read_secret_file(p).unwrap_or_else(die)))
+    let load_sec = |env_name: &str, file_path: Option<&PathBuf>| -> Option<String> {
+        resolve_secret(env_name, file_path.map(PathBuf::as_path)).unwrap_or_else(die)
     };
-    let shard_auth_token = resolve_secret(
+    let shard_auth_token = load_sec(
         "ANVIL_SHARD_ADMIN_TOKEN",
         r_cfg.auth.shard_admin_token_file.as_ref(),
     );
     let auth = AuthConfig {
-        api_token: resolve_secret("ANVIL_API_TOKEN", r_cfg.auth.api_token_file.as_ref()),
-        admin_token: resolve_secret("ANVIL_ADMIN_TOKEN", r_cfg.auth.admin_token_file.as_ref()),
+        api_token: load_sec("ANVIL_API_TOKEN", r_cfg.auth.api_token_file.as_ref()),
+        admin_token: load_sec("ANVIL_ADMIN_TOKEN", r_cfg.auth.admin_token_file.as_ref()),
         replication_token: None,
     };
-    let pg_config = pg_dsn
-        .or_else(|| env::var("ANVIL_PG_DSN").ok().filter(|s| !s.is_empty()))
-        .or_else(|| {
-            r_cfg
-                .postgres
-                .dsn_file
-                .as_deref()
-                .map(|p| read_secret_file(p).unwrap_or_else(die))
-        })
-        .map(|dsn| PgConfig::parse_dsn(&dsn).unwrap_or_else(die));
+    let pg_config =
+        resolve_pg_config(pg_dsn, r_cfg.postgres.dsn_file.as_deref()).unwrap_or_else(die);
 
     let pg_pool_size = match pg_pool_size_arg {
         Some(n) => n,
-        None => match env::var("ANVIL_PG_POOL_SIZE")
-            .ok()
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => {
-                let n: usize = raw
-                    .trim()
-                    .parse()
-                    .unwrap_or_else(|_| die("invalid ANVIL_PG_POOL_SIZE (must be 1..=256)"));
-                if !(1..=256).contains(&n) {
-                    die::<_, ()>("ANVIL_PG_POOL_SIZE must be in range 1..=256");
-                }
-                n
-            }
-            None => r_cfg.postgres.pool_size.unwrap_or(16),
+        None => match env_non_empty("ANVIL_PG_POOL_SIZE") {
+            Some(raw) => parse_pg_pool_size(&raw, "ANVIL_PG_POOL_SIZE").unwrap_or_else(die),
+            None => r_cfg.postgres.pool_size.unwrap_or(DEFAULT_PG_POOL_SIZE),
         },
     };
-
-    let mut endpoints = Vec::new();
-    for group in shard_groups {
-        let mut group_eps: Vec<NetEndpoint> = Vec::new();
-        for tok in group.split('+') {
-            let ep = NetEndpoint::parse(tok.trim()).unwrap_or_else(die);
-            group_eps.push(ep);
-        }
-        let mut rcfg =
-            RemoteShardConfig::ha_endpoints(group_eps).with_allowed_ips(allowed_shard_ips.clone());
-        if let Some(tls) = &shard_tls {
-            rcfg = rcfg.with_tls_opt_sni(Arc::clone(tls), shard_tls_sni.clone());
-        }
-        if let Some(tok) = &shard_auth_token {
-            rcfg = rcfg.with_auth_token(tok.clone());
-        }
-        endpoints.push(ShardEndpoint::remote_with_config(rcfg).unwrap_or_else(die));
-    }
 
     let remote_template = RemoteShardTemplate {
         tls: shard_tls.clone(),
@@ -384,6 +277,10 @@ fn main() {
         auth_token: shard_auth_token.clone(),
         allowed_ips: allowed_shard_ips.clone(),
     };
+    let endpoints: Vec<ShardEndpoint> = shard_groups
+        .iter()
+        .map(|g| remote_template.parse_endpoint(g).unwrap_or_else(die))
+        .collect();
     let cluster = Arc::new(
         ShardedCluster::open_with_remote_template(
             endpoints,

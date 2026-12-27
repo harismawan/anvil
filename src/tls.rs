@@ -91,6 +91,15 @@ pub fn build_server_tls_config(
     let certs = load_certs_from_pem(cert_pem)?;
     let key = load_private_key_from_pem(key_pem)?;
 
+    let base_builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| {
+            BankError::new(
+                ErrorCode::InvalidInput,
+                format!("TLS 1.3 protocol config error: {e}"),
+            )
+        })?;
+
     let cfg = if let Some(ca_path) = client_ca_pem {
         let mut roots = RootCertStore::empty();
         for ca in load_certs_from_pem(ca_path)? {
@@ -101,23 +110,15 @@ pub fn build_server_tls_config(
                 )
             })?;
         }
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-                .build()
-                .map_err(|e| {
-                    BankError::new(
-                        ErrorCode::InvalidInput,
-                        format!("failed to build mTLS client verifier: {e}"),
-                    )
-                })?;
-        ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
             .map_err(|e| {
                 BankError::new(
                     ErrorCode::InvalidInput,
-                    format!("TLS 1.3 protocol config error: {e}"),
+                    format!("failed to build mTLS client verifier: {e}"),
                 )
-            })?
+            })?;
+        base_builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
             .map_err(|e| {
@@ -127,14 +128,7 @@ pub fn build_server_tls_config(
                 )
             })?
     } else {
-        ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| {
-                BankError::new(
-                    ErrorCode::InvalidInput,
-                    format!("TLS 1.3 protocol config error: {e}"),
-                )
-            })?
+        base_builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|e| {
@@ -200,6 +194,112 @@ pub fn parse_server_name(host: &str) -> BankResult<ServerName<'static>> {
             format!("invalid TLS server name '{host}'"),
         )
     })
+}
+
+/// Validated server TLS PEM paths: `(cert_pem, key_pem, optional_client_ca_pem)`.
+pub type ValidatedServerTlsPaths<'a> = (&'a Path, &'a Path, Option<&'a Path>);
+
+/// Validated private-CA client TLS PEM paths: `(ca_pem, optional_client_cert_key)`.
+pub type ValidatedClientTlsPaths<'a> = (&'a Path, Option<(&'a Path, &'a Path)>);
+
+/// Validate fail-closed server TLS pairing (`cert` + `key` together; `client_ca` requires both).
+pub fn validate_server_tls_paths<'a>(
+    cert: Option<&'a Path>,
+    key: Option<&'a Path>,
+    client_ca: Option<&'a Path>,
+    label_prefix: &str,
+) -> BankResult<Option<ValidatedServerTlsPaths<'a>>> {
+    let client_ca_key = if label_prefix.ends_with('-') {
+        "client-ca"
+    } else {
+        "client_ca"
+    };
+    if client_ca.is_some() && (cert.is_none() || key.is_none()) {
+        return Err(BankError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "{label_prefix}{client_ca_key} requires both {label_prefix}cert and {label_prefix}key (refusing cleartext fail-open)"
+            ),
+        ));
+    }
+    match (cert, key) {
+        (Some(c), Some(k)) => Ok(Some((c, k, client_ca))),
+        (None, None) => Ok(None),
+        _ => Err(BankError::new(
+            ErrorCode::InvalidInput,
+            format!("{label_prefix}cert and {label_prefix}key must be provided together"),
+        )),
+    }
+}
+
+/// Validate and build an optional TLS 1.3 / mTLS `ServerConfig`.
+pub fn build_optional_server_tls(
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    client_ca: Option<&Path>,
+    label_prefix: &str,
+) -> BankResult<Option<Arc<ServerConfig>>> {
+    match validate_server_tls_paths(cert, key, client_ca, label_prefix)? {
+        Some((c, k, ca)) => build_server_tls_config(c, k, ca).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Validate fail-closed private-CA client TLS options (`cert`/`key` paired, `ca` mandatory
+/// whenever `cert`/`key`/`server_name` is set, and upfront SNI `parse_server_name` check).
+pub fn validate_private_client_tls<'a>(
+    ca: Option<&'a Path>,
+    cert: Option<&'a Path>,
+    key: Option<&'a Path>,
+    server_name: Option<&str>,
+    label_prefix: &str,
+) -> BankResult<Option<ValidatedClientTlsPaths<'a>>> {
+    let client_id = match (cert, key) {
+        (Some(c), Some(k)) => Some((c, k)),
+        (None, None) => None,
+        _ => {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("{label_prefix}cert and {label_prefix}key must be provided together"),
+            ));
+        }
+    };
+    let server_name_key = if label_prefix.ends_with('-') {
+        "server-name"
+    } else {
+        "server_name"
+    };
+    if (client_id.is_some() || server_name.is_some()) && ca.is_none() {
+        return Err(BankError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "{label_prefix}ca is required when configuring {label_prefix}cert, {label_prefix}key, or {label_prefix}{server_name_key} (refusing public WebPKI fallback or silent plaintext)"
+            ),
+        ));
+    }
+    if let Some(sni) = server_name {
+        parse_server_name(sni).map_err(|e| {
+            BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid {label_prefix}{server_name_key} '{sni}': {e}"),
+            )
+        })?;
+    }
+    Ok(ca.map(|ca_path| (ca_path, client_id)))
+}
+
+/// Validate and build an optional private-CA TLS 1.3 / mTLS `ClientConfig`.
+pub fn build_optional_private_client_tls(
+    ca: Option<&Path>,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    server_name: Option<&str>,
+    label_prefix: &str,
+) -> BankResult<Option<Arc<ClientConfig>>> {
+    match validate_private_client_tls(ca, cert, key, server_name, label_prefix)? {
+        Some((ca_path, client_id)) => build_client_tls_config(Some(ca_path), client_id).map(Some),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]

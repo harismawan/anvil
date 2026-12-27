@@ -15,17 +15,16 @@
 
 use crate::engine::BankClient;
 use crate::error::{BankError, BankResult, ErrorCode};
-use crate::hash::{FastMap, Sha256, crc32c, crc32c_update};
+use crate::hash::FastMap;
 use crate::protocol::NetEndpoint;
 use crate::protocol::binary::BinaryClient;
 use crate::storage::wal::{
-    GENESIS_HASH, MAX_RECORD_PAYLOAD_BYTES, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION, WalRecordType,
-    fsync_dir,
+    GENESIS_HASH, MAX_RECORD_PAYLOAD_BYTES, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION,
+    list_wal_segments, parse_and_verify_wal_frame_exact,
 };
 use crate::types::Lsn;
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +57,68 @@ impl NodeRole {
             Self::Primary { term } | Self::Follower { term } => term,
         }
     }
+
+    /// Case-insensitive parser: `"primary"`/`"leader"` -> Primary, `"follower"`/`"replica"` -> Follower.
+    pub fn parse(name: &str, term: u64) -> BankResult<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "primary" | "leader" => Ok(Self::Primary { term }),
+            "follower" | "replica" => Ok(Self::Follower { term }),
+            _ => Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("role must be 'primary' or 'follower', got '{name}'"),
+            )),
+        }
+    }
+}
+
+/// Validate `allowed_replicas` (non-empty, non-zero, unique) and SyncQuorum peer headroom
+/// against `min_sync_replicas`. When `replica_id` is omitted, Followers default to ID `2`
+/// while Primaries leave `effective_self_id` as `None` (so 2-node Primary with
+/// `allowed_replicas = [2]` is valid).
+pub fn validate_replication_quorum(
+    allowed_replicas: &[u64],
+    min_sync_replicas: usize,
+    replica_id: Option<u64>,
+    is_follower: bool,
+    source: &str,
+) -> BankResult<()> {
+    if allowed_replicas.is_empty() {
+        return Err(BankError::new(
+            ErrorCode::InvalidInput,
+            format!("{source} must not be empty"),
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(allowed_replicas.len());
+    for &id in allowed_replicas {
+        if id == 0 {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("{source} must not contain 0"),
+            ));
+        }
+        if !seen.insert(id) {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("{source} contains duplicate replica ID {id}"),
+            ));
+        }
+    }
+    if min_sync_replicas > 0 {
+        let effective_self_id = replica_id.or_else(|| is_follower.then_some(2));
+        let effective_peers = match effective_self_id {
+            Some(self_id) => seen.iter().filter(|&&id| id != self_id).count(),
+            None => seen.len(),
+        };
+        if effective_peers < min_sync_replicas {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "min_sync_replicas ({min_sync_replicas}) exceeds available peer count ({effective_peers}) in {source} (would deadlock SyncQuorum)"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Quorum durability policy for multi-instance replication.
@@ -133,15 +194,12 @@ impl ReplicationHub {
         })
     }
 
-    /// Update the node's role and fencing term (called on open, promotion, demotion, and follower sync).
-    /// Immediately stops WAL streaming, aborts active `wait_for_quorum` when demoted (DS-P1-02),
-    /// resets `term_start_lsn` / `replica_sent_lsn`, and clears the hot ring whenever role/term
-    /// changes or LSN advances past the ring head so HA failback (`A -> B -> A`) NEVER leaves
-    /// stale frames or LSN holes in the ring!
-    pub fn set_role(&self, role: NodeRole, current_lsn: Lsn) {
-        let mut st = self.state.lock().unwrap();
-        let new_primary = role.is_primary();
-        let new_term = role.term();
+    fn update_role_term_locked(
+        st: &mut HubState,
+        new_primary: bool,
+        new_term: u64,
+        current_lsn: Lsn,
+    ) {
         let ring_back = st.ring.back().map(|(l, _)| *l).unwrap_or(0);
         if new_term != st.term || new_primary != st.is_primary {
             st.term = new_term;
@@ -166,6 +224,36 @@ impl ReplicationHub {
                 st.ring_bytes = 0;
             }
         }
+    }
+
+    fn advance_replica_sent_lsn_locked(
+        st: &mut HubState,
+        replica_id: u64,
+        term: u64,
+        after_lsn: Lsn,
+        last_sent: Lsn,
+    ) {
+        if replica_id == 0 || last_sent == 0 {
+            return;
+        }
+        let prev = st
+            .replica_sent_lsn
+            .get(&replica_id)
+            .copied()
+            .filter(|(t, _)| *t == term)
+            .map(|(_, l)| l)
+            .unwrap_or(0);
+        // Only advance proven sent watermark when this batch starts contiguously
+        // at or below `term_start_lsn.max(prev)` (closes gap-bypass ACK forgery).
+        if after_lsn <= st.term_start_lsn.max(prev) && last_sent > prev {
+            st.replica_sent_lsn.insert(replica_id, (term, last_sent));
+        }
+    }
+
+    /// Update the node's role and fencing term (called on open, promotion, demotion, and follower sync).
+    pub fn set_role(&self, role: NodeRole, current_lsn: Lsn) {
+        let mut st = self.state.lock().unwrap();
+        Self::update_role_term_locked(&mut st, role.is_primary(), role.term(), current_lsn);
         self.frame_cv.notify_all();
         self.ack_cv.notify_all();
     }
@@ -193,33 +281,10 @@ impl ReplicationHub {
     }
 
     /// Update the leader's fencing term (called on failover promotion).
-    /// Clears stale replica ACKs from prior terms so old-term ACKs can never
-    /// satisfy quorum under the new term.
     pub fn set_term(&self, new_term: u64, current_lsn: Lsn) {
         let mut st = self.state.lock().unwrap();
-        let ring_back = st.ring.back().map(|(l, _)| *l).unwrap_or(0);
-        if new_term != st.term {
-            st.term = new_term;
-            st.replica_acks.clear();
-            st.replica_sent_lsn.clear();
-            st.ring.clear();
-            st.ring_bytes = 0;
-            if current_lsn > st.latest_lsn {
-                st.latest_lsn = current_lsn;
-            }
-            st.term_start_lsn = st.latest_lsn;
-        } else {
-            if current_lsn > st.latest_lsn {
-                st.latest_lsn = current_lsn;
-                if st.ring.is_empty() && st.replica_sent_lsn.is_empty() {
-                    st.term_start_lsn = st.latest_lsn;
-                }
-            }
-            if current_lsn > ring_back && !st.ring.is_empty() {
-                st.ring.clear();
-                st.ring_bytes = 0;
-            }
-        }
+        let is_primary = st.is_primary;
+        Self::update_role_term_locked(&mut st, is_primary, new_term, current_lsn);
         self.frame_cv.notify_all();
         self.ack_cv.notify_all();
     }
@@ -404,20 +469,9 @@ impl ReplicationHub {
                         last_sent = *lsn;
                         out.push(raw.clone());
                     }
-                    if replica_id != 0 && last_sent > 0 {
-                        let prev = st
-                            .replica_sent_lsn
-                            .get(&replica_id)
-                            .copied()
-                            .filter(|(t, _)| *t == term)
-                            .map(|(_, l)| l)
-                            .unwrap_or(0);
-                        // Only advance proven sent watermark when this batch starts contiguously
-                        // at or below `term_start_lsn.max(prev)` (closes gap-bypass ACK forgery!).
-                        if after_lsn <= st.term_start_lsn.max(prev) && last_sent > prev {
-                            st.replica_sent_lsn.insert(replica_id, (term, last_sent));
-                        }
-                    }
+                    Self::advance_replica_sent_lsn_locked(
+                        &mut st, replica_id, term, after_lsn, last_sent,
+                    );
                     return Ok((term, out));
                 }
 
@@ -449,21 +503,13 @@ impl ReplicationHub {
                         "node role or term changed while reading WAL frames from disk",
                     ));
                 }
-                if replica_id != 0
-                    && let Some(last_frame) = frames.last()
+                if let Some(last_frame) = frames.last()
                     && last_frame.len() >= WAL_HEADER_SIZE
                 {
                     let last_sent = u64::from_le_bytes(last_frame[8..16].try_into().unwrap());
-                    let prev = post
-                        .replica_sent_lsn
-                        .get(&replica_id)
-                        .copied()
-                        .filter(|(t, _)| *t == term)
-                        .map(|(_, l)| l)
-                        .unwrap_or(0);
-                    if after_lsn <= post.term_start_lsn.max(prev) && last_sent > prev {
-                        post.replica_sent_lsn.insert(replica_id, (term, last_sent));
-                    }
+                    Self::advance_replica_sent_lsn_locked(
+                        &mut post, replica_id, term, after_lsn, last_sent,
+                    );
                 }
                 return Ok((term, frames));
             }
@@ -602,18 +648,7 @@ fn read_disk_wal_frames_after(
     max_frames: usize,
     max_bytes: usize,
 ) -> BankResult<Vec<Vec<u8>>> {
-    let mut segs: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else { continue };
-        if let Some(rest) = s.strip_prefix("wal-").and_then(|r| r.strip_suffix(".log"))
-            && let Ok(id) = rest.parse::<u64>()
-        {
-            segs.push((id, entry.path()));
-        }
-    }
-    segs.sort_by_key(|(id, _)| *id);
+    let segs = list_wal_segments(dir)?;
 
     let wanted = after_lsn + 1;
     let mut out = Vec::new();
@@ -664,47 +699,26 @@ fn read_disk_wal_frames_after(
                         ),
                     ));
                 }
-                let _record_type = WalRecordType::from_u8(hdr[5])?;
-                let stored_crc = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
-                let payload = &raw[offset + WAL_HEADER_SIZE..offset + frame_len];
-                if crc32c_update(crc32c(&hdr[0..28]), payload) != stored_crc {
-                    return Err(BankError::new(
-                        ErrorCode::ChecksumMismatch,
-                        format!("disk WAL CRC32C mismatch at LSN {lsn}"),
-                    ));
-                }
-                let mut prev_hash = [0u8; 32];
-                prev_hash.copy_from_slice(&hdr[32..64]);
-                let mut record_hash = [0u8; 32];
-                record_hash.copy_from_slice(&hdr[64..96]);
+                let slice = &raw[offset..offset + frame_len];
+                let f = parse_and_verify_wal_frame_exact(slice, "disk WAL")?;
                 if let Some(p_hash) = prev_record_hash
-                    && prev_hash != p_hash
+                    && f.prev_hash != p_hash
                 {
                     return Err(BankError::new(
                         ErrorCode::HashChainBroken,
-                        format!("disk WAL prev_hash broken at LSN {lsn}"),
-                    ));
-                }
-                let mut h = Sha256::new();
-                h.update(&prev_hash);
-                h.update(&hdr[0..32]);
-                h.update(payload);
-                if h.finalize() != record_hash {
-                    return Err(BankError::new(
-                        ErrorCode::HashChainBroken,
-                        format!("disk WAL SHA-256 mismatch at LSN {lsn}"),
+                        format!("disk WAL prev_hash broken at LSN {}", f.lsn),
                     ));
                 }
                 if !out.is_empty() && (out.len() >= max_frames || bytes + frame_len > max_bytes) {
                     return Ok(out);
                 }
                 bytes += frame_len;
-                out.push(raw[offset..offset + frame_len].to_vec());
-                prev_record_hash = Some(record_hash);
-                if lsn == max_committed_lsn {
+                out.push(slice.to_vec());
+                prev_record_hash = Some(f.record_hash);
+                if f.lsn == max_committed_lsn {
                     return Ok(out);
                 }
-                expected_lsn = lsn.checked_add(1);
+                expected_lsn = f.lsn.checked_add(1);
             }
             offset += frame_len;
         }
@@ -731,20 +745,11 @@ const LEADER_ADDR_FILENAME: &str = "leader.addr";
 /// StatefulSet ordinal `-0` after failover) immediately resumes streaming on reboot.
 pub fn persist_leader_endpoint(data_dir: &Path, ep: &NetEndpoint) -> BankResult<()> {
     ep.validate()?;
-    fs::create_dir_all(data_dir)?;
-    let tmp = data_dir.join(format!("{LEADER_ADDR_FILENAME}.tmp"));
-    let dst = data_dir.join(LEADER_ADDR_FILENAME);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp)?;
-    f.write_all(ep.as_str().as_bytes())?;
-    f.write_all(b"\n")?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, &dst)?;
-    fsync_dir(data_dir)?;
+    crate::storage::atomic_write_file(
+        data_dir,
+        LEADER_ADDR_FILENAME,
+        &[ep.as_str().as_bytes(), b"\n"],
+    )?;
     Ok(())
 }
 
@@ -779,11 +784,39 @@ pub struct ReplicatorHandle {
 }
 
 impl ReplicatorHandle {
+    fn apply_leader_locked(
+        &self,
+        guard: &mut ReplicatorState,
+        cvar: &Condvar,
+        new_leader: NetEndpoint,
+        new_term: Option<u64>,
+    ) -> BankResult<()> {
+        let disk_in_sync =
+            self.persist_dir.is_none() || guard.persisted.as_ref() == Some(&new_leader);
+        if guard.active.as_ref() == Some(&new_leader) && disk_in_sync {
+            if let Some(t) = new_term {
+                guard.term = guard.term.max(t);
+            }
+            return Ok(());
+        }
+        if let Some(ref dir) = self.persist_dir
+            && guard.persisted.as_ref() != Some(&new_leader)
+        {
+            // Invalidate cached disk state BEFORE writing/renaming so any post-rename
+            // `fsync_dir` error forces the next call to re-sync `leader.addr`.
+            guard.persisted = None;
+            persist_leader_endpoint(dir, &new_leader)?;
+            guard.persisted = Some(new_leader.clone());
+        }
+        guard.active = Some(new_leader);
+        if let Some(t) = new_term {
+            guard.term = guard.term.max(t);
+        }
+        cvar.notify_all();
+        Ok(())
+    }
+
     /// Term-fenced leader retargeting called by `WireOpcode::FollowLeader`.
-    /// Serializes under `self.state`, re-verifies the engine's live role & term so a slow
-    /// concurrent `FollowLeader(old_term)` can NEVER overwrite RAM or `leader.addr` after
-    /// a newer `FollowLeader(new_term)` or `PromoteToPrimary(new_term)`, and invalidates
-    /// `persisted` before disk writes so partial `fsync_dir` errors always force a resync.
     pub fn set_leader_endpoint_for_term(
         &self,
         new_term: u64,
@@ -813,50 +846,16 @@ impl ReplicatorHandle {
                 ),
             ));
         }
-        let disk_in_sync =
-            self.persist_dir.is_none() || guard.persisted.as_ref() == Some(&new_leader);
-        if guard.active.as_ref() == Some(&new_leader) && disk_in_sync {
-            guard.term = guard.term.max(new_term);
-            return Ok(());
-        }
-        if let Some(ref dir) = self.persist_dir
-            && guard.persisted.as_ref() != Some(&new_leader)
-        {
-            // Invalidate cached disk state BEFORE writing/renaming so any post-rename
-            // `fsync_dir` error forces the next call to re-sync `leader.addr`.
-            guard.persisted = None;
-            persist_leader_endpoint(dir, &new_leader)?;
-            guard.persisted = Some(new_leader.clone());
-        }
-        guard.active = Some(new_leader);
-        guard.term = guard.term.max(new_term);
-        cvar.notify_all();
-        Ok(())
+        self.apply_leader_locked(&mut guard, cvar, new_leader, Some(new_term))
     }
 
     /// Retarget the replicator to a validated [`NetEndpoint`] and durably persist
-    /// `leader.addr` when `persist_dir` is configured. Holds the state mutex across the
-    /// unchanged check, atomic file rename, and RAM update so concurrent calls cannot
-    /// race on `leader.addr.tmp` or leave RAM/disk out of sync.
+    /// `leader.addr` when `persist_dir` is configured.
     pub fn set_leader_endpoint(&self, new_leader: NetEndpoint) -> BankResult<()> {
         new_leader.validate()?;
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap();
-        let disk_in_sync =
-            self.persist_dir.is_none() || guard.persisted.as_ref() == Some(&new_leader);
-        if guard.active.as_ref() == Some(&new_leader) && disk_in_sync {
-            return Ok(());
-        }
-        if let Some(ref dir) = self.persist_dir
-            && guard.persisted.as_ref() != Some(&new_leader)
-        {
-            guard.persisted = None;
-            persist_leader_endpoint(dir, &new_leader)?;
-            guard.persisted = Some(new_leader.clone());
-        }
-        guard.active = Some(new_leader);
-        cvar.notify_all();
-        Ok(())
+        self.apply_leader_locked(&mut guard, cvar, new_leader, None)
     }
 
     pub fn set_leader_addr(&self, new_leader: SocketAddr) {
@@ -1024,23 +1023,14 @@ impl FollowerReplicator {
                     }
 
                     if conn.is_none() {
-                        let connected = if let Some(ref tls_cfg) = tls {
-                            BinaryClient::connect_tls_endpoint(
-                                &target_ep,
-                                server_name.as_deref(),
-                                Arc::clone(tls_cfg),
-                                Duration::from_secs(3),
-                                Duration::from_secs(10),
-                                None,
-                            )
-                        } else {
-                            BinaryClient::connect_endpoint(
-                                &target_ep,
-                                Duration::from_secs(3),
-                                Duration::from_secs(10),
-                                None,
-                            )
-                        };
+                        let connected = BinaryClient::connect_endpoint_opt_tls(
+                            &target_ep,
+                            tls.as_ref(),
+                            server_name.as_deref(),
+                            Duration::from_secs(3),
+                            Duration::from_secs(10),
+                            None,
+                        );
                         match connected {
                             Ok(mut c) => {
                                 if let Some(ref tok) = auth_token
@@ -1117,6 +1107,10 @@ impl FollowerReplicator {
     }
 
     pub fn stop(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let (_, cvar) = &*self.control.state;
         cvar.notify_all();
@@ -1128,11 +1122,6 @@ impl FollowerReplicator {
 
 impl Drop for FollowerReplicator {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let (_, cvar) = &*self.control.state;
-        cvar.notify_all();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        self.shutdown_inner();
     }
 }

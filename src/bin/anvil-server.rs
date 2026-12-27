@@ -3,10 +3,12 @@
 
 use anvil::signal::{install_shutdown_handlers, is_shutdown_requested};
 use anvil::{
-    AnvilConfig, AuthConfig, BankService, BinaryServer, BinaryServerConfig, CoreBankEngine,
-    EngineConfig, FollowerReplicator, HttpServer, HttpServerConfig, NetEndpoint, NodeRole,
-    ReplicationPolicy, RetentionMode, SyncPolicy, build_client_tls_config, build_server_tls_config,
-    hex_encode, load_persisted_leader_endpoint, read_secret_file,
+    AuthConfig, BankService, BinaryServer, BinaryServerConfig, CoreBankEngine, EngineConfig,
+    FollowerReplicator, HttpServer, HttpServerConfig, NetEndpoint, NodeRole, ReplicationPolicy,
+    RetentionMode, SyncPolicy, build_client_tls_config, build_server_tls_config, hex_encode,
+    load_cli_or_env_config, load_persisted_leader_endpoint, parse_allowed_replicas_csv,
+    resolve_secret, validate_private_client_tls, validate_replication_quorum,
+    validate_server_tls_paths,
 };
 use std::env;
 use std::path::PathBuf;
@@ -69,70 +71,37 @@ fn main() {
         return;
     }
 
-    // Pre-scan `--config <PATH>` (or fallback `ANVIL_CONFIG`) so CLI flags always override config
-    // regardless of flag ordering. Skips values of other value-taking flags and rejects duplicate `--config`.
-    let mut config_path: Option<PathBuf> = None;
-    {
-        let mut idx = 0;
-        while idx < args.len() {
-            match args[idx].as_str() {
-                "--config" => {
-                    if config_path.is_some() {
-                        eprintln!("error: --config may only be specified once");
-                        process::exit(2);
-                    }
-                    idx += 1;
-                    config_path = Some(PathBuf::from(req_arg(&args, idx, "--config")));
-                    idx += 1;
-                }
-                "--data-dir"
-                | "--http-addr"
-                | "--bin-addr"
-                | "--admin-http-addr"
-                | "--tls-cert"
-                | "--tls-key"
-                | "--tls-client-ca"
-                | "--sync"
-                | "--max-group-commit"
-                | "--max-hot-transfers"
-                | "--retention-mode"
-                | "--hot-retain"
-                | "--auto-compact-tables"
-                | "--role"
-                | "--term"
-                | "--replica-id"
-                | "--leader-addr"
-                | "--leader-tls-ca"
-                | "--leader-tls-cert"
-                | "--leader-tls-key"
-                | "--leader-tls-server-name"
-                | "--allowed-replicas"
-                | "--min-sync-replicas" => {
-                    idx += 2;
-                }
-                _ => {
-                    idx += 1;
-                }
-            }
-        }
-    }
-    let config_path = config_path.or_else(|| {
-        env::var("ANVIL_CONFIG")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    });
-    let s_cfg = match config_path.as_deref() {
-        Some(path) => {
-            AnvilConfig::load_file(path)
-                .unwrap_or_else(|e| {
-                    eprintln!("error: failed to load config '{}': {e}", path.display());
-                    process::exit(2);
-                })
-                .server
-        }
-        None => Default::default(),
-    };
+    const VALUE_FLAGS: &[&str] = &[
+        "--data-dir",
+        "--http-addr",
+        "--bin-addr",
+        "--admin-http-addr",
+        "--tls-cert",
+        "--tls-key",
+        "--tls-client-ca",
+        "--sync",
+        "--max-group-commit",
+        "--max-hot-transfers",
+        "--retention-mode",
+        "--hot-retain",
+        "--auto-compact-tables",
+        "--role",
+        "--term",
+        "--replica-id",
+        "--leader-addr",
+        "--leader-tls-ca",
+        "--leader-tls-cert",
+        "--leader-tls-key",
+        "--leader-tls-server-name",
+        "--allowed-replicas",
+        "--min-sync-replicas",
+    ];
+    let s_cfg = load_cli_or_env_config(&args, VALUE_FLAGS)
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(2);
+        })
+        .server;
 
     let mut data_dir: Option<PathBuf> = if s_cfg.storage.in_memory.unwrap_or(false) {
         None
@@ -156,22 +125,11 @@ fn main() {
     let mut tls_cert: Option<PathBuf> = s_cfg.tls.cert;
     let mut tls_key: Option<PathBuf> = s_cfg.tls.key;
     let mut tls_client_ca: Option<PathBuf> = s_cfg.tls.client_ca;
-    let mut sync_policy = match s_cfg
-        .storage
-        .sync
-        .as_deref()
-        .unwrap_or("fdatasync")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "fdatasync" => SyncPolicy::Fdatasync,
-        "fsync" => SyncPolicy::Fsync,
-        "none" => SyncPolicy::None,
-        other => {
-            eprintln!("error: unknown sync policy '{other}'");
+    let mut sync_policy = SyncPolicy::parse(s_cfg.storage.sync.as_deref().unwrap_or("fdatasync"))
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
             process::exit(2);
-        }
-    };
+        });
     let mut max_group_commit: usize = s_cfg.storage.max_group_commit.unwrap_or(256);
     let mut max_hot_transfers: usize = s_cfg.storage.max_hot_transfers.unwrap_or(0);
     let mut retention_mode_str = s_cfg
@@ -256,15 +214,10 @@ fn main() {
             }
             "--sync" => {
                 i += 1;
-                sync_policy = match req_arg(&args, i, "--sync") {
-                    "fdatasync" => SyncPolicy::Fdatasync,
-                    "fsync" => SyncPolicy::Fsync,
-                    "none" => SyncPolicy::None,
-                    other => {
-                        eprintln!("error: unknown sync policy '{other}'");
-                        process::exit(2);
-                    }
-                };
+                sync_policy = SyncPolicy::parse(req_arg(&args, i, "--sync")).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    process::exit(2);
+                });
                 i += 1;
             }
             "--max-group-commit" => {
@@ -335,24 +288,10 @@ fn main() {
             "--allowed-replicas" => {
                 i += 1;
                 let raw = req_arg(&args, i, "--allowed-replicas");
-                let mut ids = Vec::new();
-                for tok in raw.split(',') {
-                    let trimmed = tok.trim();
-                    let id: u64 = trimmed.parse().unwrap_or_else(|_| {
-                        eprintln!("error: invalid replica id '{tok}' in --allowed-replicas");
-                        process::exit(2);
-                    });
-                    if id == 0 {
-                        eprintln!("error: --allowed-replicas must not contain 0");
-                        process::exit(2);
-                    }
-                    ids.push(id);
-                }
-                if ids.is_empty() {
-                    eprintln!("error: --allowed-replicas requires at least one replica ID");
+                allowed_replicas = Some(parse_allowed_replicas_csv(raw).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
                     process::exit(2);
-                }
-                allowed_replicas = Some(ids);
+                }));
                 i += 1;
             }
             "--min-sync-replicas" => {
@@ -384,49 +323,34 @@ fn main() {
         eprintln!("error: --min-sync-replicas > 0 requires durable WAL (--data-dir)");
         process::exit(2);
     }
-    let is_follower_role = matches!(role_str.as_str(), "follower" | "replica");
-    let effective_self_id = replica_id_opt.or_else(|| is_follower_role.then_some(2));
-    if let Some(ref ids) = allowed_replicas {
-        let mut unique = std::collections::HashSet::with_capacity(ids.len());
-        for &id in ids {
-            if !unique.insert(id) {
-                eprintln!("error: --allowed-replicas contains duplicate replica ID {id}");
-                process::exit(2);
-            }
-        }
-        if min_sync_replicas > 0 {
-            let effective_peers = match effective_self_id {
-                Some(self_id) => unique.iter().filter(|&&id| id != self_id).count(),
-                None => unique.len(),
-            };
-            if effective_peers < min_sync_replicas {
-                eprintln!(
-                    "error: --min-sync-replicas ({min_sync_replicas}) exceeds available peer count ({effective_peers}) in --allowed-replicas"
-                );
-                process::exit(2);
-            }
-        }
-    }
-    let replica_id: u64 = replica_id_opt.unwrap_or(2);
-
-    let role = match role_str.as_str() {
-        "primary" | "leader" => NodeRole::Primary { term },
-        "follower" | "replica" => {
-            if leader_addr_raw.is_none() {
-                eprintln!("error: --role follower requires --leader-addr <HOST:PORT>");
-                process::exit(2);
-            }
-            if data_dir.is_none() {
-                eprintln!("error: --role follower requires durable WAL (--data-dir)");
-                process::exit(2);
-            }
-            NodeRole::Follower { term }
-        }
-        other => {
-            eprintln!("error: --role must be 'primary' or 'follower', got '{other}'");
+    let role = NodeRole::parse(&role_str, term).unwrap_or_else(|e| {
+        eprintln!("error: --role {e}");
+        process::exit(2);
+    });
+    let is_follower_role = !role.is_primary();
+    if is_follower_role {
+        if leader_addr_raw.is_none() {
+            eprintln!("error: --role follower requires --leader-addr <HOST:PORT>");
             process::exit(2);
         }
-    };
+        if data_dir.is_none() {
+            eprintln!("error: --role follower requires durable WAL (--data-dir)");
+            process::exit(2);
+        }
+    }
+    if let Some(ref ids) = allowed_replicas
+        && let Err(e) = validate_replication_quorum(
+            ids,
+            min_sync_replicas,
+            replica_id_opt,
+            is_follower_role,
+            "--allowed-replicas",
+        )
+    {
+        eprintln!("error: {e}");
+        process::exit(2);
+    }
+    let replica_id: u64 = replica_id_opt.unwrap_or(2);
 
     // Parse `--leader-addr` as a dynamic NetEndpoint (re-resolved per connect; preserves DNS hostname for TLS SNI).
     let leader_ep: Option<NetEndpoint> = leader_addr_raw.as_deref().map(|raw| {
@@ -437,68 +361,51 @@ fn main() {
     });
 
     // Resolve all secrets and validate/build TLS configs BEFORE opening storage or locking `data_dir`.
-    let resolve_secret = |env_name: &str, file_path: Option<&PathBuf>| -> Option<String> {
-        env::var(env_name)
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                file_path.map(|p| {
-                    read_secret_file(p).unwrap_or_else(|e| {
-                        eprintln!("error: {e}");
-                        process::exit(2);
-                    })
-                })
-            })
+    let load_sec = |env_name: &str, file_path: Option<&PathBuf>| -> Option<String> {
+        resolve_secret(env_name, file_path.map(PathBuf::as_path)).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(2);
+        })
     };
-    let api_token = resolve_secret("ANVIL_API_TOKEN", s_cfg.auth.api_token_file.as_ref());
-    let admin_token = resolve_secret("ANVIL_ADMIN_TOKEN", s_cfg.auth.admin_token_file.as_ref());
-    let repl_tok = resolve_secret(
+    let api_token = load_sec("ANVIL_API_TOKEN", s_cfg.auth.api_token_file.as_ref());
+    let admin_token = load_sec("ANVIL_ADMIN_TOKEN", s_cfg.auth.admin_token_file.as_ref());
+    let repl_tok = load_sec(
         "ANVIL_REPLICATION_TOKEN",
         s_cfg.auth.replication_token_file.as_ref(),
     );
-    let leader_client_id = match (leader_tls_cert.as_deref(), leader_tls_key.as_deref()) {
-        (Some(c), Some(k)) => Some((c, k)),
-        (None, None) => None,
-        _ => {
-            eprintln!("error: --leader-tls-cert and --leader-tls-key must be set together");
-            process::exit(2);
-        }
-    };
-    if (leader_client_id.is_some() || leader_tls_sni.is_some()) && leader_tls_ca.is_none() {
-        eprintln!("error: --leader-tls-ca is required when configuring leader TLS/mTLS");
+    let leader_tls_paths = validate_private_client_tls(
+        leader_tls_ca.as_deref(),
+        leader_tls_cert.as_deref(),
+        leader_tls_key.as_deref(),
+        leader_tls_sni.as_deref(),
+        "--leader-tls-",
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("error: {e}");
         process::exit(2);
-    }
-    if let Some(ref sni) = leader_tls_sni
-        && let Err(e) = anvil::tls::parse_server_name(sni)
-    {
-        eprintln!("error: invalid --leader-tls-server-name '{sni}': {e}");
-        process::exit(2);
-    }
-    let leader_tls = leader_tls_ca.as_deref().map(|ca| {
-        build_client_tls_config(Some(ca), leader_client_id).unwrap_or_else(|e| {
+    });
+    let leader_tls = leader_tls_paths.map(|(ca, id)| {
+        build_client_tls_config(Some(ca), id).unwrap_or_else(|e| {
             eprintln!("fatal: failed to load leader TLS config: {e}");
             process::exit(1);
         })
     });
-    if tls_client_ca.is_some() && (tls_cert.is_none() || tls_key.is_none()) {
-        eprintln!(
-            "error: --tls-client-ca requires both --tls-cert and --tls-key (refusing cleartext fail-open)"
-        );
+    let server_tls_paths = validate_server_tls_paths(
+        tls_cert.as_deref(),
+        tls_key.as_deref(),
+        tls_client_ca.as_deref(),
+        "--tls-",
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("error: {e}");
         process::exit(2);
-    }
-    let tls_server_cfg = match (&tls_cert, &tls_key) {
-        (Some(cert), Some(key)) => Some(
-            build_server_tls_config(cert, key, tls_client_ca.as_deref()).unwrap_or_else(|e| {
-                eprintln!("fatal: failed to load TLS configuration: {e}");
-                process::exit(1);
-            }),
-        ),
-        (None, None) => None,
-        _ => {
-            eprintln!("error: --tls-cert and --tls-key must be provided together");
-            process::exit(2);
-        }
-    };
+    });
+    let tls_server_cfg = server_tls_paths.map(|(cert, key, ca)| {
+        build_server_tls_config(cert, key, ca).unwrap_or_else(|e| {
+            eprintln!("fatal: failed to load TLS configuration: {e}");
+            process::exit(1);
+        })
+    });
 
     let persist_data_dir = data_dir.clone();
     let mut cfg = match data_dir {
@@ -507,18 +414,11 @@ fn main() {
     };
     cfg.sync_policy = sync_policy;
     cfg.max_hot_transfers = max_hot_transfers;
-    cfg.retention_mode = match retention_mode_str.as_str() {
-        "cold-sstable" | "sstable" => RetentionMode::ColdSstable,
-        "hybrid-cdc" | "hybrid" => RetentionMode::HybridExternalCdc {
-            retain_recent: hot_retain,
-        },
-        other => {
-            eprintln!(
-                "error: --retention-mode must be 'cold-sstable' or 'hybrid-cdc', got '{other}'"
-            );
+    cfg.retention_mode =
+        RetentionMode::parse(&retention_mode_str, hot_retain).unwrap_or_else(|e| {
+            eprintln!("error: --retention-mode {e}");
             process::exit(2);
-        }
-    };
+        });
     cfg.auto_compact_cold_tables = auto_compact_tables;
     cfg.role = role;
     cfg.replication_policy = ReplicationPolicy {

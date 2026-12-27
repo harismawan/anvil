@@ -19,12 +19,12 @@ use crate::domain::customer::{CustomerStatus, KycTier};
 use crate::domain::statement::{AccountStatement, build_account_statement};
 use crate::domain::transfer::{Transfer, TransferFlags, TransferStatus};
 use crate::error::{BankError, BankResult, ErrorCode};
-use crate::hash::{Sha256, crc32c, crc32c_update, hex_encode};
+use crate::hash::hex_encode;
 use crate::protocol::NetEndpoint;
 use crate::protocol::binary::BinaryClient;
 use crate::storage::codec::BinReader;
 use crate::storage::wal::{
-    GENESIS_HASH, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION, WalRecord, WalRecordType,
+    GENESIS_HASH, WalRecord, WalRecordType, parse_and_verify_wal_frame_exact,
 };
 use crate::types::{AccountId, Amount, Currency, FixedStr, LedgerId, Lsn, TimestampNs, TransferId};
 use std::collections::VecDeque;
@@ -176,84 +176,30 @@ pub fn verify_and_decode_raw_wal_frame(
     expected_lsn: Option<Lsn>,
     expected_prev_hash: Option<[u8; 32]>,
 ) -> BankResult<WalRecord> {
-    if frame.len() < WAL_HEADER_SIZE {
-        return Err(BankError::new(
-            ErrorCode::CorruptRecord,
-            "CDC WAL frame shorter than 96-byte header",
-        ));
-    }
-    let hdr = &frame[0..WAL_HEADER_SIZE];
-    if hdr[0..4] != WAL_MAGIC || hdr[4] != WAL_VERSION {
-        return Err(BankError::new(
-            ErrorCode::CorruptRecord,
-            "CDC WAL frame has invalid magic/version",
-        ));
-    }
-    let record_type = WalRecordType::from_u8(hdr[5])?;
-    let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-    let timestamp_ns = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-    let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
-    let stored_crc = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
-
-    if frame.len() != WAL_HEADER_SIZE + payload_len {
-        return Err(BankError::new(
-            ErrorCode::CorruptRecord,
-            format!(
-                "CDC WAL frame length mismatch at LSN {lsn}: got {}, expected {}",
-                frame.len(),
-                WAL_HEADER_SIZE + payload_len
-            ),
-        ));
-    }
+    let f = parse_and_verify_wal_frame_exact(frame, "CDC WAL")?;
     if let Some(exp) = expected_lsn
-        && lsn != exp
+        && f.lsn != exp
     {
         return Err(BankError::new(
             ErrorCode::HashChainBroken,
-            format!("CDC WAL LSN discontinuity: expected {exp}, got {lsn}"),
+            format!("CDC WAL LSN discontinuity: expected {exp}, got {}", f.lsn),
         ));
     }
-
-    let payload = &frame[WAL_HEADER_SIZE..];
-    if crc32c_update(crc32c(&hdr[0..28]), payload) != stored_crc {
-        return Err(BankError::new(
-            ErrorCode::ChecksumMismatch,
-            format!("CDC WAL CRC32C mismatch at LSN {lsn}"),
-        ));
-    }
-
-    let mut prev_hash = [0u8; 32];
-    prev_hash.copy_from_slice(&hdr[32..64]);
-    let mut record_hash = [0u8; 32];
-    record_hash.copy_from_slice(&hdr[64..96]);
-
     if let Some(exp_prev) = expected_prev_hash
-        && prev_hash != exp_prev
+        && f.prev_hash != exp_prev
     {
         return Err(BankError::new(
             ErrorCode::HashChainBroken,
-            format!("CDC WAL prev_hash mismatch at LSN {lsn}"),
+            format!("CDC WAL prev_hash mismatch at LSN {}", f.lsn),
         ));
     }
-
-    let mut h = Sha256::new();
-    h.update(&prev_hash);
-    h.update(&hdr[0..32]);
-    h.update(payload);
-    if h.finalize() != record_hash {
-        return Err(BankError::new(
-            ErrorCode::HashChainBroken,
-            format!("CDC WAL SHA-256 digest mismatch at LSN {lsn}"),
-        ));
-    }
-
     Ok(WalRecord {
-        lsn,
-        timestamp_ns,
-        record_type,
-        prev_hash,
-        record_hash,
-        payload: payload.to_vec(),
+        lsn: f.lsn,
+        timestamp_ns: f.timestamp_ns,
+        record_type: f.record_type,
+        prev_hash: f.prev_hash,
+        record_hash: f.record_hash,
+        payload: f.payload.to_vec(),
     })
 }
 
@@ -399,35 +345,11 @@ fn emit_wal_record_sql(
         }
         WalRecordType::CreateAccount => {
             let a = r.read_account()?;
-            let _ = writeln!(
+            write_insert_account_sql(
                 sql,
-                "INSERT INTO anvil_accounts \
-                 (shard_id, account_id, customer_id, ledger_id, product_id, account_type, flags, \
-                  debits_posted, credits_posted, debits_pending, credits_pending, \
-                  overdraft_limit, min_balance, max_single_debit, accrued_interest_nano, \
-                  last_accrual_day, last_fee_day, code, name, created_at_ns, updated_at_ns) \
-                 VALUES ({shard_id}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) \
-                 ON CONFLICT (shard_id, account_id) DO NOTHING;",
-                a.id,
-                a.customer_id,
-                a.ledger_id,
-                a.product_id,
-                sql_quote_str(a.account_type.as_str()),
-                a.flags.bits(),
-                a.balances.debits_posted,
-                a.balances.credits_posted,
-                a.balances.debits_pending,
-                a.balances.credits_pending,
-                a.overdraft_limit,
-                a.min_balance,
-                a.max_single_debit,
-                a.accrued_interest_nano,
-                a.last_accrual_day,
-                a.last_fee_day,
-                a.code,
-                sql_quote_str(a.name.as_str()),
-                a.created_at_ns,
-                a.updated_at_ns
+                shard_id,
+                &a,
+                "ON CONFLICT (shard_id, account_id) DO NOTHING;",
             );
         }
         WalRecordType::UpdateAccount => {
@@ -456,16 +378,9 @@ fn emit_wal_record_sql(
         }
         WalRecordType::UpsertMigratedAccount => {
             let a = r.read_account()?;
-            // Preserve existing posted/pending cumulative counters and created_at_ns if re-activating a stub!
-            let _ = writeln!(
-                sql,
-                "INSERT INTO anvil_accounts \
-                 (shard_id, account_id, customer_id, ledger_id, product_id, account_type, flags, \
-                  debits_posted, credits_posted, debits_pending, credits_pending, \
-                  overdraft_limit, min_balance, max_single_debit, accrued_interest_nano, \
-                  last_accrual_day, last_fee_day, code, name, created_at_ns, updated_at_ns) \
-                 VALUES ({shard_id}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) \
-                 ON CONFLICT (shard_id, account_id) DO UPDATE SET \
+            // Preserve existing posted/pending cumulative counters and created_at_ns if re-activating a stub.
+            let conflict_clause = format!(
+                "ON CONFLICT (shard_id, account_id) DO UPDATE SET \
                    customer_id = EXCLUDED.customer_id, \
                    product_id = EXCLUDED.product_id, \
                    flags = EXCLUDED.flags, \
@@ -479,28 +394,9 @@ fn emit_wal_record_sql(
                    name = EXCLUDED.name, \
                    updated_at_ns = EXCLUDED.updated_at_ns \
                  WHERE COALESCE((SELECT last_lsn FROM anvil_cdc_checkpoints WHERE shard_id = {shard_id}), 0) < {};",
-                a.id,
-                a.customer_id,
-                a.ledger_id,
-                a.product_id,
-                sql_quote_str(a.account_type.as_str()),
-                a.flags.bits(),
-                a.balances.debits_posted,
-                a.balances.credits_posted,
-                a.balances.debits_pending,
-                a.balances.credits_pending,
-                a.overdraft_limit,
-                a.min_balance,
-                a.max_single_debit,
-                a.accrued_interest_nano,
-                a.last_accrual_day,
-                a.last_fee_day,
-                a.code,
-                sql_quote_str(a.name.as_str()),
-                a.created_at_ns,
-                a.updated_at_ns,
                 rec.lsn
             );
+            write_insert_account_sql(sql, shard_id, &a, &conflict_clause);
         }
         WalRecordType::CommitTransferBatch => {
             let count = r.read_u32_count(100)?;
@@ -599,6 +495,39 @@ fn emit_wal_record_sql(
         }
     }
     Ok(())
+}
+
+fn write_insert_account_sql(sql: &mut String, shard_id: u32, a: &Account, conflict_clause: &str) {
+    let _ = writeln!(
+        sql,
+        "INSERT INTO anvil_accounts \
+         (shard_id, account_id, customer_id, ledger_id, product_id, account_type, flags, \
+          debits_posted, credits_posted, debits_pending, credits_pending, \
+          overdraft_limit, min_balance, max_single_debit, accrued_interest_nano, \
+          last_accrual_day, last_fee_day, code, name, created_at_ns, updated_at_ns) \
+         VALUES ({shard_id}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) \
+         {conflict_clause}",
+        a.id,
+        a.customer_id,
+        a.ledger_id,
+        a.product_id,
+        sql_quote_str(a.account_type.as_str()),
+        a.flags.bits(),
+        a.balances.debits_posted,
+        a.balances.credits_posted,
+        a.balances.debits_pending,
+        a.balances.credits_pending,
+        a.overdraft_limit,
+        a.min_balance,
+        a.max_single_debit,
+        a.accrued_interest_nano,
+        a.last_accrual_day,
+        a.last_fee_day,
+        a.code,
+        sql_quote_str(a.name.as_str()),
+        a.created_at_ns,
+        a.updated_at_ns
+    );
 }
 
 fn flush_standard_posted_batch(shard_id: u32, posted_buf: &mut Vec<Transfer>, sql: &mut String) {
@@ -887,17 +816,11 @@ impl PostgresSink {
                AND lsn <= {up_to_lsn} AND timestamp_ns <= {to_ts_ns} \
              ORDER BY timestamp_ns ASC, lsn ASC, transfer_id ASC;"
         );
-        let rows = self.conn.query_rows(&sql)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            if row.len() < 14 {
-                return Err(BankError::new(
-                    ErrorCode::ProtocolError,
-                    "unexpected column count from PostgreSQL anvil_transfers query",
-                ));
-            }
-            out.push(decode_pg_transfer_row(&row)?);
-        }
+        let mut out = Vec::new();
+        self.conn.query_rows_with(&sql, |row| {
+            out.push(decode_pg_transfer_bytes(row)?);
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -913,12 +836,6 @@ impl PostgresSink {
     }
 
     /// Execute cluster-wide 1-RTT atomic MVCC snapshot query on an existing [`PgConnection`].
-    ///
-    /// A single PostgreSQL `SELECT` statement executes under one consistent MVCC snapshot
-    /// across both `anvil_cdc_checkpoints` and `anvil_transfers` — providing identical
-    /// snapshot consistency to `BEGIN REPEATABLE READ READ ONLY; SELECT ...; SELECT ...; COMMIT;`
-    /// while eliminating 3 network round-trips and using a session-cached generic `PREPARE`
-    /// plan (`anvil_ryow_v1`) to eliminate ~90% of PostgreSQL query planning CPU.
     pub fn query_cluster_account_transfers_snapshot_on(
         conn: &mut PgConnection,
         account_id: AccountId,
@@ -926,36 +843,14 @@ impl PostgresSink {
     ) -> BankResult<ClusterTransferSnapshot> {
         let migration_code = crate::domain::transfer::transfer_code::SHARD_MIGRATION;
         let prepare_sql = format!(
-            "PREPARE anvil_ryow_v1(NUMERIC, NUMERIC) AS \
-             SELECT 0, shard_id::NUMERIC, last_lsn::NUMERIC, \
-                    NULL::NUMERIC, NULL::BIGINT, NULL::NUMERIC, NULL::NUMERIC, NULL::NUMERIC, \
-                    NULL::BIGINT, NULL::INTEGER, NULL::BIGINT, NULL::TEXT, NULL::NUMERIC, \
-                    NULL::NUMERIC, NULL::TEXT \
-             FROM anvil_cdc_checkpoints \
-             UNION ALL \
-             SELECT 1, transfer_id, debit_account_id, credit_account_id, ledger_id, \
-                    requested_amount, amount, pending_id, timeout_secs, code, flags, \
-                    status, lsn, timestamp_ns, memo \
-             FROM anvil_transfers \
-             WHERE (debit_account_id = $1 OR credit_account_id = $1) \
-               AND timestamp_ns <= $2 \
-               AND code <> {migration_code};"
+            "PREPARE anvil_ryow_v1(NUMERIC, NUMERIC) AS {}",
+            ryow_snapshot_select_sql("$1", "$2", migration_code)
         );
         let exec_sql = format!("EXECUTE anvil_ryow_v1({account_id},{to_ts_ns});");
-        let fallback_sql = format!(
-            "SELECT 0, shard_id::NUMERIC, last_lsn::NUMERIC, \
-                    NULL::NUMERIC, NULL::BIGINT, NULL::NUMERIC, NULL::NUMERIC, NULL::NUMERIC, \
-                    NULL::BIGINT, NULL::INTEGER, NULL::BIGINT, NULL::TEXT, NULL::NUMERIC, \
-                    NULL::NUMERIC, NULL::TEXT \
-             FROM anvil_cdc_checkpoints \
-             UNION ALL \
-             SELECT 1, transfer_id, debit_account_id, credit_account_id, ledger_id, \
-                    requested_amount, amount, pending_id, timeout_secs, code, flags, \
-                    status, lsn, timestamp_ns, memo \
-             FROM anvil_transfers \
-             WHERE (debit_account_id = {account_id} OR credit_account_id = {account_id}) \
-               AND timestamp_ns <= {to_ts_ns} \
-               AND code <> {migration_code};"
+        let fallback_sql = ryow_snapshot_select_sql(
+            &account_id.to_string(),
+            &to_ts_ns.to_string(),
+            migration_code,
         );
         let mut ckpts = Vec::new();
         let mut txs = Vec::new();
@@ -1016,24 +911,16 @@ impl PostgresSink {
         conn: &mut PgConnection,
         transfer_id: TransferId,
     ) -> BankResult<Option<Transfer>> {
-        let prepare_sql = "PREPARE anvil_tx_by_id_v1(NUMERIC) AS \
-             SELECT transfer_id, debit_account_id, credit_account_id, ledger_id, requested_amount, \
-                    amount, pending_id, timeout_secs, code, flags, status, lsn, timestamp_ns, memo \
-             FROM anvil_transfers \
-             WHERE transfer_id = $1 \
-             LIMIT 1;";
-        let exec_sql = format!("EXECUTE anvil_tx_by_id_v1({transfer_id});");
-        let fallback_sql = format!(
-            "SELECT transfer_id, debit_account_id, credit_account_id, ledger_id, requested_amount, \
-                    amount, pending_id, timeout_secs, code, flags, status, lsn, timestamp_ns, memo \
-             FROM anvil_transfers \
-             WHERE transfer_id = {transfer_id} \
-             LIMIT 1;"
+        let prepare_sql = format!(
+            "PREPARE anvil_tx_by_id_v1(NUMERIC) AS {}",
+            tx_by_id_select_sql("$1")
         );
+        let exec_sql = format!("EXECUTE anvil_tx_by_id_v1({transfer_id});");
+        let fallback_sql = tx_by_id_select_sql(&transfer_id.to_string());
         let mut found: Option<Transfer> = None;
         conn.query_prepared_with(
             "anvil_tx_by_id_v1",
-            prepare_sql,
+            &prepare_sql,
             &exec_sql,
             &fallback_sql,
             |row| {
@@ -1055,9 +942,8 @@ impl PostgresSink {
              WHERE shard_id = {shard_id} \
              GROUP BY ledger_id ORDER BY ledger_id ASC;"
         );
-        let rows = self.conn.query_rows(&sql)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut out = Vec::new();
+        self.conn.query_rows_with(&sql, |row| {
             if row.len() < 6 {
                 return Err(BankError::new(
                     ErrorCode::ProtocolError,
@@ -1065,14 +951,15 @@ impl PostgresSink {
                 ));
             }
             out.push(PgLedgerReconcileRow {
-                ledger_id: parse_col_u64(&row[0])? as u32,
-                total_debits_posted: parse_col_u128(&row[1])?,
-                total_credits_posted: parse_col_u128(&row[2])?,
-                total_debits_pending: parse_col_u128(&row[3])?,
-                total_credits_pending: parse_col_u128(&row[4])?,
-                account_count: parse_col_u64(&row[5])?,
+                ledger_id: parse_bytes_u64(row[0])? as u32,
+                total_debits_posted: parse_bytes_u128(row[1])?,
+                total_credits_posted: parse_bytes_u128(row[2])?,
+                total_debits_pending: parse_bytes_u128(row[3])?,
+                total_credits_pending: parse_bytes_u128(row[4])?,
+                account_count: parse_bytes_u64(row[5])?,
             });
-        }
+            Ok(())
+        })?;
         Ok(out)
     }
 }
@@ -1087,14 +974,24 @@ impl CdcSink for PostgresSink {
         let sql = format!(
             "SELECT last_lsn, head_hash FROM anvil_cdc_checkpoints WHERE shard_id = {shard_id};"
         );
-        let rows = self.conn.query_rows(&sql)?;
-        let Some(row) = rows.first() else {
-            return Ok((0, GENESIS_HASH));
-        };
-        let lsn = parse_col_u64(&row[0])?;
-        let hash_hex = row[1].as_deref().unwrap_or("");
-        let hash = decode_hex_32(hash_hex)?;
-        Ok((lsn, hash))
+        let mut ckpt: Option<(Lsn, [u8; 32])> = None;
+        self.conn.query_rows_with(&sql, |row| {
+            if ckpt.is_none() {
+                if row.len() < 2 {
+                    return Err(BankError::new(
+                        ErrorCode::ProtocolError,
+                        "unexpected column count from PostgreSQL checkpoint query",
+                    ));
+                }
+                let lsn = parse_bytes_u64(row[0])?;
+                let hash_hex = row[1]
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                ckpt = Some((lsn, decode_hex_32(hash_hex)?));
+            }
+            Ok(())
+        })?;
+        Ok(ckpt.unwrap_or((0, GENESIS_HASH)))
     }
 
     fn apply_batch(&mut self, shard_id: u32, records: &[WalRecord]) -> BankResult<Lsn> {
@@ -1411,13 +1308,6 @@ impl CdcWorker {
                 let mut active_epoch: u64 = 0;
                 let mut coalesce_enabled = true;
                 let mut last_err_log = std::time::Instant::now() - Duration::from_secs(60);
-                let mut log_err = |msg: &str| {
-                    let now = std::time::Instant::now();
-                    if now.duration_since(last_err_log) >= Duration::from_secs(5) {
-                        eprintln!("[anvil-cdc shard={shard_id}] {msg}");
-                        last_err_log = now;
-                    }
-                };
 
                 loop {
                     let mut batch = {
@@ -1475,7 +1365,11 @@ impl CdcWorker {
                         }
                         Err(e) => {
                             coalesce_enabled = false;
-                            log_err(&format!("PostgreSQL apply_batch failed: {e}"));
+                            log_cdc_err_throttled(
+                                shard_id,
+                                &mut last_err_log,
+                                &format!("PostgreSQL apply_batch failed: {e}"),
+                            );
                             // CRITICAL (D-08): Reconnect to PostgreSQL & reload durable
                             // checkpoint so transient drops never permanently stall CDC!
                             if sink.reconnect().is_ok()
@@ -1524,31 +1418,20 @@ impl CdcWorker {
                 let mut highest_seen_term: u64 = 0;
                 let mut last_higher_term_probe = std::time::Instant::now();
                 let mut last_err_log = std::time::Instant::now() - Duration::from_secs(60);
-                let mut log_err = |msg: &str| {
-                    let now = std::time::Instant::now();
-                    if now.duration_since(last_err_log) >= Duration::from_secs(5) {
-                        eprintln!("[anvil-cdc shard={shard_id}] {msg}");
-                        last_err_log = now;
-                    }
-                };
 
                 while !fetch_stop.load(Ordering::Relaxed) {
-                    // Sync cursor rewind if Stage 2 hit a PostgreSQL error & reloaded checkpoint.
                     {
                         let st = fetch_pipe.state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.closed {
                             break;
                         }
-                        if st.epoch != local_epoch {
-                            if let Some((rk_lsn, rk_hash)) = st.reset_cursor {
-                                fetch_cursor_lsn = rk_lsn;
-                                fetch_cursor_hash = rk_hash;
-                                if last_acked_lsn > rk_lsn {
-                                    last_acked_lsn = rk_lsn;
-                                }
-                            }
-                            local_epoch = st.epoch;
-                        }
+                        apply_cdc_rewind_if_needed(
+                            &st,
+                            &mut local_epoch,
+                            &mut fetch_cursor_lsn,
+                            &mut fetch_cursor_hash,
+                            &mut last_acked_lsn,
+                        );
                     }
 
                     if client.is_none() {
@@ -1567,25 +1450,26 @@ impl CdcWorker {
                                 if term > highest_seen_term {
                                     highest_seen_term = term;
                                 }
-                                // Reset `last_acked_lsn` so the uniform post-commit ACK
-                                // block below sends `AckCdcLsn(committed)` to the new Primary.
                                 last_acked_lsn = 0;
                                 active_ep = Some(ep);
                                 client = Some(c);
                                 last_higher_term_probe = std::time::Instant::now();
                             }
                             Err(e) => {
-                                log_err(&format!(
-                                    "primary discovery across {} replica(s) failed: {e}",
-                                    anvil_endpoints.len()
-                                ));
+                                log_cdc_err_throttled(
+                                    shard_id,
+                                    &mut last_err_log,
+                                    &format!(
+                                        "primary discovery across {} replica(s) failed: {e}",
+                                        anvil_endpoints.len()
+                                    ),
+                                );
                                 thread::sleep(Duration::from_millis(100));
                                 continue;
                             }
                         }
                     }
 
-                    // Flush any newly committed PG checkpoint to Anvil Hot Core before fetching.
                     let committed = fetch_lsn_gauge.load(Ordering::Acquire);
                     if committed > last_acked_lsn {
                         let c = client.as_mut().unwrap();
@@ -1594,7 +1478,11 @@ impl CdcWorker {
                                 last_acked_lsn = committed;
                             }
                             Err(e) => {
-                                log_err(&format!("AckCdcLsn({committed}) failed: {e}"));
+                                log_cdc_err_throttled(
+                                    shard_id,
+                                    &mut last_err_log,
+                                    &format!("AckCdcLsn({committed}) failed: {e}"),
+                                );
                                 client = None;
                                 active_ep = None;
                                 thread::sleep(Duration::from_millis(100));
@@ -1603,8 +1491,6 @@ impl CdcWorker {
                         }
                     }
 
-                    // Use a shorter poll wait while Stage 2 still has unacked in-flight batches
-                    // so post-commit `AckCdcLsn` propagates within <=10ms at burst boundaries.
                     let wait_ms = if fetch_cursor_lsn > last_acked_lsn {
                         10
                     } else {
@@ -1620,10 +1506,14 @@ impl CdcWorker {
                     ) {
                         Ok((leader_term, raw_frames)) => {
                             if leader_term < highest_seen_term {
-                                log_err(&format!(
-                                    "connected node {:?} reported stale term {leader_term} < {highest_seen_term}; re-discovering Primary",
-                                    active_ep
-                                ));
+                                log_cdc_err_throttled(
+                                    shard_id,
+                                    &mut last_err_log,
+                                    &format!(
+                                        "connected node {:?} reported stale term {leader_term} < {highest_seen_term}; re-discovering Primary",
+                                        active_ep
+                                    ),
+                                );
                                 client = None;
                                 active_ep = None;
                                 continue;
@@ -1682,7 +1572,11 @@ impl CdcWorker {
                                         decoded.push(rec);
                                     }
                                     Err(e) => {
-                                        log_err(&format!("WAL frame verification failed: {e}"));
+                                        log_cdc_err_throttled(
+                                            shard_id,
+                                            &mut last_err_log,
+                                            &format!("WAL frame verification failed: {e}"),
+                                        );
                                         decode_ok = false;
                                         break;
                                     }
@@ -1698,23 +1592,19 @@ impl CdcWorker {
                             let next_lsn = decoded.last().unwrap().lsn;
                             let next_hash = decoded.last().unwrap().record_hash;
 
-                            // Enqueue verified batch into bounded 2-slot pipeline for Stage 2.
                             let mut st = fetch_pipe.state.lock().unwrap_or_else(|e| e.into_inner());
                             let mut enqueued = false;
                             loop {
                                 if fetch_stop.load(Ordering::Relaxed) || st.closed {
                                     break;
                                 }
-                                if st.epoch != local_epoch {
-                                    // Stage 2 rewound due to a PG error; discard stale batch.
-                                    if let Some((rk_lsn, rk_hash)) = st.reset_cursor {
-                                        fetch_cursor_lsn = rk_lsn;
-                                        fetch_cursor_hash = rk_hash;
-                                        if last_acked_lsn > rk_lsn {
-                                            last_acked_lsn = rk_lsn;
-                                        }
-                                    }
-                                    local_epoch = st.epoch;
+                                if apply_cdc_rewind_if_needed(
+                                    &st,
+                                    &mut local_epoch,
+                                    &mut fetch_cursor_lsn,
+                                    &mut fetch_cursor_hash,
+                                    &mut last_acked_lsn,
+                                ) {
                                     break;
                                 }
                                 if st.queue.len() < MAX_CDC_PIPELINE_BATCHES {
@@ -1740,10 +1630,14 @@ impl CdcWorker {
                             }
                         }
                         Err(e) => {
-                            log_err(&format!(
-                                "fetch_wal_frames from {:?} failed (will rediscover Primary): {e}",
-                                active_ep
-                            ));
+                            log_cdc_err_throttled(
+                                shard_id,
+                                &mut last_err_log,
+                                &format!(
+                                    "fetch_wal_frames from {:?} failed (will rediscover Primary): {e}",
+                                    active_ep
+                                ),
+                            );
                             client = None;
                             active_ep = None;
                             thread::sleep(Duration::from_millis(100));
@@ -1824,35 +1718,21 @@ fn connect_cdc_primary(
                 "CDC worker shutting down",
             ));
         }
-        let conn_res = match tls {
-            Some(tls_cfg) => BinaryClient::connect_tls_endpoint(
-                ep,
-                server_name,
-                Arc::clone(tls_cfg),
-                Duration::from_secs(2),
-                Duration::from_secs(10),
-                None,
-            ),
-            None => BinaryClient::connect_endpoint(
-                ep,
-                Duration::from_secs(2),
-                Duration::from_secs(10),
-                None,
-            ),
-        };
-        let mut c = match conn_res {
+        let mut c = match BinaryClient::connect_endpoint_authenticated(
+            ep,
+            tls,
+            server_name,
+            auth_token,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+            None,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 last_err = Some(e);
                 continue;
             }
         };
-        if let Some(tok) = auth_token
-            && let Err(e) = c.authenticate(tok)
-        {
-            last_err = Some(e);
-            continue;
-        }
         // Peek 1 frame (`acked=0, wait=1ms`) to skip Followers (`NotLeader`), WAL-poisoned
         // nodes (`StorageIo`), diverged old Primaries (`HashChainBroken`), stale terms, AND
         // verify hash-chain continuity if a frame is returned!
@@ -1899,9 +1779,123 @@ fn connect_cdc_primary(
     })
 }
 
-// ============================================================================
-// Parsing Helpers
-// ============================================================================
+/// Probe `endpoints` under Client/Admin scope (`metrics()`) and return a connected,
+/// authenticated [`BinaryClient`] to the healthy Primary with the highest `(term, last_lsn)`.
+pub fn discover_reconcile_primary(
+    endpoints: &[NetEndpoint],
+    tls: Option<&Arc<rustls::ClientConfig>>,
+    server_name: Option<&str>,
+    auth_token: Option<&str>,
+) -> BankResult<BinaryClient> {
+    let mut best: Option<(u64, u64, BinaryClient)> = None;
+    let mut last_err = None;
+
+    for ep in endpoints {
+        let mut client = match BinaryClient::connect_endpoint_authenticated(
+            ep,
+            tls,
+            server_name,
+            auth_token,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            None,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        match client.metrics() {
+            Ok(m) if m.role_is_primary && !m.wal_poisoned => {
+                let rank = (m.term, m.last_lsn);
+                let better = best
+                    .as_ref()
+                    .map(|(bt, bl, _)| rank > (*bt, *bl))
+                    .unwrap_or(true);
+                if better {
+                    best = Some((m.term, m.last_lsn, client));
+                }
+            }
+            Ok(m) => {
+                last_err = Some(BankError::new(
+                    ErrorCode::NotLeader,
+                    format!(
+                        "endpoint {ep} is not a healthy Primary (role_is_primary={}, wal_poisoned={})",
+                        m.role_is_primary, m.wal_poisoned
+                    ),
+                ));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    best.map(|(_, _, c)| c).ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            BankError::new(
+                ErrorCode::ShardUnavailable,
+                "no healthy Primary found among configured --anvil-addr endpoints",
+            )
+        })
+    })
+}
+
+fn ryow_snapshot_select_sql(acct_expr: &str, ts_expr: &str, migration_code: u16) -> String {
+    format!(
+        "SELECT 0, shard_id::NUMERIC, last_lsn::NUMERIC, \
+                NULL::NUMERIC, NULL::BIGINT, NULL::NUMERIC, NULL::NUMERIC, NULL::NUMERIC, \
+                NULL::BIGINT, NULL::INTEGER, NULL::BIGINT, NULL::TEXT, NULL::NUMERIC, \
+                NULL::NUMERIC, NULL::TEXT \
+         FROM anvil_cdc_checkpoints \
+         UNION ALL \
+         SELECT 1, transfer_id, debit_account_id, credit_account_id, ledger_id, \
+                requested_amount, amount, pending_id, timeout_secs, code, flags, \
+                status, lsn, timestamp_ns, memo \
+         FROM anvil_transfers \
+         WHERE (debit_account_id = {acct_expr} OR credit_account_id = {acct_expr}) \
+           AND timestamp_ns <= {ts_expr} \
+           AND code <> {migration_code};"
+    )
+}
+
+fn tx_by_id_select_sql(id_expr: &str) -> String {
+    format!(
+        "SELECT transfer_id, debit_account_id, credit_account_id, ledger_id, requested_amount, \
+                amount, pending_id, timeout_secs, code, flags, status, lsn, timestamp_ns, memo \
+         FROM anvil_transfers \
+         WHERE transfer_id = {id_expr} \
+         LIMIT 1;"
+    )
+}
+
+fn log_cdc_err_throttled(shard_id: u32, last_log: &mut std::time::Instant, msg: &str) {
+    let now = std::time::Instant::now();
+    if now.duration_since(*last_log) >= Duration::from_secs(5) {
+        eprintln!("[anvil-cdc shard={shard_id}] {msg}");
+        *last_log = now;
+    }
+}
+
+fn apply_cdc_rewind_if_needed(
+    st: &CdcPipelineState,
+    local_epoch: &mut u64,
+    cursor_lsn: &mut Lsn,
+    cursor_hash: &mut [u8; 32],
+    last_acked_lsn: &mut Lsn,
+) -> bool {
+    if st.epoch == *local_epoch {
+        return false;
+    }
+    if let Some((rk_lsn, rk_hash)) = st.reset_cursor {
+        *cursor_lsn = rk_lsn;
+        *cursor_hash = rk_hash;
+        if *last_acked_lsn > rk_lsn {
+            *last_acked_lsn = rk_lsn;
+        }
+    }
+    *local_epoch = st.epoch;
+    true
+}
 
 fn parse_bytes_u128(col: Option<&[u8]>) -> BankResult<u128> {
     let s = match col {
@@ -1942,6 +1936,12 @@ fn decode_pg_transfer_bytes(row: &[Option<&[u8]>]) -> BankResult<Transfer> {
         Some(b) => String::from_utf8_lossy(b),
         None => std::borrow::Cow::Borrowed(""),
     };
+    let status = TransferStatus::parse_str(status_str).map_err(|e| {
+        BankError::new(
+            ErrorCode::ProtocolError,
+            format!("{} from PostgreSQL", e.message),
+        )
+    })?;
     Ok(Transfer {
         id: parse_bytes_u128(row[0])?,
         debit_account_id: parse_bytes_u128(row[1])?,
@@ -1953,72 +1953,16 @@ fn decode_pg_transfer_bytes(row: &[Option<&[u8]>]) -> BankResult<Transfer> {
         timeout_secs: parse_bytes_u64(row[7])? as u32,
         code: parse_bytes_u64(row[8])? as u16,
         flags: TransferFlags::from_bits(parse_bytes_u64(row[9])? as u32),
-        status: parse_transfer_status(status_str)?,
+        status,
         lsn: parse_bytes_u64(row[11])?,
         timestamp_ns: parse_bytes_u64(row[12])?,
         memo: FixedStr::from_str_trunc(&memo_cow),
     })
 }
 
-fn parse_col_u128(col: &Option<String>) -> BankResult<u128> {
-    col.as_deref()
-        .unwrap_or("0")
-        .trim()
-        .parse::<u128>()
-        .map_err(|_| BankError::new(ErrorCode::ProtocolError, "invalid u128 from PostgreSQL"))
-}
-
-fn parse_col_u64(col: &Option<String>) -> BankResult<u64> {
-    col.as_deref()
-        .unwrap_or("0")
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| BankError::new(ErrorCode::ProtocolError, "invalid u64 from PostgreSQL"))
-}
-
-fn decode_pg_transfer_row(row: &[Option<String>]) -> BankResult<Transfer> {
-    if row.len() < 14 {
-        return Err(BankError::new(
-            ErrorCode::ProtocolError,
-            "unexpected column count from PostgreSQL anvil_transfers query",
-        ));
-    }
-    Ok(Transfer {
-        id: parse_col_u128(&row[0])?,
-        debit_account_id: parse_col_u128(&row[1])?,
-        credit_account_id: parse_col_u128(&row[2])?,
-        ledger_id: parse_col_u64(&row[3])? as u32,
-        requested_amount: parse_col_u128(&row[4])?,
-        amount: parse_col_u128(&row[5])?,
-        pending_id: parse_col_u128(&row[6])?,
-        timeout_secs: parse_col_u64(&row[7])? as u32,
-        code: parse_col_u64(&row[8])? as u16,
-        flags: TransferFlags::from_bits(parse_col_u64(&row[9])? as u32),
-        status: parse_transfer_status(row[10].as_deref().unwrap_or(""))?,
-        lsn: parse_col_u64(&row[11])?,
-        timestamp_ns: parse_col_u64(&row[12])?,
-        memo: FixedStr::from_str_trunc(row[13].as_deref().unwrap_or("")),
-    })
-}
-
-fn parse_transfer_status(s: &str) -> BankResult<TransferStatus> {
-    match s {
-        "POSTED" => Ok(TransferStatus::Posted),
-        "PENDING" => Ok(TransferStatus::Pending),
-        "PENDING_POSTED" => Ok(TransferStatus::PendingPosted),
-        "PENDING_VOIDED" => Ok(TransferStatus::PendingVoided),
-        "REVERSED" => Ok(TransferStatus::Reversed),
-        "VOID_RECORD" => Ok(TransferStatus::VoidRecord),
-        other => Err(BankError::new(
-            ErrorCode::ProtocolError,
-            format!("unknown transfer status '{other}' from PostgreSQL"),
-        )),
-    }
-}
-
 fn decode_hex_32(s: &str) -> BankResult<[u8; 32]> {
     let s = s.trim();
-    if s.len() != 64 {
+    if s.len() != 64 || !s.is_ascii() {
         return Err(BankError::new(
             ErrorCode::CorruptRecord,
             format!("expected 64-char hex SHA-256 hash, got len {}", s.len()),
