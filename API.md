@@ -1969,7 +1969,7 @@ Response (`200 OK`):
 | **400** | `1002` | `InvalidCurrency` | Unknown or malformed ISO-4217 currency code / decimals out of `0..=8` |
 | **400** | `1003` | `InvalidTimestamp` | Invalid `from`/`to` UNIX nanosecond timestamp |
 | **400** | `1004` | `BatchEmpty` | Empty `transfers: []` batch |
-| **400** | `1005` | `BatchTooLarge` | Batch exceeds `8,192` legs or HTTP body exceeds `4 MiB` (`413` on HTTP body cap) |
+| **400** | `1005` | `BatchTooLarge` | Batch exceeds `8,192` legs |
 | **400** | `1302` | `ProductMismatch` | Account type/ledger/flags incompatible with `product_id` |
 | **400** | `1403` | `SameAccountTransfer` | `debit_account_id == credit_account_id` |
 | **400** | `1404` | `LedgerMismatch` | Debit and credit accounts belong to different `ledger_id`s |
@@ -1977,7 +1977,7 @@ Response (`200 OK`):
 | **400** | `1505` | `PostAmountExceedsPending` | `POST_PENDING` settlement amount exceeds original pending hold |
 | **400** | `1507` | `InvalidTransferFlags` | Mutually exclusive or invalid `TransferFlags` combination |
 | **400** | `1509` | `UnclosedLinkedChain` | Final leg of a batch still has `LINKED` flag set |
-| **400** | `1800` | `ProtocolError` | Malformed HTTP/Binary framing or wire protocol violation |
+| **400** | `1800` | `ProtocolError` | Malformed HTTP/Binary framing, HTTP payload exceeds limit (`413`), or wire protocol violation |
 | **401** | `1808` | `Unauthorized` | Missing authentication token on protected endpoint |
 | **403** | `1412` | `ReservedSystemAccount` | Client attempted to touch `SYSTEM_TRANSIT` / `IS_SYSTEM_GL` / loan debit |
 | **403** | `1511` | `ReservedSystemCode` | Client attempted to spoof system-only `transfer_code` (`5, 6, 7, 8, 13, 15`) |

@@ -13,7 +13,7 @@
 
 use crate::domain::transfer::Transfer;
 use crate::error::{BankError, BankResult, ErrorCode};
-use crate::hash::{Sha256, crc32c_update};
+use crate::hash::{Sha256, crc32c_update, splitmix64};
 use crate::storage::codec::{BinReader, BinWriter};
 use crate::storage::wal::fsync_dir;
 use crate::types::{AccountId, Lsn, TimestampNs, TransferId};
@@ -136,14 +136,6 @@ impl BloomFilter {
     pub fn memory_bytes(&self) -> usize {
         self.bits.len()
     }
-}
-
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
 }
 
 #[inline]
@@ -333,22 +325,7 @@ impl ColdTable {
         let final_path = sst_path(dir, table_id);
         let tmp_path = dir.join(format!("cold-{table_id:08}.sst.tmp"));
 
-        // RAII cleanup guarantees partial `.sst.tmp` files are always unlinked on I/O or ENOSPC error (S-P2-01).
-        struct TmpCleanup<'a> {
-            path: &'a Path,
-            armed: bool,
-        }
-        impl Drop for TmpCleanup<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let _ = fs::remove_file(self.path);
-                }
-            }
-        }
-        let mut tmp_guard = TmpCleanup {
-            path: &tmp_path,
-            armed: true,
-        };
+        let mut tmp_guard = crate::storage::TmpFileGuard::new(tmp_path.clone());
 
         let tmp_file = File::create(&tmp_path)?;
         let mut out = HashingFileWriter::new(tmp_file);
@@ -479,7 +456,7 @@ impl ColdTable {
 
         out.finish_and_sync()?;
         fs::rename(&tmp_path, &final_path)?;
-        tmp_guard.armed = false;
+        tmp_guard.disarm();
         fsync_dir(dir)?;
 
         let file = File::open(&final_path)?;

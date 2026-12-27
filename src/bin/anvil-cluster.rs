@@ -7,13 +7,12 @@
 
 use anvil::{
     AccountFlags, AccountType, CreateAccountInput, Currency, DEFAULT_VIRTUAL_BUCKETS, FixedStr,
-    NetEndpoint, RemoteShardConfig, RemoteShardTemplate, ShardEndpoint, ShardStrategy,
-    ShardedCluster, TransferFlags, TransferInput, build_client_tls_config, transfer_code,
+    RemoteShardTemplate, ShardEndpoint, ShardStrategy, ShardedCluster, TransferFlags,
+    TransferInput, build_optional_private_client_tls, env_non_empty, transfer_code,
 };
 use std::env;
 use std::path::PathBuf;
 use std::process;
-use std::sync::Arc;
 
 fn print_help() {
     eprintln!(
@@ -46,27 +45,6 @@ fn print_help() {
            failover <shard_id> [--force]\n\
            recover                (Resolve interrupted 2PC & bucket migrations)"
     );
-}
-
-fn parse_shard_group(
-    raw: &str,
-    tls: &Option<Arc<rustls::ClientConfig>>,
-    sni: &Option<String>,
-    token: &Option<String>,
-) -> ShardEndpoint {
-    let mut eps: Vec<NetEndpoint> = Vec::new();
-    for tok in raw.split('+') {
-        let ep = NetEndpoint::parse(tok.trim()).unwrap_or_else(die);
-        eps.push(ep);
-    }
-    let mut cfg = RemoteShardConfig::ha_endpoints(eps);
-    if let Some(t) = tls {
-        cfg = cfg.with_tls_opt_sni(Arc::clone(t), sni.clone());
-    }
-    if let Some(tok) = token {
-        cfg = cfg.with_auth_token(tok.clone());
-    }
-    ShardEndpoint::remote_with_config(cfg).unwrap_or_else(die)
 }
 
 fn main() {
@@ -169,43 +147,36 @@ fn main() {
     };
     let rest = &args[i + 1..];
 
-    let strategy = match strategy_name.as_str() {
-        "modulo" => ShardStrategy::Modulo,
-        "hash" => ShardStrategy::Hash,
-        "virtual-buckets" | "virtual_buckets" | "vbucket" => ShardStrategy::VirtualBuckets {
-            num_buckets: virtual_buckets,
-        },
-        other => die(format!("unknown strategy '{other}'")),
-    };
-
-    let client_id = match (tls_cert.as_deref(), tls_key.as_deref()) {
-        (Some(c), Some(k)) => Some((c, k)),
-        (None, None) => None,
-        _ => die("--tls-cert and --tls-key must be specified together"),
-    };
-    if (client_id.is_some() || tls_sni.is_some()) && tls_ca.is_none() {
-        die::<_, ()>("--tls-ca is required whenever --tls-cert/--tls-server-name is specified");
-    }
-    let tls_cfg = tls_ca
-        .as_deref()
-        .map(|ca| build_client_tls_config(Some(ca), client_id).unwrap_or_else(die));
-    let env_non_empty = |k: &str| env::var(k).ok().filter(|s| !s.is_empty());
+    let strategy = ShardStrategy::parse(&strategy_name, virtual_buckets).unwrap_or_else(die);
+    let tls_cfg = build_optional_private_client_tls(
+        tls_ca.as_deref(),
+        tls_cert.as_deref(),
+        tls_key.as_deref(),
+        tls_sni.as_deref(),
+        "--tls-",
+    )
+    .unwrap_or_else(die);
     let auth_token =
         env_non_empty("ANVIL_SHARD_ADMIN_TOKEN").or_else(|| env_non_empty("ANVIL_ADMIN_TOKEN"));
 
-    let endpoints: Vec<ShardEndpoint> = shard_groups_raw
-        .iter()
-        .map(|g| parse_shard_group(g, &tls_cfg, &tls_sni, &auth_token))
-        .collect();
     let tmpl = RemoteShardTemplate {
-        tls: tls_cfg.clone(),
-        server_name: tls_sni.clone(),
-        auth_token: auth_token.clone(),
+        tls: tls_cfg,
+        server_name: tls_sni,
+        auth_token,
         allowed_ips: None,
     };
-    let cluster =
-        ShardedCluster::open_with_remote_template(endpoints, strategy, coord_dir, true, Some(tmpl))
-            .unwrap_or_else(die);
+    let endpoints: Vec<ShardEndpoint> = shard_groups_raw
+        .iter()
+        .map(|g| tmpl.parse_endpoint(g).unwrap_or_else(die))
+        .collect();
+    let cluster = ShardedCluster::open_with_remote_template(
+        endpoints,
+        strategy,
+        coord_dir,
+        true,
+        Some(tmpl.clone()),
+    )
+    .unwrap_or_else(die);
 
     match cmd {
         "register-ledger" => {
@@ -344,7 +315,7 @@ fn main() {
             let group = rest
                 .first()
                 .unwrap_or_else(|| die("usage: add-shard <HOST:PORT[+FOLLOWER,...]>"));
-            let ep = parse_shard_group(group, &tls_cfg, &tls_sni, &auth_token);
+            let ep = tmpl.parse_endpoint(group).unwrap_or_else(die);
             let idx = cluster.add_shard(ep).unwrap_or_else(die);
             println!(
                 "Added shard #{idx} online (total shards={}).",

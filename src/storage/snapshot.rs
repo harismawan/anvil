@@ -16,8 +16,7 @@ use crate::hash::{Sha256, crc32c, crc32c_update};
 use crate::storage::codec::{BinReader, BinWriter};
 use crate::storage::wal::fsync_dir;
 use crate::types::{Amount, Currency, LedgerId, Lsn, TimestampNs, TransferId};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"ASNP";
@@ -67,8 +66,6 @@ pub struct StateSnapshot {
 
 /// Atomically persist `snapshot` into `dir/snap-{lsn:020}.bin`.
 pub fn write_snapshot(dir: &Path, snapshot: &StateSnapshot) -> BankResult<PathBuf> {
-    fs::create_dir_all(dir)?;
-
     let mut w = BinWriter::with_capacity(64 * 1024);
     w.write_u32(snapshot.ledgers.len() as u32);
     for (id, cur) in &snapshot.ledgers {
@@ -141,25 +138,29 @@ pub fn write_snapshot(dir: &Path, snapshot: &StateSnapshot) -> BankResult<PathBu
     full_hdr[64..68].copy_from_slice(&crc.to_le_bytes());
     full_hdr[68..100].copy_from_slice(&sha256);
 
-    let final_path = dir.join(format!("snap-{:020}.bin", snapshot.lsn));
-    let tmp_path = dir.join(format!("snap-{:020}.bin.tmp", snapshot.lsn));
+    let filename = format!("snap-{:020}.bin", snapshot.lsn);
+    crate::storage::atomic_write_file(dir, &filename, &[&full_hdr, payload])
+}
 
-    // Clean up `.tmp` on any write/sync/rename I/O error so ENOSPC never leaks space (S-P2-01).
-    let write_res = (|| -> BankResult<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(&full_hdr)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, &final_path)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
+type SnapshotFileList = (Vec<(Lsn, PathBuf)>, Vec<PathBuf>);
+
+fn list_snapshots(dir: &Path) -> BankResult<SnapshotFileList> {
+    let mut snaps = Vec::new();
+    let mut stale_tmps = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if s.starts_with("snap-") && s.ends_with(".bin.tmp") {
+            stale_tmps.push(entry.path());
+        } else if let Some(rest) = s.strip_prefix("snap-").and_then(|r| r.strip_suffix(".bin"))
+            && let Ok(lsn) = rest.parse::<u64>()
+        {
+            snaps.push((lsn, entry.path()));
+        }
     }
-    fsync_dir(dir)?;
-    Ok(final_path)
+    snaps.sort_by_key(|(lsn, _)| *lsn);
+    Ok((snaps, stale_tmps))
 }
 
 /// Remove superseded `snap-*.bin` files (and any stale `snap-*.bin.tmp`),
@@ -169,24 +170,14 @@ pub fn prune_old_snapshots(dir: &Path, keep_last: usize) -> BankResult<usize> {
         return Ok(0);
     }
     let keep = keep_last.max(1);
-    let mut snaps: Vec<(Lsn, PathBuf)> = Vec::new();
+    let (snaps, stale_tmps) = list_snapshots(dir)?;
     let mut deleted = 0usize;
 
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else { continue };
-        if s.starts_with("snap-") && s.ends_with(".bin.tmp") {
-            let _ = fs::remove_file(entry.path());
-            deleted += 1;
-        } else if let Some(rest) = s.strip_prefix("snap-").and_then(|r| r.strip_suffix(".bin"))
-            && let Ok(lsn) = rest.parse::<u64>()
-        {
-            snaps.push((lsn, entry.path()));
-        }
+    for tmp in stale_tmps {
+        let _ = fs::remove_file(tmp);
+        deleted += 1;
     }
 
-    snaps.sort_by_key(|(lsn, _)| *lsn);
     if snaps.len() > keep {
         let to_remove = snaps.len() - keep;
         for (_, path) in snaps.into_iter().take(to_remove) {
@@ -206,18 +197,7 @@ pub fn load_latest_snapshot(dir: &Path) -> BankResult<Option<StateSnapshot>> {
     if !dir.exists() {
         return Ok(None);
     }
-    let mut candidates: Vec<(Lsn, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else { continue };
-        if let Some(rest) = s.strip_prefix("snap-").and_then(|r| r.strip_suffix(".bin"))
-            && let Ok(lsn) = rest.parse::<u64>()
-        {
-            candidates.push((lsn, entry.path()));
-        }
-    }
-    candidates.sort_by_key(|(lsn, _)| *lsn);
+    let (candidates, _) = list_snapshots(dir)?;
 
     let Some((file_lsn, path)) = candidates.last() else {
         return Ok(None);

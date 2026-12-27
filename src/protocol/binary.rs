@@ -21,9 +21,9 @@ use crate::engine::{BankClient, EngineMetrics, ExecutionOrigin, TransferOutcome}
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::hash::{crc32c, crc32c_update};
 use crate::protocol::{
-    AuthConfig, AuthScope, ConnectionGuard, NetEndpoint, NetStream, complete_client_tls_handshake,
-    complete_server_tls_handshake, connect_tcp_timeout, connect_tcp_timeout_checked,
-    read_exact_incremental,
+    AuthConfig, AuthScope, NetEndpoint, NetStream, accept_server_stream,
+    complete_client_tls_handshake, connect_tcp_timeout, connect_tcp_timeout_checked,
+    drain_active_connections, read_exact_incremental, spawn_tcp_accept_loop,
 };
 use crate::storage::codec::{BinReader, BinWriter};
 use crate::tls::parse_server_name;
@@ -31,10 +31,10 @@ use crate::types::{
     AccountId, Amount, Currency, CustomerId, FixedStr, LedgerId, ProductId, TimestampNs, TransferId,
 };
 use std::io::{self, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const WIRE_MAGIC: [u8; 4] = *b"ANVL";
@@ -185,34 +185,11 @@ impl WireOpcode {
     }
 
     pub const fn is_admin_opcode(self) -> bool {
-        matches!(
-            self,
-            Self::RegisterLedger
-                | Self::CreateProduct
-                | Self::VerifyIntegrity
-                | Self::RunEod
-                | Self::CreateSnapshot
-                | Self::PromoteToPrimary
-                | Self::DemoteToFollower
-                | Self::FollowLeader
-                | Self::SpillColdStorage
-                | Self::CompactColdStorage
-                | Self::PruneWal
-                | Self::SubmitSystemTransfers
-                | Self::SubmitCrossShardTransfers
-                | Self::UpdateAccount
-                | Self::UpdateCustomer
-                | Self::UpsertMigratedAccount
-                | Self::ListAccounts
-                | Self::ListAccountsPage
-                | Self::ListCustomers
-                | Self::ListCustomersPage
-                | Self::DisburseLoan
-        )
+        matches!(self.required_scope(), AuthScope::Admin)
     }
 
     pub const fn is_replication_opcode(self) -> bool {
-        matches!(self, Self::FetchWalFrames | Self::AckCdcLsn)
+        matches!(self.required_scope(), AuthScope::Replication)
     }
 }
 
@@ -472,52 +449,26 @@ impl BinaryServer {
         shutdown: Arc<AtomicBool>,
         cfg: BinaryServerConfig,
     ) -> BankResult<Self> {
-        let listener = TcpListener::bind(bind_addr)?;
-        listener.set_nonblocking(true)?;
-        let local_addr = listener.local_addr()?;
         let stop = Arc::clone(&shutdown);
         let active_conns = Arc::new(AtomicUsize::new(0));
-        let active_accept = Arc::clone(&active_conns);
         let cfg = Arc::new(cfg);
+        let max_conns = cfg.max_connections;
+        let read_timeout = cfg.read_timeout;
+        let write_timeout = cfg.write_timeout;
 
-        let handle = thread::Builder::new()
-            .name("anvil-bin-accept".to_string())
-            .spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _peer)) => {
-                            let Some(guard) =
-                                ConnectionGuard::try_acquire(&active_accept, cfg.max_connections)
-                            else {
-                                drop(stream);
-                                continue;
-                            };
-                            let _ = stream.set_nodelay(true);
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(cfg.read_timeout));
-                            let _ = stream.set_write_timeout(Some(cfg.write_timeout));
-                            let client = bank.clone();
-                            let conn_stop = Arc::clone(&stop);
-                            let conn_cfg = Arc::clone(&cfg);
-                            let _ = thread::Builder::new()
-                                .name("anvil-bin-conn".to_string())
-                                .spawn(move || {
-                                    let _guard = guard;
-                                    handle_binary_connection(stream, client, conn_stop, conn_cfg);
-                                });
-                        }
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                    }
-                }
-            })?;
+        let (local_addr, handle) = spawn_tcp_accept_loop(
+            bind_addr,
+            "anvil-bin-accept",
+            "anvil-bin-conn",
+            Arc::clone(&stop),
+            Arc::clone(&active_conns),
+            max_conns,
+            read_timeout,
+            write_timeout,
+            move |stream| {
+                handle_binary_connection(stream, bank.clone(), Arc::clone(&stop), Arc::clone(&cfg));
+            },
+        )?;
 
         Ok(Self {
             local_addr,
@@ -540,11 +491,7 @@ impl BinaryServer {
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
-        // Gracefully wait briefly for active connections to finish in-flight frames (N-09)
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while self.active_conns.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
+        drain_active_connections(&self.active_conns, Duration::from_millis(500));
     }
 }
 
@@ -565,21 +512,14 @@ fn handle_binary_connection(
 ) {
     let poll_timeout = cfg.read_timeout.min(Duration::from_secs(2));
 
-    let net = match &cfg.tls {
-        Some(tls_cfg) => {
-            match complete_server_tls_handshake(
-                stream,
-                Arc::clone(tls_cfg),
-                &stop,
-                Duration::from_secs(10),
-                cfg.read_timeout,
-                cfg.write_timeout,
-            ) {
-                Ok(n) => n,
-                Err(_) => return,
-            }
-        }
-        None => NetStream::plain(stream),
+    let Ok(net) = accept_server_stream(
+        stream,
+        cfg.tls.as_ref(),
+        &stop,
+        cfg.read_timeout,
+        cfg.write_timeout,
+    ) else {
+        return;
     };
 
     let mut reader = BufReader::with_capacity(64 * 1024, net);
@@ -910,41 +850,15 @@ fn dispatch_wire_command(
             Ok(())
         }
         WireOpcode::SubmitTransfers => {
-            let count = r.read_u32_count(70)?;
-            if count > crate::engine::MAX_TRANSFER_BATCH_SIZE {
-                return Err(BankError::new(
-                    ErrorCode::BatchTooLarge,
-                    format!("batch size {count} exceeds MAX_TRANSFER_BATCH_SIZE"),
-                ));
-            }
-            let mut inputs = Vec::with_capacity(count);
-            for _ in 0..count {
-                inputs.push(read_transfer_input(&mut r)?);
-            }
+            let inputs = read_transfer_batch(&mut r)?;
             let outcomes = bank.submit_transfers(inputs)?;
-            out.write_u32(outcomes.len() as u32);
-            for o in outcomes {
-                write_transfer_outcome(out, &o);
-            }
+            write_transfer_outcomes(out, &outcomes);
             Ok(())
         }
         WireOpcode::SubmitSystemTransfers => {
-            let count = r.read_u32_count(70)?;
-            if count > crate::engine::MAX_TRANSFER_BATCH_SIZE {
-                return Err(BankError::new(
-                    ErrorCode::BatchTooLarge,
-                    format!("batch size {count} exceeds MAX_TRANSFER_BATCH_SIZE"),
-                ));
-            }
-            let mut inputs = Vec::with_capacity(count);
-            for _ in 0..count {
-                inputs.push(read_transfer_input(&mut r)?);
-            }
+            let inputs = read_transfer_batch(&mut r)?;
             let outcomes = bank.submit_system_transfers(inputs)?;
-            out.write_u32(outcomes.len() as u32);
-            for o in outcomes {
-                write_transfer_outcome(out, &o);
-            }
+            write_transfer_outcomes(out, &outcomes);
             Ok(())
         }
         WireOpcode::GetTransfer => {
@@ -1141,22 +1055,9 @@ fn dispatch_wire_command(
             bank.demote_to_follower(new_term)
         }
         WireOpcode::SubmitCrossShardTransfers => {
-            let count = r.read_u32_count(70)?;
-            if count > crate::engine::MAX_TRANSFER_BATCH_SIZE {
-                return Err(BankError::new(
-                    ErrorCode::BatchTooLarge,
-                    format!("batch size {count} exceeds MAX_TRANSFER_BATCH_SIZE"),
-                ));
-            }
-            let mut inputs = Vec::with_capacity(count);
-            for _ in 0..count {
-                inputs.push(read_transfer_input(&mut r)?);
-            }
+            let inputs = read_transfer_batch(&mut r)?;
             let outcomes = bank.submit_cross_shard_transfers(inputs)?;
-            out.write_u32(outcomes.len() as u32);
-            for o in &outcomes {
-                write_transfer_outcome(out, o);
-            }
+            write_transfer_outcomes(out, &outcomes);
             Ok(())
         }
         WireOpcode::UpsertMigratedAccount => {
@@ -1316,12 +1217,7 @@ impl BinaryClient {
         Self::connect_with_timeout(addr, Duration::from_secs(5), Duration::from_secs(30))
     }
 
-    pub fn connect_with_timeout(
-        addr: impl ToSocketAddrs,
-        connect_timeout: Duration,
-        io_timeout: Duration,
-    ) -> BankResult<Self> {
-        let stream = connect_tcp_timeout(addr, connect_timeout).map_err(map_connect_err)?;
+    fn from_plain_stream(stream: TcpStream, io_timeout: Duration) -> BankResult<Self> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(io_timeout))?;
         stream.set_write_timeout(Some(io_timeout))?;
@@ -1332,6 +1228,15 @@ impl BinaryClient {
             req_buf: BinWriter::with_capacity(8 * 1024),
             desynced: false,
         })
+    }
+
+    pub fn connect_with_timeout(
+        addr: impl ToSocketAddrs,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> BankResult<Self> {
+        let stream = connect_tcp_timeout(addr, connect_timeout).map_err(map_connect_err)?;
+        Self::from_plain_stream(stream, io_timeout)
     }
 
     /// Connect to a validated [`NetEndpoint`] (dynamically re-resolving DNS per connect
@@ -1345,16 +1250,63 @@ impl BinaryClient {
         endpoint.validate()?;
         let stream = connect_tcp_timeout_checked(endpoint.as_str(), connect_timeout, allowed_ips)
             .map_err(map_connect_err)?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(io_timeout))?;
-        stream.set_write_timeout(Some(io_timeout))?;
-        Ok(Self {
-            reader: BufReader::with_capacity(64 * 1024, NetStream::plain(stream)),
-            timeout: io_timeout,
-            next_req_id: 1,
-            req_buf: BinWriter::with_capacity(8 * 1024),
-            desynced: false,
-        })
+        Self::from_plain_stream(stream, io_timeout)
+    }
+
+    /// Connect to a validated [`NetEndpoint`] using TLS 1.3 when `tls_cfg` is `Some`,
+    /// or plain TCP when `None`.
+    pub fn connect_endpoint_opt_tls(
+        endpoint: &NetEndpoint,
+        tls_cfg: Option<&Arc<rustls::ClientConfig>>,
+        server_name: Option<&str>,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        allowed_ips: Option<&[IpAddr]>,
+    ) -> BankResult<Self> {
+        match tls_cfg {
+            Some(cfg) => Self::connect_tls_endpoint(
+                endpoint,
+                server_name,
+                Arc::clone(cfg),
+                connect_timeout,
+                io_timeout,
+                allowed_ips,
+            ),
+            None => {
+                if server_name.is_some() {
+                    return Err(BankError::new(
+                        ErrorCode::InvalidInput,
+                        "TLS client config is required when server_name is set (refusing silent plaintext downgrade)",
+                    ));
+                }
+                Self::connect_endpoint(endpoint, connect_timeout, io_timeout, allowed_ips)
+            }
+        }
+    }
+
+    /// Connect via [`Self::connect_endpoint_opt_tls`] and immediately authenticate if
+    /// `auth_token` is `Some`.
+    pub fn connect_endpoint_authenticated(
+        endpoint: &NetEndpoint,
+        tls_cfg: Option<&Arc<rustls::ClientConfig>>,
+        server_name: Option<&str>,
+        auth_token: Option<&str>,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        allowed_ips: Option<&[IpAddr]>,
+    ) -> BankResult<Self> {
+        let mut client = Self::connect_endpoint_opt_tls(
+            endpoint,
+            tls_cfg,
+            server_name,
+            connect_timeout,
+            io_timeout,
+            allowed_ips,
+        )?;
+        if let Some(tok) = auth_token {
+            client.authenticate(tok)?;
+        }
+        Ok(client)
     }
 
     /// Connect over native `rustls` TLS 1.3 / mTLS with bounded connect & handshake deadlines.
@@ -1618,8 +1570,9 @@ impl BinaryClient {
         BinReader::new(&payload).read_account()
     }
 
-    pub fn submit_transfers(
+    fn submit_transfers_with_opcode(
         &mut self,
+        opcode: WireOpcode,
         inputs: &[TransferInput],
     ) -> BankResult<Vec<TransferOutcome>> {
         self.req_buf.clear();
@@ -1627,7 +1580,7 @@ impl BinaryClient {
         for inp in inputs {
             write_transfer_input(&mut self.req_buf, inp);
         }
-        let payload = self.call(WireOpcode::SubmitTransfers)?;
+        let payload = self.call(opcode)?;
         let mut r = BinReader::new(&payload);
         let count = r.read_u32_count(20)?;
         let mut out = Vec::with_capacity(count);
@@ -1637,23 +1590,18 @@ impl BinaryClient {
         Ok(out)
     }
 
+    pub fn submit_transfers(
+        &mut self,
+        inputs: &[TransferInput],
+    ) -> BankResult<Vec<TransferOutcome>> {
+        self.submit_transfers_with_opcode(WireOpcode::SubmitTransfers, inputs)
+    }
+
     pub fn submit_system_transfers(
         &mut self,
         inputs: &[TransferInput],
     ) -> BankResult<Vec<TransferOutcome>> {
-        self.req_buf.clear();
-        self.req_buf.write_u32(inputs.len() as u32);
-        for inp in inputs {
-            write_transfer_input(&mut self.req_buf, inp);
-        }
-        let payload = self.call(WireOpcode::SubmitSystemTransfers)?;
-        let mut r = BinReader::new(&payload);
-        let count = r.read_u32_count(20)?;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(read_transfer_outcome(&mut r)?);
-        }
-        Ok(out)
+        self.submit_transfers_with_opcode(WireOpcode::SubmitSystemTransfers, inputs)
     }
 
     pub fn get_transfer(&mut self, id: TransferId) -> BankResult<Transfer> {
@@ -1937,19 +1885,7 @@ impl BinaryClient {
         &mut self,
         inputs: &[TransferInput],
     ) -> BankResult<Vec<TransferOutcome>> {
-        self.req_buf.clear();
-        self.req_buf.write_u32(inputs.len() as u32);
-        for inp in inputs {
-            write_transfer_input(&mut self.req_buf, inp);
-        }
-        let payload = self.call(WireOpcode::SubmitCrossShardTransfers)?;
-        let mut r = BinReader::new(&payload);
-        let count = r.read_u32_count(20)?;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(read_transfer_outcome(&mut r)?);
-        }
-        Ok(out)
+        self.submit_transfers_with_opcode(WireOpcode::SubmitCrossShardTransfers, inputs)
     }
 
     pub fn upsert_migrated_account(&mut self, acct: &Account) -> BankResult<Account> {
@@ -2291,6 +2227,28 @@ fn read_transfer_input(r: &mut BinReader<'_>) -> BankResult<TransferInput> {
         flags: TransferFlags::from_bits(r.read_u32()?),
         memo: r.read_fixed_str::<64>()?,
     })
+}
+
+fn read_transfer_batch(r: &mut BinReader<'_>) -> BankResult<Vec<TransferInput>> {
+    let count = r.read_u32_count(70)?;
+    if count > crate::engine::MAX_TRANSFER_BATCH_SIZE {
+        return Err(BankError::new(
+            ErrorCode::BatchTooLarge,
+            format!("batch size {count} exceeds MAX_TRANSFER_BATCH_SIZE"),
+        ));
+    }
+    let mut inputs = Vec::with_capacity(count);
+    for _ in 0..count {
+        inputs.push(read_transfer_input(r)?);
+    }
+    Ok(inputs)
+}
+
+fn write_transfer_outcomes(out: &mut BinWriter, outcomes: &[TransferOutcome]) {
+    out.write_u32(outcomes.len() as u32);
+    for o in outcomes {
+        write_transfer_outcome(out, o);
+    }
 }
 
 fn write_transfer_outcome(w: &mut BinWriter, o: &TransferOutcome) {

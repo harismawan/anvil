@@ -10,9 +10,16 @@
 //!   or `ANVIL_*` environment variables.
 //! - Precedence across all binaries: `CLI flags > Environment Variables > Config file > Defaults`.
 
+use crate::cdc::pg_wire::PgConfig;
+use crate::cluster::replication::{NodeRole, validate_replication_quorum};
+use crate::cluster::shard::ShardStrategy;
+use crate::engine::RetentionMode;
 use crate::error::{BankError, BankResult, ErrorCode};
 use crate::protocol::NetEndpoint;
+use crate::storage::wal::SyncPolicy;
+use crate::tls::{validate_private_client_tls, validate_server_tls_paths};
 use std::collections::{BTreeMap, HashSet};
+use std::env;
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::IpAddr;
@@ -24,6 +31,11 @@ const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 /// Maximum array elements allowed in a single TOML array key.
 const MAX_ARRAY_ITEMS: usize = 4_096;
+
+/// Valid `PgPool` sizing bounds shared across TOML config, env vars, CLI flags, and router runtime.
+pub const MIN_PG_POOL_SIZE: usize = 1;
+pub const MAX_PG_POOL_SIZE: usize = 256;
+pub const DEFAULT_PG_POOL_SIZE: usize = 16;
 
 /// Unified top-level configuration parsed from one `anvil.toml` file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -219,48 +231,32 @@ impl AnvilConfig {
                 "[server.storage] cannot combine in_memory = true with data_dir (remove data_dir for volatile mode or set in_memory = false)",
             ));
         }
-        if let Some(ref sync) = cfg.server.storage.sync
-            && !matches!(
-                sync.to_ascii_lowercase().as_str(),
-                "fdatasync" | "fsync" | "none"
-            )
-        {
-            return Err(BankError::new(
-                ErrorCode::InvalidInput,
-                format!(
-                    "[server.storage].sync must be 'fdatasync', 'fsync', or 'none', got '{sync}'"
-                ),
-            ));
-        }
-        if let Some(ref mode) = cfg.server.storage.retention_mode
-            && !matches!(
-                mode.to_ascii_lowercase().as_str(),
-                "cold-sstable" | "sstable" | "hybrid-cdc" | "hybrid"
-            )
-        {
-            return Err(BankError::new(
-                ErrorCode::InvalidInput,
-                format!(
-                    "[server.storage].retention_mode must be 'cold-sstable' or 'hybrid-cdc', got '{mode}'"
-                ),
-            ));
-        }
-        if let Some(ref role) = cfg.server.replication.role {
-            let role_lc = role.to_ascii_lowercase();
-            if !matches!(
-                role_lc.as_str(),
-                "primary" | "leader" | "follower" | "replica"
-            ) {
-                return Err(BankError::new(
+        if let Some(ref sync) = cfg.server.storage.sync {
+            SyncPolicy::parse(sync).map_err(|e| {
+                BankError::new(
                     ErrorCode::InvalidInput,
-                    format!(
-                        "[server.replication].role must be 'primary' or 'follower', got '{role}'"
-                    ),
-                ));
-            }
-            if cfg.server.storage.in_memory == Some(true)
-                && matches!(role_lc.as_str(), "follower" | "replica")
-            {
+                    format!("[server.storage].sync invalid: {e}"),
+                )
+            })?;
+        }
+        if let Some(ref mode) = cfg.server.storage.retention_mode {
+            RetentionMode::parse(mode, 0).map_err(|e| {
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("[server.storage].retention_mode invalid: {e}"),
+                )
+            })?;
+        }
+        let mut is_follower = false;
+        if let Some(ref role) = cfg.server.replication.role {
+            let parsed = NodeRole::parse(role, 1).map_err(|e| {
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("[server.replication].role invalid: {e}"),
+                )
+            })?;
+            is_follower = !parsed.is_primary();
+            if cfg.server.storage.in_memory == Some(true) && is_follower {
                 return Err(BankError::new(
                     ErrorCode::InvalidInput,
                     "[server.replication].role = 'follower' requires durable WAL (cannot combine with in_memory = true)",
@@ -302,72 +298,55 @@ impl AnvilConfig {
             })?;
         }
         if let Some(ref ids) = cfg.server.replication.allowed_replicas {
-            if ids.is_empty() {
-                return Err(BankError::new(
-                    ErrorCode::InvalidInput,
-                    "[server.replication].allowed_replicas must not be empty",
-                ));
-            }
-            let mut seen = HashSet::with_capacity(ids.len());
-            for &id in ids {
-                if id == 0 {
-                    return Err(BankError::new(
-                        ErrorCode::InvalidInput,
-                        "[server.replication].allowed_replicas must not contain 0",
-                    ));
-                }
-                if !seen.insert(id) {
-                    return Err(BankError::new(
-                        ErrorCode::InvalidInput,
-                        format!(
-                            "[server.replication].allowed_replicas contains duplicate replica ID {id}"
-                        ),
-                    ));
-                }
-            }
-            if let Some(min_sync) = cfg.server.replication.min_sync_replicas
-                && min_sync > 0
-            {
-                let is_follower = cfg.server.replication.role.as_deref().is_some_and(|r| {
-                    matches!(r.to_ascii_lowercase().as_str(), "follower" | "replica")
-                });
-                let effective_self_id = cfg
-                    .server
-                    .replication
-                    .replica_id
-                    .or_else(|| is_follower.then_some(2));
-                let effective_peers = match effective_self_id {
-                    Some(self_id) => seen.iter().filter(|&&id| id != self_id).count(),
-                    None => seen.len(),
-                };
-                if effective_peers < min_sync {
-                    return Err(BankError::new(
-                        ErrorCode::InvalidInput,
-                        format!(
-                            "[server.replication].min_sync_replicas ({min_sync}) exceeds available peer count ({effective_peers}) in allowed_replicas (would deadlock SyncQuorum)"
-                        ),
-                    ));
-                }
-            }
+            validate_replication_quorum(
+                ids,
+                cfg.server.replication.min_sync_replicas.unwrap_or(0),
+                cfg.server.replication.replica_id,
+                is_follower,
+                "[server.replication].allowed_replicas",
+            )?;
         }
-        validate_server_tls("server.tls", &cfg.server.tls)?;
-        validate_leader_tls(&cfg.server.replication)?;
-        validate_server_tls("router.tls", &cfg.router.tls)?;
-        validate_client_tls("router.shard_tls", &cfg.router.shard_tls)?;
-        validate_client_tls("cdc.anvil_tls", &cfg.cdc.anvil_tls)?;
+        validate_server_tls_paths(
+            cfg.server.tls.cert.as_deref(),
+            cfg.server.tls.key.as_deref(),
+            cfg.server.tls.client_ca.as_deref(),
+            "[server.tls].",
+        )?;
+        validate_private_client_tls(
+            cfg.server.replication.leader_tls_ca.as_deref(),
+            cfg.server.replication.leader_tls_cert.as_deref(),
+            cfg.server.replication.leader_tls_key.as_deref(),
+            cfg.server.replication.leader_tls_server_name.as_deref(),
+            "[server.replication].leader_tls_",
+        )?;
+        validate_server_tls_paths(
+            cfg.router.tls.cert.as_deref(),
+            cfg.router.tls.key.as_deref(),
+            cfg.router.tls.client_ca.as_deref(),
+            "[router.tls].",
+        )?;
+        validate_private_client_tls(
+            cfg.router.shard_tls.ca.as_deref(),
+            cfg.router.shard_tls.cert.as_deref(),
+            cfg.router.shard_tls.key.as_deref(),
+            cfg.router.shard_tls.server_name.as_deref(),
+            "[router.shard_tls].",
+        )?;
+        validate_private_client_tls(
+            cfg.cdc.anvil_tls.ca.as_deref(),
+            cfg.cdc.anvil_tls.cert.as_deref(),
+            cfg.cdc.anvil_tls.key.as_deref(),
+            cfg.cdc.anvil_tls.server_name.as_deref(),
+            "[cdc.anvil_tls].",
+        )?;
 
-        if let Some(ref strat) = cfg.router.strategy
-            && !matches!(
-                strat.as_str(),
-                "virtual-buckets" | "virtual_buckets" | "vbucket" | "hash" | "modulo"
-            )
-        {
-            return Err(BankError::new(
-                ErrorCode::InvalidInput,
-                format!(
-                    "[router].strategy must be 'virtual-buckets', 'hash', or 'modulo', got '{strat}'"
-                ),
-            ));
+        if let Some(ref strat) = cfg.router.strategy {
+            ShardStrategy::parse(strat, 1).map_err(|e| {
+                BankError::new(
+                    ErrorCode::InvalidInput,
+                    format!("[router].strategy invalid: {e}"),
+                )
+            })?;
         }
         if cfg.router.virtual_buckets == Some(0) {
             return Err(BankError::new(
@@ -376,11 +355,13 @@ impl AnvilConfig {
             ));
         }
         if let Some(n) = cfg.router.postgres.pool_size
-            && !(1..=256).contains(&n)
+            && !(MIN_PG_POOL_SIZE..=MAX_PG_POOL_SIZE).contains(&n)
         {
             return Err(BankError::new(
                 ErrorCode::InvalidInput,
-                format!("[router.postgres].pool_size must be in range 1..=256, got {n}"),
+                format!(
+                    "[router.postgres].pool_size must be in range {MIN_PG_POOL_SIZE}..={MAX_PG_POOL_SIZE}, got {n}"
+                ),
             ));
         }
         if let Some(ref shards) = cfg.router.shards {
@@ -399,21 +380,12 @@ impl AnvilConfig {
                         ),
                     ));
                 }
-                for tok in group.split('+') {
-                    let trimmed = tok.trim();
-                    if trimmed.is_empty() {
-                        return Err(BankError::new(
-                            ErrorCode::InvalidInput,
-                            format!("[router].shards[{idx}] contains an empty replica endpoint"),
-                        ));
-                    }
-                    NetEndpoint::parse(trimmed).map_err(|e| {
-                        BankError::new(
-                            ErrorCode::InvalidInput,
-                            format!("[router].shards[{idx}] invalid endpoint '{trimmed}': {e}"),
-                        )
-                    })?;
-                }
+                NetEndpoint::parse_ha_group(group).map_err(|e| {
+                    BankError::new(
+                        ErrorCode::InvalidInput,
+                        format!("[router].shards[{idx}] invalid: {e}"),
+                    )
+                })?;
             }
         }
         if let Some(ref ips) = cfg.router.allowed_shard_ips
@@ -459,72 +431,170 @@ impl AnvilConfig {
     }
 }
 
-fn validate_server_tls(section: &str, tls: &ServerTlsFileConfig) -> BankResult<()> {
-    if tls.cert.is_some() != tls.key.is_some() {
-        return Err(BankError::new(
-            ErrorCode::InvalidInput,
-            format!("[{section}] requires both 'cert' and 'key' to be configured together"),
-        ));
-    }
-    if tls.client_ca.is_some() && (tls.cert.is_none() || tls.key.is_none()) {
-        return Err(BankError::new(
-            ErrorCode::InvalidInput,
-            format!("[{section}].client_ca requires both 'cert' and 'key'"),
-        ));
-    }
-    Ok(())
+/// Return a non-empty environment variable value (`None` if unset or empty).
+pub fn env_non_empty(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-fn validate_client_tls(section: &str, tls: &ClientTlsFileConfig) -> BankResult<()> {
-    if tls.cert.is_some() != tls.key.is_some() {
-        return Err(BankError::new(
-            ErrorCode::InvalidInput,
-            format!("[{section}] requires both 'cert' and 'key' to be configured together"),
-        ));
+/// Pre-scan CLI arguments for `--config <PATH>` (skipping values of `value_flags`
+/// and rejecting duplicate `--config` flags fail-closed).
+pub fn prescan_config_path(args: &[String], value_flags: &[&str]) -> BankResult<Option<PathBuf>> {
+    let mut config_path: Option<PathBuf> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--config" {
+            if config_path.is_some() {
+                return Err(BankError::new(
+                    ErrorCode::InvalidInput,
+                    "--config may only be specified once",
+                ));
+            }
+            idx += 1;
+            let val = args.get(idx).ok_or_else(|| {
+                BankError::new(ErrorCode::InvalidInput, "--config requires a file path")
+            })?;
+            config_path = Some(PathBuf::from(val));
+            idx += 1;
+        } else if value_flags.contains(&arg) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
     }
-    if (tls.cert.is_some() || tls.key.is_some() || tls.server_name.is_some()) && tls.ca.is_none() {
-        return Err(BankError::new(
-            ErrorCode::InvalidInput,
-            format!("[{section}].ca is required when 'cert', 'key', or 'server_name' is set"),
-        ));
-    }
-    if let Some(ref sni) = tls.server_name {
-        crate::tls::parse_server_name(sni).map_err(|e| {
-            BankError::new(
-                ErrorCode::InvalidInput,
-                format!("[{section}].server_name invalid: {e}"),
-            )
-        })?;
-    }
-    Ok(())
+    Ok(config_path)
 }
 
-fn validate_leader_tls(repl: &ServerReplicationFileConfig) -> BankResult<()> {
-    if repl.leader_tls_cert.is_some() != repl.leader_tls_key.is_some() {
+/// Load [`AnvilConfig`] from `--config <PATH>` (takes precedence) or `ANVIL_CONFIG`
+/// environment variable, returning `AnvilConfig::default()` if neither is set.
+pub fn load_cli_or_env_config(args: &[String], value_flags: &[&str]) -> BankResult<AnvilConfig> {
+    let path = prescan_config_path(args, value_flags)?
+        .or_else(|| env_non_empty("ANVIL_CONFIG").map(PathBuf::from));
+    match path.as_deref() {
+        Some(p) => AnvilConfig::load_file(p).map_err(|e| {
+            BankError::new(
+                e.code,
+                format!("failed to load config '{}': {e}", p.display()),
+            )
+        }),
+        None => Ok(AnvilConfig::default()),
+    }
+}
+
+/// Resolve a single secret with strict `Env > File` precedence.
+pub fn resolve_secret(env_name: &str, file_path: Option<&Path>) -> BankResult<Option<String>> {
+    if let Some(v) = env_non_empty(env_name) {
+        return Ok(Some(v));
+    }
+    match file_path {
+        Some(p) => read_secret_file(p).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Resolve a secret with strict `all Env candidates > first configured File` precedence
+/// (guarantees setting any env var overrides all config secret files without touching disk).
+pub fn resolve_secret_chain(
+    env_names: &[&str],
+    file_paths: &[Option<&Path>],
+) -> BankResult<Option<String>> {
+    for &name in env_names {
+        if let Some(v) = env_non_empty(name) {
+            return Ok(Some(v));
+        }
+    }
+    if let Some(p) = file_paths.iter().flatten().next() {
+        return read_secret_file(p).map(Some);
+    }
+    Ok(None)
+}
+
+/// Resolve optional PostgreSQL configuration with strict `CLI > ANVIL_PG_DSN > config dsn_file` precedence.
+pub fn resolve_pg_config(
+    cli_dsn: Option<String>,
+    config_dsn_file: Option<&Path>,
+) -> BankResult<Option<PgConfig>> {
+    let dsn = match cli_dsn {
+        Some(d) => Some(d),
+        None => resolve_secret("ANVIL_PG_DSN", config_dsn_file)?,
+    };
+    dsn.map(|d| PgConfig::parse_dsn(&d)).transpose()
+}
+
+/// Parse and range-check a `PgPool` connection count (`1..=256`).
+pub fn parse_pg_pool_size(raw: &str, source: &str) -> BankResult<usize> {
+    let n: usize = raw.trim().parse().map_err(|_| {
+        BankError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid {source} (must be {MIN_PG_POOL_SIZE}..={MAX_PG_POOL_SIZE})"),
+        )
+    })?;
+    if !(MIN_PG_POOL_SIZE..=MAX_PG_POOL_SIZE).contains(&n) {
         return Err(BankError::new(
             ErrorCode::InvalidInput,
-            "[server.replication] requires both 'leader_tls_cert' and 'leader_tls_key' to be configured together",
+            format!("{source} must be in range {MIN_PG_POOL_SIZE}..={MAX_PG_POOL_SIZE}"),
         ));
     }
-    if (repl.leader_tls_cert.is_some()
-        || repl.leader_tls_key.is_some()
-        || repl.leader_tls_server_name.is_some())
-        && repl.leader_tls_ca.is_none()
-    {
-        return Err(BankError::new(
-            ErrorCode::InvalidInput,
-            "[server.replication].leader_tls_ca is required when configuring leader TLS/mTLS",
-        ));
-    }
-    if let Some(ref sni) = repl.leader_tls_server_name {
-        crate::tls::parse_server_name(sni).map_err(|e| {
+    Ok(n)
+}
+
+/// Parse a non-empty list of IPv4/IPv6 addresses for shard allowlisting.
+pub fn parse_ip_allowlist<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+    source: &str,
+) -> BankResult<Vec<IpAddr>> {
+    let mut ips = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("empty entry in {source}"),
+            ));
+        }
+        let ip: IpAddr = trimmed.parse().map_err(|_| {
             BankError::new(
                 ErrorCode::InvalidInput,
-                format!("[server.replication].leader_tls_server_name invalid: {e}"),
+                format!("invalid IP '{trimmed}' in {source}"),
             )
         })?;
+        ips.push(ip);
     }
-    Ok(())
+    if ips.is_empty() {
+        return Err(BankError::new(
+            ErrorCode::InvalidInput,
+            format!("{source} requires at least one IP address"),
+        ));
+    }
+    Ok(ips)
+}
+
+/// Parse a comma-separated list of non-zero replica IDs for `--allowed-replicas`.
+pub fn parse_allowed_replicas_csv(raw: &str) -> BankResult<Vec<u64>> {
+    let mut ids = Vec::new();
+    for tok in raw.split(',') {
+        let trimmed = tok.trim();
+        let id: u64 = trimmed.parse().map_err(|_| {
+            BankError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid replica id '{tok}' in --allowed-replicas"),
+            )
+        })?;
+        if id == 0 {
+            return Err(BankError::new(
+                ErrorCode::InvalidInput,
+                "--allowed-replicas must not contain 0",
+            ));
+        }
+        ids.push(id);
+    }
+    if ids.is_empty() {
+        return Err(BankError::new(
+            ErrorCode::InvalidInput,
+            "--allowed-replicas requires at least one replica ID",
+        ));
+    }
+    Ok(ids)
 }
 
 /// Read a single-value secret file (`*_token_file`, `dsn_file`), bounded to 64 KiB,
@@ -810,17 +880,10 @@ fn populate_router_root(
             "recovery_interval_ms" => out.recovery_interval_ms = Some(v.into_u64("router", &k)?),
             "allowed_shard_ips" => {
                 let raw = v.into_non_empty_string_vec("router", &k)?;
-                let mut ips = Vec::with_capacity(raw.len());
-                for s in raw {
-                    let ip: IpAddr = s.trim().parse().map_err(|_| {
-                        BankError::new(
-                            ErrorCode::InvalidInput,
-                            format!("invalid IP '{s}' in [router].allowed_shard_ips"),
-                        )
-                    })?;
-                    ips.push(ip);
-                }
-                out.allowed_shard_ips = Some(ips);
+                out.allowed_shard_ips = Some(parse_ip_allowlist(
+                    raw.iter().map(String::as_str),
+                    "[router].allowed_shard_ips",
+                )?);
             }
             _ => return Err(reject_plaintext_secret_or_unknown("router", &k)),
         }
@@ -1247,22 +1310,14 @@ impl<'a> TomlParser<'a> {
                                 esc as char
                             )));
                         }
-                        b'u' => {
-                            let code = self.read_hex(4)?;
+                        b'u' | b'U' => {
+                            let digits = if esc == b'u' { 4 } else { 8 };
+                            let code = self.read_hex(digits)?;
                             let ch = char::from_u32(code).ok_or_else(|| {
-                                self.err("invalid unicode scalar (surrogate) in \\uXXXX escape")
-                            })?;
-                            if (ch as u32) < 0x20 || ch == '\x7f' {
-                                return Err(self.err(format!(
-                                    "escaped control character U+{code:04X} is forbidden in TOML string values"
-                                )));
-                            }
-                            out.push(ch);
-                        }
-                        b'U' => {
-                            let code = self.read_hex(8)?;
-                            let ch = char::from_u32(code).ok_or_else(|| {
-                                self.err("invalid unicode scalar in \\UXXXXXXXX escape")
+                                self.err(format!(
+                                    "invalid unicode scalar in \\{} escape",
+                                    esc as char
+                                ))
                             })?;
                             if (ch as u32) < 0x20 || ch == '\x7f' {
                                 return Err(self.err(format!(

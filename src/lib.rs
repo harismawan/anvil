@@ -30,11 +30,11 @@ pub use cdc::pg_wire::{PgConfig, PgConnection, PgPool, PgPoolGuard, PgSslMode};
 pub use cdc::postgres::{
     CdcSink, CdcWorker, CrossSystemReconcileReport, PG_SCHEMA_SQL, PgLedgerReconcileRow,
     PostgresSink, build_hybrid_ryow_statement, build_init_schema_sql, compile_wal_batch_to_pg_sql,
-    reconcile_anvil_with_postgres, verify_and_decode_raw_wal_frame,
+    discover_reconcile_primary, reconcile_anvil_with_postgres, verify_and_decode_raw_wal_frame,
 };
 pub use cluster::replication::{
     FollowerReplicator, NodeRole, ReplicationHub, ReplicationPolicy, ReplicatorHandle,
-    load_persisted_leader_endpoint, persist_leader_endpoint,
+    load_persisted_leader_endpoint, persist_leader_endpoint, validate_replication_quorum,
 };
 pub use cluster::router::{RouterServer, RouterServerConfig};
 pub use cluster::shard::{
@@ -49,9 +49,12 @@ pub use cluster::topology::{
 };
 pub use config::{
     AnvilConfig, CdcAuthFileConfig, CdcFileConfig, CdcPostgresFileConfig, ClientTlsFileConfig,
-    RouterAuthFileConfig, RouterFileConfig, RouterPostgresFileConfig, ServerAuthFileConfig,
-    ServerFileConfig, ServerNetworkConfig, ServerReplicationFileConfig, ServerStorageConfig,
-    ServerTlsFileConfig, read_secret_file,
+    DEFAULT_PG_POOL_SIZE, MAX_PG_POOL_SIZE, MIN_PG_POOL_SIZE, RouterAuthFileConfig,
+    RouterFileConfig, RouterPostgresFileConfig, ServerAuthFileConfig, ServerFileConfig,
+    ServerNetworkConfig, ServerReplicationFileConfig, ServerStorageConfig, ServerTlsFileConfig,
+    env_non_empty, load_cli_or_env_config, parse_allowed_replicas_csv, parse_ip_allowlist,
+    parse_pg_pool_size, prescan_config_path, read_secret_file, resolve_pg_config, resolve_secret,
+    resolve_secret_chain,
 };
 
 pub use domain::account::{
@@ -79,7 +82,10 @@ pub use protocol::http::{HttpServer, HttpServerConfig};
 pub use protocol::{AuthConfig, NetEndpoint, resolve_socket_addr};
 pub use storage::cold_store::{BloomFilter, ColdStore, ColdStoreStats, ColdTable};
 pub use storage::wal::{RecoveryMode, SyncPolicy, Wal, WalAuditReport};
-pub use tls::{build_client_tls_config, build_server_tls_config};
+pub use tls::{
+    build_client_tls_config, build_optional_private_client_tls, build_optional_server_tls,
+    build_server_tls_config, validate_private_client_tls, validate_server_tls_paths,
+};
 pub use types::{
     AccountId, Amount, BusinessDay, Currency, CustomerId, FixedStr, I256, LedgerId, Lsn,
     MAX_SAFE_ACCOUNT_BALANCE, ProductId, RateBps, RatePpm, RoundingMode, SignedAmount, TimestampNs,

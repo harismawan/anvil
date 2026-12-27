@@ -155,6 +155,29 @@ impl TransferStatus {
             Self::VoidRecord => "VOID_RECORD",
         }
     }
+
+    pub fn parse_str(s: &str) -> BankResult<Self> {
+        match s {
+            "POSTED" => Ok(Self::Posted),
+            "PENDING" => Ok(Self::Pending),
+            "PENDING_POSTED" => Ok(Self::PendingPosted),
+            "PENDING_VOIDED" => Ok(Self::PendingVoided),
+            "REVERSED" => Ok(Self::Reversed),
+            "VOID_RECORD" => Ok(Self::VoidRecord),
+            other => Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("unknown transfer status '{other}'"),
+            )),
+        }
+    }
+}
+
+/// Returns `true` if a transfer with `(flags, code)` counts toward customer KYC daily debit limits.
+#[inline]
+pub(crate) const fn counted_toward_daily_limit(flags: TransferFlags, code: u16) -> bool {
+    !flags.contains(TransferFlags::SYSTEM_EXEMPT_LIMITS)
+        && !transfer_code::is_system_reserved(code)
+        && code != transfer_code::LOAN_DISBURSEMENT
 }
 
 /// Client input for submitting a double-entry transfer leg.
@@ -361,37 +384,17 @@ impl Transfer {
     /// fields (`id`, `pending_id`, `requested_amount` / 0 for reversal, user flags)
     /// so retries with omitted zeros (`debit=0, credit=0, ledger=0, code=0`) STILL match (R2-P1-10)!
     pub fn canonical_fingerprint(&self) -> [u8; 16] {
-        let user_flags = self.flags.user_bits();
-        if self.flags.is_two_phase_settlement() || self.flags.contains(TransferFlags::REVERSAL) {
-            let amt = if self.flags.contains(TransferFlags::REVERSAL) {
-                0
-            } else {
-                self.requested_amount
-            };
-            compute_transfer_fingerprint(
-                self.id,
-                0,
-                0,
-                0,
-                amt,
-                self.pending_id,
-                self.timeout_secs,
-                0,
-                user_flags,
-            )
-        } else {
-            compute_transfer_fingerprint(
-                self.id,
-                self.debit_account_id,
-                self.credit_account_id,
-                self.ledger_id,
-                self.requested_amount,
-                self.pending_id,
-                self.timeout_secs,
-                self.code,
-                user_flags,
-            )
-        }
+        canonical_fingerprint_for(
+            self.id,
+            self.debit_account_id,
+            self.credit_account_id,
+            self.ledger_id,
+            self.requested_amount,
+            self.pending_id,
+            self.timeout_secs,
+            self.code,
+            self.flags,
+        )
     }
 
     /// Returns `true` if this is an open pending transfer whose timeout has elapsed at `now_ns`.
@@ -411,42 +414,22 @@ impl TransferInput {
     /// Compute canonical fingerprint matching [`Transfer::canonical_fingerprint`]
     /// for standard, pending, settlement, and reversal retries (R2-P1-10).
     pub fn canonical_fingerprint(&self) -> [u8; 16] {
-        let user_flags = self.flags.user_bits();
-        if self.flags.is_two_phase_settlement() || self.flags.contains(TransferFlags::REVERSAL) {
-            let amt = if self.flags.contains(TransferFlags::REVERSAL) {
-                0
-            } else {
-                self.amount
-            };
-            compute_transfer_fingerprint(
-                self.id,
-                0,
-                0,
-                0,
-                amt,
-                self.pending_id,
-                self.timeout_secs,
-                0,
-                user_flags,
-            )
-        } else {
-            compute_transfer_fingerprint(
-                self.id,
-                self.debit_account_id,
-                self.credit_account_id,
-                self.ledger_id,
-                self.amount,
-                self.pending_id,
-                self.timeout_secs,
-                self.code,
-                user_flags,
-            )
-        }
+        canonical_fingerprint_for(
+            self.id,
+            self.debit_account_id,
+            self.credit_account_id,
+            self.ledger_id,
+            self.amount,
+            self.pending_id,
+            self.timeout_secs,
+            self.code,
+            self.flags,
+        )
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_transfer_fingerprint(
+fn canonical_fingerprint_for(
     id: TransferId,
     debit_account_id: AccountId,
     credit_account_id: AccountId,
@@ -455,19 +438,37 @@ fn compute_transfer_fingerprint(
     pending_id: TransferId,
     timeout_secs: u32,
     code: u16,
-    flags_bits: u32,
+    flags: TransferFlags,
 ) -> [u8; 16] {
+    let user_flags = flags.user_bits();
+    let (d, c, lid, amt, cd) =
+        if flags.is_two_phase_settlement() || flags.contains(TransferFlags::REVERSAL) {
+            let amt = if flags.contains(TransferFlags::REVERSAL) {
+                0
+            } else {
+                requested_amount
+            };
+            (0, 0, 0, amt, 0)
+        } else {
+            (
+                debit_account_id,
+                credit_account_id,
+                ledger_id,
+                requested_amount,
+                code,
+            )
+        };
     let mut h = Sha256::new();
     h.update(b"ANVIL_TX_FP_V1");
     h.update(&id.to_le_bytes());
-    h.update(&debit_account_id.to_le_bytes());
-    h.update(&credit_account_id.to_le_bytes());
-    h.update(&ledger_id.to_le_bytes());
-    h.update(&requested_amount.to_le_bytes());
+    h.update(&d.to_le_bytes());
+    h.update(&c.to_le_bytes());
+    h.update(&lid.to_le_bytes());
+    h.update(&amt.to_le_bytes());
     h.update(&pending_id.to_le_bytes());
     h.update(&timeout_secs.to_le_bytes());
-    h.update(&code.to_le_bytes());
-    h.update(&flags_bits.to_le_bytes());
+    h.update(&cd.to_le_bytes());
+    h.update(&user_flags.to_le_bytes());
     let digest = h.finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);

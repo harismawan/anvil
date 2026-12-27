@@ -512,11 +512,7 @@ impl PgConnection {
     pub fn query_rows(&mut self, sql: &str) -> BankResult<Vec<Vec<Option<String>>>> {
         let mut rows = Vec::new();
         self.query_rows_with(sql, |cols| {
-            let mut out = Vec::with_capacity(cols.len());
-            for col in cols {
-                out.push(col.map(|b| String::from_utf8_lossy(b).into_owned()));
-            }
-            rows.push(out);
+            push_row_strings(&mut rows, cols);
             Ok(())
         })?;
         Ok(rows)
@@ -540,10 +536,6 @@ impl PgConnection {
     /// Execute a session-cached SQL prepared statement (`PREPARE` once per pooled
     /// connection, then `EXECUTE ...` on all subsequent queries) to eliminate ~90% of
     /// PostgreSQL query planning CPU on hot read paths.
-    ///
-    /// Automatically and transparently falls back to `fallback_sql` (and disables
-    /// prepared statements on this session) if a backend or proxy (e.g. PgBouncer in
-    /// transaction-pooling mode) rejects `PREPARE` or returns `SQLSTATE 26000`.
     pub fn query_prepared(
         &mut self,
         name: &'static str,
@@ -553,11 +545,7 @@ impl PgConnection {
     ) -> BankResult<Vec<Vec<Option<String>>>> {
         let mut rows = Vec::new();
         self.query_prepared_with(name, prepare_sql, exec_sql, fallback_sql, |cols| {
-            let mut out = Vec::with_capacity(cols.len());
-            for col in cols {
-                out.push(col.map(|b| String::from_utf8_lossy(b).into_owned()));
-            }
-            rows.push(out);
+            push_row_strings(&mut rows, cols);
             Ok(())
         })?;
         Ok(rows)
@@ -1124,6 +1112,42 @@ fn split_cstr(data: &[u8]) -> Option<(&str, &[u8])> {
     Some((s, &data[nul + 1..]))
 }
 
+fn push_row_strings(rows: &mut Vec<Vec<Option<String>>>, cols: &[Option<&[u8]>]) {
+    let mut out = Vec::with_capacity(cols.len());
+    for col in cols {
+        out.push(col.map(|b| String::from_utf8_lossy(b).into_owned()));
+    }
+    rows.push(out);
+}
+
+fn decode_data_row_into<'a>(payload: &'a [u8], dst: &mut [Option<&'a [u8]>]) -> BankResult<()> {
+    let mut pos = 2usize;
+    for slot in dst {
+        if pos + 4 > payload.len() {
+            return Err(BankError::new(
+                ErrorCode::ProtocolError,
+                "truncated PG DataRow column length",
+            ));
+        }
+        let clen = i32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if clen < 0 {
+            *slot = None;
+        } else {
+            let n = clen as usize;
+            if payload.len() - pos < n {
+                return Err(BankError::new(
+                    ErrorCode::ProtocolError,
+                    "truncated PG DataRow column value",
+                ));
+            }
+            *slot = Some(&payload[pos..pos + n]);
+            pos += n;
+        }
+    }
+    Ok(())
+}
+
 fn parse_data_row_slices<F>(payload: &[u8], on_row: &mut F) -> BankResult<()>
 where
     F: FnMut(&[Option<&[u8]>]) -> BankResult<()>,
@@ -1134,8 +1158,8 @@ where
             "truncated PG DataRow header",
         ));
     }
-    // CRITICAL (N-05): Reject negative `i16` col_count (preventing sign-extension to usize::MAX!)
-    // and bound column count against remaining payload bytes.
+    // Reject negative `i16` col_count (preventing sign-extension to usize::MAX)
+    // and bound column count against remaining payload bytes (N-05).
     let raw_cols = i16::from_be_bytes([payload[0], payload[1]]);
     if raw_cols < 0 {
         return Err(BankError::new(
@@ -1152,58 +1176,13 @@ where
         ));
     }
 
-    let mut pos = 2usize;
     if col_count <= 32 {
         let mut stack_cols: [Option<&[u8]>; 32] = [None; 32];
-        for slot in &mut stack_cols[..col_count] {
-            if pos + 4 > payload.len() {
-                return Err(BankError::new(
-                    ErrorCode::ProtocolError,
-                    "truncated PG DataRow column length",
-                ));
-            }
-            let clen = i32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
-            pos += 4;
-            if clen < 0 {
-                *slot = None;
-            } else {
-                let n = clen as usize;
-                if pos + n > payload.len() {
-                    return Err(BankError::new(
-                        ErrorCode::ProtocolError,
-                        "truncated PG DataRow column value",
-                    ));
-                }
-                *slot = Some(&payload[pos..pos + n]);
-                pos += n;
-            }
-        }
+        decode_data_row_into(payload, &mut stack_cols[..col_count])?;
         on_row(&stack_cols[..col_count])
     } else {
-        let mut heap_cols = Vec::with_capacity(col_count);
-        for _ in 0..col_count {
-            if pos + 4 > payload.len() {
-                return Err(BankError::new(
-                    ErrorCode::ProtocolError,
-                    "truncated PG DataRow column length",
-                ));
-            }
-            let clen = i32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
-            pos += 4;
-            if clen < 0 {
-                heap_cols.push(None);
-            } else {
-                let n = clen as usize;
-                if pos + n > payload.len() {
-                    return Err(BankError::new(
-                        ErrorCode::ProtocolError,
-                        "truncated PG DataRow column value",
-                    ));
-                }
-                heap_cols.push(Some(&payload[pos..pos + n]));
-                pos += n;
-            }
-        }
+        let mut heap_cols = vec![None; col_count];
+        decode_data_row_into(payload, &mut heap_cols)?;
         on_row(&heap_cols)
     }
 }

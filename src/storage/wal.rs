@@ -44,6 +44,20 @@ pub enum SyncPolicy {
     None,
 }
 
+impl SyncPolicy {
+    pub fn parse(s: &str) -> BankResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "fdatasync" => Ok(Self::Fdatasync),
+            "fsync" => Ok(Self::Fsync),
+            "none" => Ok(Self::None),
+            _ => Err(BankError::new(
+                ErrorCode::InvalidInput,
+                format!("sync policy must be 'fdatasync', 'fsync', or 'none', got '{s}'"),
+            )),
+        }
+    }
+}
+
 /// How WAL recovery handles a truncated tail record caused by power loss mid-write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryMode {
@@ -237,118 +251,73 @@ impl Wal {
 
             let mut offset = 0usize;
             while offset < raw.len() {
-                let remaining = raw.len() - offset;
-                if remaining < WAL_HEADER_SIZE {
-                    if is_last_segment && config.recovery_mode == RecoveryMode::TruncateTornTail {
-                        truncated_tail_bytes += remaining as u64;
-                        file.set_len(offset as u64)?;
-                        file.sync_all()?;
-                        break;
+                let f = match parse_and_verify_wal_frame(&raw[offset..]) {
+                    Ok(frame) => frame,
+                    Err(WalFrameParseErr::TruncatedHeader { remaining }) => {
+                        if is_last_segment && config.recovery_mode == RecoveryMode::TruncateTornTail
+                        {
+                            truncated_tail_bytes += remaining as u64;
+                            file.set_len(offset as u64)?;
+                            file.sync_all()?;
+                            break;
+                        }
+                        return Err(BankError::new(
+                            ErrorCode::CorruptRecord,
+                            format!(
+                                "truncated WAL header in '{}' at offset {offset} ({remaining} bytes)",
+                                seg_path.display()
+                            ),
+                        ));
                     }
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!(
-                            "truncated WAL header in '{}' at offset {offset} ({remaining} bytes)",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-
-                let hdr = &raw[offset..offset + WAL_HEADER_SIZE];
-                if hdr[0..4] != WAL_MAGIC {
-                    // Only truncate if the ENTIRE remaining tail of the final segment is zeroed,
-                    // preventing a mid-segment zero hole from silently dropping committed frames.
-                    if is_last_segment
-                        && config.recovery_mode == RecoveryMode::TruncateTornTail
-                        && raw[offset..].iter().all(|&b| b == 0)
-                    {
-                        truncated_tail_bytes += remaining as u64;
-                        file.set_len(offset as u64)?;
-                        file.sync_all()?;
-                        break;
+                    Err(WalFrameParseErr::BadMagic) => {
+                        // Only truncate if the ENTIRE remaining tail of the final segment is zeroed,
+                        // preventing a mid-segment zero hole from silently dropping committed frames.
+                        if is_last_segment
+                            && config.recovery_mode == RecoveryMode::TruncateTornTail
+                            && raw[offset..].iter().all(|&b| b == 0)
+                        {
+                            truncated_tail_bytes += (raw.len() - offset) as u64;
+                            file.set_len(offset as u64)?;
+                            file.sync_all()?;
+                            break;
+                        }
+                        return Err(BankError::new(
+                            ErrorCode::CorruptRecord,
+                            format!(
+                                "invalid WAL magic in '{}' at offset {offset}",
+                                seg_path.display()
+                            ),
+                        ));
                     }
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!(
-                            "invalid WAL magic in '{}' at offset {offset}",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-
-                let version = hdr[4];
-                if version != WAL_VERSION {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!("unsupported WAL version {version} at offset {offset}"),
-                    ));
-                }
-                let record_type = WalRecordType::from_u8(hdr[5])?;
-                let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-                if lsn == 0 {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!(
-                            "invalid WAL LSN 0 in '{}' at offset {offset}",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-                let timestamp_ns = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-                let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
-                let stored_crc = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
-
-                if payload_len > MAX_RECORD_PAYLOAD_BYTES {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!("WAL payload_len {payload_len} exceeds safety limit"),
-                    ));
-                }
-
-                let frame_len = WAL_HEADER_SIZE + payload_len;
-                if remaining < frame_len {
-                    if is_last_segment && config.recovery_mode == RecoveryMode::TruncateTornTail {
-                        truncated_tail_bytes += remaining as u64;
-                        file.set_len(offset as u64)?;
-                        file.sync_all()?;
-                        break;
+                    Err(WalFrameParseErr::TruncatedPayload {
+                        needed, remaining, ..
+                    }) => {
+                        if is_last_segment && config.recovery_mode == RecoveryMode::TruncateTornTail
+                        {
+                            truncated_tail_bytes += remaining as u64;
+                            file.set_len(offset as u64)?;
+                            file.sync_all()?;
+                            break;
+                        }
+                        return Err(BankError::new(
+                            ErrorCode::CorruptRecord,
+                            format!(
+                                "truncated WAL payload in '{}' at offset {offset}: need {needed}, have {remaining}",
+                                seg_path.display()
+                            ),
+                        ));
                     }
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!(
-                            "truncated WAL payload in '{}' at offset {offset}: need {frame_len}, have {remaining}",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-
-                let payload = &raw[offset + WAL_HEADER_SIZE..offset + frame_len];
-                let computed_crc = compute_frame_crc32c(&hdr[0..28], payload);
-                if computed_crc != stored_crc {
-                    return Err(BankError::new(
-                        ErrorCode::ChecksumMismatch,
-                        format!(
-                            "WAL CRC32C mismatch at LSN {lsn} in '{}' offset {offset}: stored={stored_crc:#010x} computed={computed_crc:#010x}",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-
-                let mut prev_hash = [0u8; 32];
-                prev_hash.copy_from_slice(&hdr[32..64]);
-                let mut record_hash = [0u8; 32];
-                record_hash.copy_from_slice(&hdr[64..96]);
-
-                let expected_record_hash = compute_record_hash(&prev_hash, &hdr[0..32], payload);
-                if record_hash != expected_record_hash {
-                    return Err(BankError::new(
-                        ErrorCode::HashChainBroken,
-                        format!(
-                            "WAL SHA-256 record digest mismatch at LSN {lsn} in '{}'",
-                            seg_path.display()
-                        ),
-                    ));
-                }
+                    Err(WalFrameParseErr::Fatal(e)) => return Err(e),
+                };
+                let VerifiedWalFrame {
+                    lsn,
+                    timestamp_ns,
+                    record_type,
+                    prev_hash,
+                    record_hash,
+                    payload,
+                    frame_len,
+                } = f;
 
                 // Verify full cryptographic continuity across ALL observed frames (including pre-anchor).
                 if lsn == 1 && prev_hash != GENESIS_HASH {
@@ -732,109 +701,55 @@ impl Wal {
             };
             let mut offset = 0usize;
             while offset < scan_len {
-                let remaining = scan_len - offset;
-                if remaining < WAL_HEADER_SIZE {
+                let f = parse_and_verify_wal_frame(&raw[offset..scan_len])
+                    .map_err(|e| e.into_bank_error(seg_path.as_path(), offset))?;
+                if f.lsn > self.last_lsn {
                     return Err(BankError::new(
                         ErrorCode::CorruptRecord,
                         format!(
-                            "truncated WAL header in segment '{}' at offset {offset}",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-                let hdr = &raw[offset..offset + WAL_HEADER_SIZE];
-                if hdr[0..4] != WAL_MAGIC || hdr[4] != WAL_VERSION {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!(
-                            "corrupt WAL magic/version in segment '{}' at offset {offset}",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-                let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-                if lsn == 0 || lsn > self.last_lsn {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!(
-                            "WAL frame LSN {lsn} out of committed range 1..={} in '{}'",
+                            "WAL frame LSN {} out of committed range 1..={} in '{}'",
+                            f.lsn,
                             self.last_lsn,
                             seg_path.display()
                         ),
                     ));
                 }
-                let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
-                if payload_len > MAX_RECORD_PAYLOAD_BYTES {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!("oversized WAL payload_len {payload_len} at LSN {lsn}"),
-                    ));
-                }
-                let frame_len = WAL_HEADER_SIZE.checked_add(payload_len).ok_or_else(|| {
-                    BankError::new(ErrorCode::CorruptRecord, "WAL frame length overflow")
-                })?;
-                if remaining < frame_len {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!(
-                            "truncated WAL frame at LSN {lsn} in segment '{}'",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-                if lsn < wanted {
-                    if lsn.checked_add(1) == Some(wanted) {
-                        let mut h = [0u8; 32];
-                        h.copy_from_slice(&hdr[64..96]);
-                        prev_record_hash = Some(h);
+                if f.lsn < wanted {
+                    if f.lsn.checked_add(1) == Some(wanted) {
+                        prev_record_hash = Some(f.record_hash);
                     }
                 } else {
-                    if Some(lsn) != expected_next {
+                    if Some(f.lsn) != expected_next {
                         return Err(BankError::new(
                             ErrorCode::HashChainBroken,
                             format!(
-                                "WAL LSN gap while streaming from disk: expected {:?}, got {lsn}",
-                                expected_next
+                                "WAL LSN gap while streaming from disk: expected {:?}, got {}",
+                                expected_next, f.lsn
                             ),
                         ));
                     }
-                    let _record_type = WalRecordType::from_u8(hdr[5])?;
-                    let stored_crc = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
-                    let payload = &raw[offset + WAL_HEADER_SIZE..offset + frame_len];
-                    if compute_frame_crc32c(&hdr[0..28], payload) != stored_crc {
-                        return Err(BankError::new(
-                            ErrorCode::ChecksumMismatch,
-                            format!("WAL CRC32C mismatch while reading frame LSN {lsn} from disk"),
-                        ));
-                    }
-                    let mut prev_hash = [0u8; 32];
-                    prev_hash.copy_from_slice(&hdr[32..64]);
-                    let mut record_hash = [0u8; 32];
-                    record_hash.copy_from_slice(&hdr[64..96]);
                     if let Some(p_hash) = prev_record_hash
-                        && prev_hash != p_hash
+                        && f.prev_hash != p_hash
                     {
                         return Err(BankError::new(
                             ErrorCode::HashChainBroken,
-                            format!("WAL prev_hash broken at LSN {lsn} while streaming from disk"),
+                            format!(
+                                "WAL prev_hash broken at LSN {} while streaming from disk",
+                                f.lsn
+                            ),
                         ));
                     }
-                    if compute_record_hash(&prev_hash, &hdr[0..32], payload) != record_hash {
-                        return Err(BankError::new(
-                            ErrorCode::HashChainBroken,
-                            format!("WAL SHA-256 mismatch at LSN {lsn} while streaming from disk"),
-                        ));
-                    }
-                    if !out.is_empty() && (out.len() >= max_frames || bytes + frame_len > max_bytes)
+                    if !out.is_empty()
+                        && (out.len() >= max_frames || bytes + f.frame_len > max_bytes)
                     {
                         return Ok(out);
                     }
-                    bytes += frame_len;
-                    out.push(raw[offset..offset + frame_len].to_vec());
-                    prev_record_hash = Some(record_hash);
-                    expected_next = lsn.checked_add(1);
+                    bytes += f.frame_len;
+                    out.push(raw[offset..offset + f.frame_len].to_vec());
+                    prev_record_hash = Some(f.record_hash);
+                    expected_next = f.lsn.checked_add(1);
                 }
-                offset += frame_len;
+                offset += f.frame_len;
             }
         }
         Ok(out)
@@ -872,78 +787,33 @@ impl Wal {
                     "WAL LSN exhausted (u64::MAX)",
                 )
             })?;
-            if frame.len() < WAL_HEADER_SIZE {
-                return Err(BankError::new(
-                    ErrorCode::CorruptRecord,
-                    "replicated WAL frame shorter than header",
-                ));
-            }
-            let hdr = &frame[0..WAL_HEADER_SIZE];
-            if hdr[0..4] != WAL_MAGIC || hdr[4] != WAL_VERSION {
-                return Err(BankError::new(
-                    ErrorCode::CorruptRecord,
-                    "replicated WAL frame has invalid magic/version",
-                ));
-            }
-            let record_type = WalRecordType::from_u8(hdr[5])?;
-            let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-            let timestamp_ns = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-            let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
-            let stored_crc = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
-            if payload_len > MAX_RECORD_PAYLOAD_BYTES {
-                return Err(BankError::new(
-                    ErrorCode::CorruptRecord,
-                    format!("replicated WAL payload_len {payload_len} exceeds safety cap"),
-                ));
-            }
-
-            if frame.len() != WAL_HEADER_SIZE + payload_len {
-                return Err(BankError::new(
-                    ErrorCode::CorruptRecord,
-                    "replicated WAL frame length mismatch",
-                ));
-            }
-            if lsn != next_lsn {
+            let f = parse_and_verify_wal_frame_exact(frame, "replicated WAL")?;
+            if f.lsn != next_lsn {
                 return Err(BankError::new(
                     ErrorCode::HashChainBroken,
-                    format!("replicated WAL LSN mismatch: expected {next_lsn}, got {lsn}"),
+                    format!(
+                        "replicated WAL LSN mismatch: expected {next_lsn}, got {}",
+                        f.lsn
+                    ),
                 ));
             }
-
-            let payload = &frame[WAL_HEADER_SIZE..];
-            if compute_frame_crc32c(&hdr[0..28], payload) != stored_crc {
-                return Err(BankError::new(
-                    ErrorCode::ChecksumMismatch,
-                    format!("replicated WAL CRC32C mismatch at LSN {lsn}"),
-                ));
-            }
-            let mut prev_hash = [0u8; 32];
-            prev_hash.copy_from_slice(&hdr[32..64]);
-            let mut record_hash = [0u8; 32];
-            record_hash.copy_from_slice(&hdr[64..96]);
-            if prev_hash != expected_prev_hash {
+            if f.prev_hash != expected_prev_hash {
                 return Err(BankError::new(
                     ErrorCode::HashChainBroken,
-                    format!("replicated WAL prev_hash mismatch at LSN {lsn}"),
-                ));
-            }
-            if compute_record_hash(&prev_hash, &hdr[0..32], payload) != record_hash {
-                return Err(BankError::new(
-                    ErrorCode::HashChainBroken,
-                    format!("replicated WAL SHA-256 mismatch at LSN {lsn}"),
+                    format!("replicated WAL prev_hash mismatch at LSN {}", f.lsn),
                 ));
             }
 
             self.write_buf.extend_from_slice(frame);
             decoded.push(WalRecord {
-                lsn,
-                timestamp_ns,
-                record_type,
-                prev_hash,
-                record_hash,
-                payload: payload.to_vec(),
+                lsn: f.lsn,
+                timestamp_ns: f.timestamp_ns,
+                record_type: f.record_type,
+                prev_hash: f.prev_hash,
+                record_hash: f.record_hash,
+                payload: f.payload.to_vec(),
             });
-            expected_prev_hash = record_hash;
+            expected_prev_hash = f.record_hash;
         }
 
         self.write_and_sync_buf()?;
@@ -1081,66 +951,15 @@ impl Wal {
             let raw = fs::read(seg_path)?;
             let mut offset = 0usize;
             while offset < raw.len() {
-                let remaining = raw.len() - offset;
-                if remaining < WAL_HEADER_SIZE {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!(
-                            "truncated WAL header in '{}' at offset {offset}",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-                let hdr = &raw[offset..offset + WAL_HEADER_SIZE];
-                if hdr[0..4] != WAL_MAGIC || hdr[4] != WAL_VERSION {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!(
-                            "corrupt WAL magic/version in '{}' at offset {offset}",
-                            seg_path.display()
-                        ),
-                    ));
-                }
-                let _ = WalRecordType::from_u8(hdr[5])?;
-                let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-                if lsn == 0 {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!("invalid WAL LSN 0 in '{}'", seg_path.display()),
-                    ));
-                }
-                let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
-                let stored_crc = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
-                if payload_len > MAX_RECORD_PAYLOAD_BYTES {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!("WAL payload_len {payload_len} exceeds safety limit"),
-                    ));
-                }
-                let frame_len = WAL_HEADER_SIZE + payload_len;
-                if remaining < frame_len {
-                    return Err(BankError::new(
-                        ErrorCode::CorruptRecord,
-                        format!("truncated WAL payload at LSN {lsn}"),
-                    ));
-                }
-                let payload = &raw[offset + WAL_HEADER_SIZE..offset + frame_len];
-                if compute_frame_crc32c(&hdr[0..28], payload) != stored_crc {
-                    return Err(BankError::new(
-                        ErrorCode::ChecksumMismatch,
-                        format!("CRC32C mismatch at LSN {lsn}"),
-                    ));
-                }
-                let mut prev_hash = [0u8; 32];
-                prev_hash.copy_from_slice(&hdr[32..64]);
-                let mut record_hash = [0u8; 32];
-                record_hash.copy_from_slice(&hdr[64..96]);
-                if compute_record_hash(&prev_hash, &hdr[0..32], payload) != record_hash {
-                    return Err(BankError::new(
-                        ErrorCode::HashChainBroken,
-                        format!("SHA-256 digest mismatch at LSN {lsn}"),
-                    ));
-                }
+                let f = parse_and_verify_wal_frame(&raw[offset..])
+                    .map_err(|e| e.into_bank_error(seg_path.as_path(), offset))?;
+                let VerifiedWalFrame {
+                    lsn,
+                    prev_hash,
+                    record_hash,
+                    frame_len,
+                    ..
+                } = f;
                 if lsn == 1 && prev_hash != GENESIS_HASH {
                     return Err(BankError::new(
                         ErrorCode::HashChainBroken,
@@ -1215,6 +1034,181 @@ impl Wal {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VerifiedWalFrame<'a> {
+    pub lsn: Lsn,
+    pub timestamp_ns: TimestampNs,
+    pub record_type: WalRecordType,
+    pub prev_hash: [u8; 32],
+    pub record_hash: [u8; 32],
+    pub payload: &'a [u8],
+    pub frame_len: usize,
+}
+
+pub(crate) enum WalFrameParseErr {
+    TruncatedHeader {
+        remaining: usize,
+    },
+    BadMagic,
+    TruncatedPayload {
+        lsn: Lsn,
+        needed: usize,
+        remaining: usize,
+    },
+    Fatal(BankError),
+}
+
+impl WalFrameParseErr {
+    pub(crate) fn into_bank_error(self, seg_path: &Path, offset: usize) -> BankError {
+        match self {
+            Self::TruncatedHeader { remaining } => BankError::new(
+                ErrorCode::CorruptRecord,
+                format!(
+                    "truncated WAL header in '{}' at offset {offset} ({remaining} bytes)",
+                    seg_path.display()
+                ),
+            ),
+            Self::BadMagic => BankError::new(
+                ErrorCode::CorruptRecord,
+                format!(
+                    "corrupt WAL magic in '{}' at offset {offset}",
+                    seg_path.display()
+                ),
+            ),
+            Self::TruncatedPayload {
+                lsn,
+                needed,
+                remaining,
+            } => BankError::new(
+                ErrorCode::CorruptRecord,
+                format!(
+                    "truncated WAL payload at LSN {lsn} in '{}' at offset {offset}: need {needed}, have {remaining}",
+                    seg_path.display()
+                ),
+            ),
+            Self::Fatal(e) => e,
+        }
+    }
+}
+
+/// Single-source cryptographic WAL frame parser and verifier (magic, version, record type,
+/// non-zero LSN, payload bounds, hardware CRC32C, and SHA-256 record digest).
+pub(crate) fn parse_and_verify_wal_frame(
+    buf: &[u8],
+) -> Result<VerifiedWalFrame<'_>, WalFrameParseErr> {
+    let remaining = buf.len();
+    if remaining < WAL_HEADER_SIZE {
+        return Err(WalFrameParseErr::TruncatedHeader { remaining });
+    }
+    let hdr = &buf[0..WAL_HEADER_SIZE];
+    if hdr[0..4] != WAL_MAGIC {
+        return Err(WalFrameParseErr::BadMagic);
+    }
+    let version = hdr[4];
+    if version != WAL_VERSION {
+        return Err(WalFrameParseErr::Fatal(BankError::new(
+            ErrorCode::CorruptRecord,
+            format!("unsupported WAL version {version}"),
+        )));
+    }
+    let record_type = WalRecordType::from_u8(hdr[5]).map_err(WalFrameParseErr::Fatal)?;
+    let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    if lsn == 0 {
+        return Err(WalFrameParseErr::Fatal(BankError::new(
+            ErrorCode::CorruptRecord,
+            "invalid WAL LSN 0",
+        )));
+    }
+    let timestamp_ns = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+    let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
+    let stored_crc = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
+    if payload_len > MAX_RECORD_PAYLOAD_BYTES {
+        return Err(WalFrameParseErr::Fatal(BankError::new(
+            ErrorCode::CorruptRecord,
+            format!("WAL payload_len {payload_len} exceeds safety limit"),
+        )));
+    }
+    let frame_len = WAL_HEADER_SIZE.checked_add(payload_len).ok_or_else(|| {
+        WalFrameParseErr::Fatal(BankError::new(
+            ErrorCode::CorruptRecord,
+            "WAL frame length overflow",
+        ))
+    })?;
+    if remaining < frame_len {
+        return Err(WalFrameParseErr::TruncatedPayload {
+            lsn,
+            needed: frame_len,
+            remaining,
+        });
+    }
+    let payload = &buf[WAL_HEADER_SIZE..frame_len];
+    let computed_crc = compute_frame_crc32c(&hdr[0..28], payload);
+    if computed_crc != stored_crc {
+        return Err(WalFrameParseErr::Fatal(BankError::new(
+            ErrorCode::ChecksumMismatch,
+            format!(
+                "WAL CRC32C mismatch at LSN {lsn}: stored={stored_crc:#010x} computed={computed_crc:#010x}"
+            ),
+        )));
+    }
+    let mut prev_hash = [0u8; 32];
+    prev_hash.copy_from_slice(&hdr[32..64]);
+    let mut record_hash = [0u8; 32];
+    record_hash.copy_from_slice(&hdr[64..96]);
+    if compute_record_hash(&prev_hash, &hdr[0..32], payload) != record_hash {
+        return Err(WalFrameParseErr::Fatal(BankError::new(
+            ErrorCode::HashChainBroken,
+            format!("WAL SHA-256 record digest mismatch at LSN {lsn}"),
+        )));
+    }
+    Ok(VerifiedWalFrame {
+        lsn,
+        timestamp_ns,
+        record_type,
+        prev_hash,
+        record_hash,
+        payload,
+        frame_len,
+    })
+}
+
+/// Verify a standalone raw WAL frame slice whose length must exactly equal `WAL_HEADER_SIZE + payload_len`.
+pub(crate) fn parse_and_verify_wal_frame_exact<'a>(
+    frame: &'a [u8],
+    context: &str,
+) -> BankResult<VerifiedWalFrame<'a>> {
+    let verified = parse_and_verify_wal_frame(frame).map_err(|e| match e {
+        WalFrameParseErr::TruncatedHeader { .. } => BankError::new(
+            ErrorCode::CorruptRecord,
+            format!("{context} frame shorter than {WAL_HEADER_SIZE}-byte header"),
+        ),
+        WalFrameParseErr::BadMagic => BankError::new(
+            ErrorCode::CorruptRecord,
+            format!("{context} frame has invalid magic"),
+        ),
+        WalFrameParseErr::TruncatedPayload { lsn, needed, .. } => BankError::new(
+            ErrorCode::CorruptRecord,
+            format!(
+                "{context} frame length mismatch at LSN {lsn}: got {}, expected {needed}",
+                frame.len()
+            ),
+        ),
+        WalFrameParseErr::Fatal(err) => err,
+    })?;
+    if frame.len() != verified.frame_len {
+        return Err(BankError::new(
+            ErrorCode::CorruptRecord,
+            format!(
+                "{context} frame length mismatch at LSN {}: got {}, expected {}",
+                verified.lsn,
+                frame.len(),
+                verified.frame_len
+            ),
+        ));
+    }
+    Ok(verified)
+}
+
 #[inline]
 fn compute_frame_crc32c(header_prefix_28: &[u8], payload: &[u8]) -> u32 {
     let c = crc32c(header_prefix_28);
@@ -1234,7 +1228,7 @@ fn segment_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("wal-{id:08}.log"))
 }
 
-fn list_wal_segments(dir: &Path) -> BankResult<Vec<(u64, PathBuf)>> {
+pub(crate) fn list_wal_segments(dir: &Path) -> BankResult<Vec<(u64, PathBuf)>> {
     let mut out = Vec::new();
     if !dir.exists() {
         return Ok(out);
@@ -1263,105 +1257,35 @@ fn segment_max_lsn(path: &Path) -> BankResult<Lsn> {
     let mut prev_lsn: Option<Lsn> = None;
     let mut prev_record_hash: Option<[u8; 32]> = None;
     while offset < raw.len() {
-        let remaining = raw.len() - offset;
-        if remaining < WAL_HEADER_SIZE {
-            return Err(BankError::new(
-                ErrorCode::CorruptRecord,
-                format!(
-                    "truncated WAL header in closed segment '{}' at {offset}",
-                    path.display()
-                ),
-            ));
-        }
-        let hdr = &raw[offset..offset + WAL_HEADER_SIZE];
-        if hdr[0..4] != WAL_MAGIC || hdr[4] != WAL_VERSION {
-            return Err(BankError::new(
-                ErrorCode::CorruptRecord,
-                format!(
-                    "corrupt magic/version in closed segment '{}' at {offset}",
-                    path.display()
-                ),
-            ));
-        }
-        let _ = WalRecordType::from_u8(hdr[5])?;
-        let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        if lsn == 0 {
-            return Err(BankError::new(
-                ErrorCode::CorruptRecord,
-                format!("invalid LSN 0 in closed segment '{}'", path.display()),
-            ));
-        }
+        let f = parse_and_verify_wal_frame(&raw[offset..])
+            .map_err(|e| e.into_bank_error(path, offset))?;
         if let Some(p_lsn) = prev_lsn
-            && p_lsn.checked_add(1) != Some(lsn)
+            && p_lsn.checked_add(1) != Some(f.lsn)
         {
             return Err(BankError::new(
                 ErrorCode::HashChainBroken,
                 format!(
-                    "non-monotonic LSN in closed segment '{}': prev={p_lsn}, got {lsn}",
-                    path.display()
+                    "non-monotonic LSN in closed segment '{}': prev={p_lsn}, got {}",
+                    path.display(),
+                    f.lsn
                 ),
             ));
         }
-        let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
-        let stored_crc = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
-        if payload_len > MAX_RECORD_PAYLOAD_BYTES {
-            return Err(BankError::new(
-                ErrorCode::CorruptRecord,
-                format!(
-                    "oversized payload_len {payload_len} in closed segment '{}'",
-                    path.display()
-                ),
-            ));
-        }
-        let frame_len = WAL_HEADER_SIZE
-            .checked_add(payload_len)
-            .ok_or_else(|| BankError::new(ErrorCode::CorruptRecord, "WAL frame length overflow"))?;
-        if remaining < frame_len {
-            return Err(BankError::new(
-                ErrorCode::CorruptRecord,
-                format!(
-                    "truncated payload in closed segment '{}' at LSN {lsn}",
-                    path.display()
-                ),
-            ));
-        }
-        let payload = &raw[offset + WAL_HEADER_SIZE..offset + frame_len];
-        if compute_frame_crc32c(&hdr[0..28], payload) != stored_crc {
-            return Err(BankError::new(
-                ErrorCode::ChecksumMismatch,
-                format!(
-                    "CRC32C mismatch in closed segment '{}' at LSN {lsn}",
-                    path.display()
-                ),
-            ));
-        }
-        let mut prev_hash = [0u8; 32];
-        prev_hash.copy_from_slice(&hdr[32..64]);
-        let mut record_hash = [0u8; 32];
-        record_hash.copy_from_slice(&hdr[64..96]);
         if let Some(p_hash) = prev_record_hash
-            && prev_hash != p_hash
+            && f.prev_hash != p_hash
         {
             return Err(BankError::new(
                 ErrorCode::HashChainBroken,
                 format!(
-                    "prev_hash mismatch in closed segment '{}' at LSN {lsn}",
-                    path.display()
+                    "prev_hash mismatch in closed segment '{}' at LSN {}",
+                    path.display(),
+                    f.lsn
                 ),
             ));
         }
-        if compute_record_hash(&prev_hash, &hdr[0..32], payload) != record_hash {
-            return Err(BankError::new(
-                ErrorCode::HashChainBroken,
-                format!(
-                    "SHA-256 mismatch in closed segment '{}' at LSN {lsn}",
-                    path.display()
-                ),
-            ));
-        }
-        prev_lsn = Some(lsn);
-        prev_record_hash = Some(record_hash);
-        offset += frame_len;
+        prev_lsn = Some(f.lsn);
+        prev_record_hash = Some(f.record_hash);
+        offset += f.frame_len;
     }
     Ok(prev_lsn.unwrap_or(0))
 }
